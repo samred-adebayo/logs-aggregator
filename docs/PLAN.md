@@ -1,47 +1,11 @@
-# loghub: project plan
+# logs-aggregator: plan
 
-> **Working name.** Pick the real name before this goes public, and avoid "Loki": that is Grafana's product.
-> The top section ("What it is") can be the repo's README for now. The rest belongs in `docs/PLAN.md` once there is code.
-
-## What it is
-
-A small, self-hosted log aggregator for people who deploy apps with Docker on a VPS.
-
-- An **agent** runs on the server, follows the logs of your Docker containers and streams them out.
-- A **hub** receives them, stores them and serves a web page.
-- You read and search your apps' logs, live or from earlier, **without logging into the server.**
-
-It aims to be light: one small agent, one hub, no Elasticsearch, no Grafana stack.
-
-Status: planning. Nothing built yet.
-
-## Why
-
-I deploy my apps (a SolidJS frontend, Go backends, and whatever I add next) as Docker containers on a VPS and expose them through a Cloudflare Tunnel. Today, finding out what an app is doing means SSH-ing in and running `docker logs`. I want to open a page and see it.
-
-It is also a learning project. I write every line myself, in ghostrider's learn mode, to learn gRPC streaming, Go with HTMX, the Docker Engine API, and how log systems really work.
+What the project is and how it works: see the [README](../README.md). This file holds who it is for, the scope, the decisions, the roadmap and the reading list.
 
 ## Who it's for
 
 - **Now:** me, on my own VPS and my own apps.
 - **Later:** anyone running Docker containers on a server who wants their logs somewhere readable, without a heavy stack. It should be open-sourceable, so nothing in it may assume my setup (Cloudflare, my app names, my server).
-
-## The shape
-
-```
-   VPS                                   wherever the hub runs
-  ┌──────────────────────────┐          ┌──────────────────────────┐
-  │ containers ─► Docker API │          │  hub                     │
-  │                  │       │  gRPC    │   receive ─► store       │
-  │               agent ─────┼─stream──►│      │         │         │
-  └──────────────────────────┘          │      └─► live ─┴► web UI │
-                                         └──────────────▲───────────┘
-                                                        │ HTML + HTMX
-                                                     browser
-```
-
-- **Agent:** a Go binary on the VPS. Uses Docker's Go SDK to follow container logs. Streams them to the hub over gRPC.
-- **Hub:** a Go server. Receives the stream over gRPC, saves the lines, and serves the UI with Go's `html/template` and HTMX. New lines reach the browser over Server-Sent Events or WebSocket, with no hand-written JavaScript.
 
 ## Scope
 

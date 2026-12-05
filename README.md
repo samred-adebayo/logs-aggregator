@@ -2,22 +2,52 @@
 
 See what the apps on my VPS are doing without logging into the VPS.
 
+A small, self-hosted log aggregator for apps deployed with Docker. An **agent** on the server follows your containers' logs and streams them to a **hub**, which stores them and serves a web page where you can follow them live or look back at what happened. It is meant to stay light: no Elasticsearch, no Grafana stack.
+
 ## Why
 
-When something goes wrong with an app on my server, I have to SSH in and dig through its logs. I want the logs to come to me instead: collected from every app I deploy there, and readable from another app.
+When something goes wrong with an app on my server, I have to SSH in and dig through `docker logs`. I want the logs to come to me instead: collected from every app I deploy there, and readable from another app.
 
-## What it does
+## How it works
 
-- Collects the logs of the apps running on my VPS, whichever apps I deploy.
-- Gets them off the server safely.
-- Lets me read them from another app: follow them live, and look back at what happened.
+```
+   VPS                                   wherever the hub runs
+  ┌──────────────────────────┐          ┌──────────────────────────┐
+  │ containers ─► Docker API │          │  hub                     │
+  │                  │       │  gRPC    │   receive ─► store       │
+  │               agent ─────┼─stream──►│      │         │         │
+  └──────────────────────────┘          │      └─► live ─┴► web UI │
+                                         └──────────────▲───────────┘
+                                                        │ HTML + HTMX
+                                                     browser
+```
+
+- **Agent:** a Go program on the VPS. It follows container logs through the Docker Engine API and streams them to the hub over gRPC.
+- **Hub:** a Go server. It receives the stream, stores the lines, and serves the UI with Go templates and HTMX. New lines reach the browser live.
+
+## What v1 will do
+
+- Follow every container on one VPS, including ones started later.
+- Show stdout and stderr, with the container's name and the time.
+- Live tail in the browser, and look back by container and time.
+- Delete old logs after a set time.
+- Keep the logs safe: an encrypted link, only known agents accepted, and no UI on the internet without a login.
 
 ## Not yet
 
-- Alerts and notifications
 - More than one server
+- Full-text search
+- Log sources other than Docker (files, journald)
+- Alerts and notifications
+- Hiding secrets that apps print by mistake
 - Metrics and traces (logs only)
+
+## A note on security
+
+The agent needs the Docker socket, and access to the Docker socket amounts to root on the server. Mounting it read-only (`:ro`) doesn't change that. Logs can also hold secrets that apps print by accident, so treat the hub's storage as sensitive.
 
 ## Status
 
-Early. A learning project in Go: I write the code, with ghostrider's Tutor teaching (learn mode). Big decisions are recorded in `docs/adr/`.
+Planning, nothing built yet. The roadmap, scope and open decisions are in [docs/PLAN.md](docs/PLAN.md). Big decisions are recorded in [docs/adr/](docs/adr/).
+
+This is a learning project in Go: I write the code myself, taught by ghostrider's Tutor (learn mode). It is built for my own server first, and written so it can be open-sourced later.
