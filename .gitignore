@@ -1,0 +1,23 @@
+.runs/
+.grd/BASELINE.md
+
+# machine-local Claude settings
+.claude/settings.local.json
+
+# secrets: env files, TLS keys and certs (phase 8)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Go build and test output
+/bin/
+/dist/
+*.test
+*.out
+
+# OS and editors
+.DS_Store
+.idea/
+.vscode/
