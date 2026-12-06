@@ -48,6 +48,6 @@ The agent needs the Docker socket, and access to the Docker socket amounts to ro
 
 ## Status
 
-Planning, nothing built yet. The roadmap, scope and open decisions are in [docs/PLAN.md](docs/PLAN.md). Big decisions are recorded in [docs/adr/](docs/adr/).
+Phase 1 is built: `go run ./cmd/agent <container>` prints one container's logs with stdout and stderr marked. The roadmap, scope and open decisions are in [docs/PLAN.md](docs/PLAN.md). Big decisions are recorded in [docs/adr/](docs/adr/).
 
 This is a learning project in Go: I write the code myself, taught by ghostrider's Tutor (learn mode). It is built for my own server first, and written so it can be open-sourced later.
