@@ -16,6 +16,10 @@ type fakeSource struct {
 	err error
 }
 
+func (f *fakeSource) Name(ctx context.Context, container string) (string, error) {
+	return "web", nil
+}
+
 func (f *fakeSource) Logs(ctx context.Context, container string) (io.ReadCloser, error) {
 	return f.r, f.err
 }
@@ -57,11 +61,11 @@ func TestRun(t *testing.T) {
 	})
 	t.Run("stream ends", func(t *testing.T) {
 		var out, errb bytes.Buffer
-		src := &fakeSource{r: io.NopCloser(bytes.NewReader(frame(1, "hi\n")))}
+		src := &fakeSource{r: io.NopCloser(bytes.NewReader(frame(1, "2026-12-06T14:50:39.529588123Z hi\n")))}
 		if code := run(context.Background(), []string{"c1"}, src, &out, &errb); code != 0 {
 			t.Errorf("code = %d", code)
 		}
-		if want := "[stdout] hi\ncontainer \"c1\" stopped\n"; out.String() != want {
+		if want := "2026-12-06T14:50:39.529588123Z web [stdout] hi\ncontainer \"c1\" stopped\n"; out.String() != want {
 			t.Errorf("stdout = %q", out.String())
 		}
 		if errb.Len() != 0 {

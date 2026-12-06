@@ -1,4 +1,5 @@
-// Package logstream splits Docker's multiplexed log stream into lines.
+// Package logstream splits Docker's multiplexed log stream into lines and
+// cuts the timestamp Docker puts in front of each line.
 package logstream
 
 import (
@@ -6,6 +7,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"strings"
+	"time"
 )
 
 // Stream says which output a line came from.
@@ -90,4 +93,26 @@ func Split(r io.Reader, emit func(Line) error) error {
 			remaining -= int64(got)
 		}
 	}
+}
+
+// CutTimestamp cuts the RFC 3339 timestamp Docker puts in front of a line
+// (when timestamps are requested) at the first space only. It returns the
+// time and the rest of the line, unchanged.
+func CutTimestamp(text string) (time.Time, string, error) {
+	head, rest, ok := strings.Cut(text, " ")
+	if !ok {
+		return time.Time{}, "", fmt.Errorf("line has no timestamp: %q", shortHead(text))
+	}
+	t, err := time.Parse(time.RFC3339Nano, head)
+	if err != nil {
+		return time.Time{}, "", fmt.Errorf("line has no timestamp: %q", shortHead(text))
+	}
+	return t, rest, nil
+}
+
+func shortHead(s string) string {
+	if len(s) > 40 {
+		return s[:40] + "..."
+	}
+	return s
 }

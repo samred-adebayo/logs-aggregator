@@ -29,3 +29,11 @@ func TestDockerSourceNotFound(t *testing.T) {
 		t.Fatal("expected an error for a missing container")
 	}
 }
+
+func TestContainerName(t *testing.T) {
+	for in, want := range map[string]string{"/web": "web", "web": "web", "//odd": "/odd", "": ""} {
+		if got := containerName(in); got != want {
+			t.Errorf("containerName(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

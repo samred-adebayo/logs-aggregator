@@ -9,15 +9,25 @@ import (
 	"github.com/samred-adebayo/logs-aggregator/internal/logstream"
 )
 
-// LogSource opens a followed, multiplexed log stream for a container.
+// LogSource names a container and opens a followed, multiplexed,
+// timestamped log stream for it (each line starts with an RFC 3339 time and a space).
 type LogSource interface {
+	Name(ctx context.Context, container string) (string, error)
 	Logs(ctx context.Context, container string) (io.ReadCloser, error)
 }
 
-// Follow prints each line of the container's logs, marked with its stream.
+// timeLayout is the time layout of printed lines: always 9 fractional digits, in UTC.
+const timeLayout = "2006-01-02T15:04:05.000000000Z07:00"
+
+// Follow prints each line of the container's logs as
+// "<time> <name> [<stream>] <text>", with the time Docker recorded.
 // It returns nil when the stream ends (after printing a stopped message) or
 // when ctx is cancelled (printing nothing more).
 func Follow(ctx context.Context, src LogSource, container string, out io.Writer) error {
+	name, err := src.Name(ctx, container)
+	if err != nil {
+		return fmt.Errorf("container %q: %w", container, err)
+	}
 	rc, err := src.Logs(ctx, container)
 	if err != nil {
 		return fmt.Errorf("container %q: %w", container, err)
@@ -40,7 +50,11 @@ func Follow(ctx context.Context, src LogSource, container string, out io.Writer)
 	}()
 
 	err = logstream.Split(rc, func(l logstream.Line) error {
-		_, err := fmt.Fprintf(out, "[%s] %s\n", l.Stream, l.Text)
+		t, text, err := logstream.CutTimestamp(l.Text)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(out, "%s %s [%s] %s\n", t.UTC().Format(timeLayout), name, l.Stream, text)
 		return err
 	})
 	if ctx.Err() != nil {
