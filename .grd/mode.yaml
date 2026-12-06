@@ -1,5 +1,5 @@
 # .grd/mode.yaml: who writes the code in this project.
 # Agents can't edit this file or run `grd mode` (learn-guard). Change it yourself: grd mode <mode>
-mode: learn       # small | ship | learn
+mode: ship       # small | ship | learn
 core: []             # learn mode: paths that are always mine, e.g. - internal/ingest/**
-parallel: 3          # how many approved issues the cycle builds at once (1 = one at a time)
+parallel: 5          # how many approved issues the cycle builds at once (1 = one at a time)

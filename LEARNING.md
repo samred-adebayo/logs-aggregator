@@ -16,3 +16,5 @@ The highest level I needed shows which topics I really own.
 ## Overrides
 
 Each time I switched learn mode off: the date, what I gave up on, and why.
+
+- 2026-12-06 · learn → ship · i want to setup the project fast and then will move to learn mode
