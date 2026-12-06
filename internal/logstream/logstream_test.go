@@ -150,3 +150,44 @@ func TestSplitStreamsBeforeEOF(t *testing.T) {
 		t.Fatalf("got %v", l)
 	}
 }
+
+func TestCutTimestamp(t *testing.T) {
+	const stamp = "2026-12-06T14:50:39.529588123Z"
+	want := time.Date(2026, 12, 6, 14, 50, 39, 529588123, time.UTC)
+	tests := []struct {
+		name     string
+		in       string
+		wantTime time.Time
+		wantText string
+		wantErr  bool
+	}{
+		{"plain", stamp + " boom", want, "boom", false},
+		{"empty line", stamp + " ", want, "", false},
+		{"text with own timestamp", stamp + " 2025-01-01T00:00:00Z INFO hi", want, "2025-01-01T00:00:00Z INFO hi", false},
+		{"only one space cut", stamp + "  two spaces", want, " two spaces", false},
+		{"offset", "2026-12-06T16:50:39.5+02:00 x", time.Date(2026, 12, 6, 14, 50, 39, 500000000, time.UTC), "x", false},
+		{"no timestamp", "no-timestamp here", time.Time{}, "", true},
+		{"no space", "2026-12-06T14:50:39Z", time.Time{}, "", true},
+		{"empty", "", time.Time{}, "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, text, err := CutTimestamp(tt.in)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("want error, got %v %q", got, text)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !got.Equal(tt.wantTime) {
+				t.Errorf("time = %v, want %v", got, tt.wantTime)
+			}
+			if text != tt.wantText {
+				t.Errorf("text = %q, want %q", text, tt.wantText)
+			}
+		})
+	}
+}

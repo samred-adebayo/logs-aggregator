@@ -6,6 +6,7 @@ package dockerlogs
 import (
 	"context"
 	"io"
+	"strings"
 
 	"github.com/moby/moby/client"
 )
@@ -25,12 +26,29 @@ func New() (*Source, error) {
 	return &Source{c: c}, nil
 }
 
-// Logs follows a container's stdout and stderr. The stream is multiplexed.
+// Name returns the container's name without the leading slash Docker adds.
+// It reads only the name from the inspect result.
+func (s *Source) Name(ctx context.Context, container string) (string, error) {
+	res, err := s.c.ContainerInspect(ctx, container, client.ContainerInspectOptions{})
+	if err != nil {
+		return "", err
+	}
+	return containerName(res.Container.Name), nil
+}
+
+// containerName removes exactly one leading slash.
+func containerName(raw string) string {
+	return strings.TrimPrefix(raw, "/")
+}
+
+// Logs follows a container's stdout and stderr. The stream is multiplexed,
+// and every line starts with Docker's RFC 3339 timestamp and a space.
 func (s *Source) Logs(ctx context.Context, container string) (io.ReadCloser, error) {
 	rc, err := s.c.ContainerLogs(ctx, container, client.ContainerLogsOptions{
 		ShowStdout: true,
 		ShowStderr: true,
 		Follow:     true,
+		Timestamps: true,
 	})
 	if err != nil {
 		return nil, err
