@@ -7,21 +7,47 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
 type fakeSource struct {
-	r   io.ReadCloser
-	err error
+	r      io.ReadCloser
+	err    error
+	ids    []string
+	runErr error
+}
+
+func (f *fakeSource) Running(ctx context.Context) ([]string, error) { return f.ids, f.runErr }
+
+func (f *fakeSource) Starts(ctx context.Context) (<-chan string, <-chan error) {
+	return make(chan string), make(chan error, 1)
 }
 
 func (f *fakeSource) Name(ctx context.Context, container string) (string, error) {
 	return "web", nil
 }
 
-func (f *fakeSource) Logs(ctx context.Context, container string) (io.ReadCloser, error) {
+func (f *fakeSource) Logs(ctx context.Context, container string, since time.Time) (io.ReadCloser, error) {
 	return f.r, f.err
+}
+
+type safeBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *safeBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *safeBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }
 
 func frame(stream byte, payload string) []byte {
@@ -33,12 +59,59 @@ func frame(stream byte, payload string) []byte {
 
 func TestRun(t *testing.T) {
 	t.Run("no args", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var out safeBuf
+		var errb bytes.Buffer
+		codes := make(chan int, 1)
+		go func() { codes <- run(ctx, nil, &fakeSource{r: pr, ids: []string{"c1"}}, &out, &errb) }()
+		pw.Write(frame(1, "2026-12-06T14:50:39.529588123Z hi\n"))
+		want := "2026-12-06T14:50:39.529588123Z web [stdout] hi\n"
+		deadline := time.Now().Add(2 * time.Second)
+		for !strings.Contains(out.String(), want) && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		cancel()
+		select {
+		case code := <-codes:
+			if code != 0 {
+				t.Errorf("code = %d", code)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("run did not return within 1s")
+		}
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("stdout = %q", out.String())
+		}
+	})
+	t.Run("watch cancel", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
 		var out, errb bytes.Buffer
-		if code := run(context.Background(), nil, &fakeSource{}, &out, &errb); code != 2 {
+		codes := make(chan int, 1)
+		go func() { codes <- run(ctx, nil, &fakeSource{}, &out, &errb) }()
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+		select {
+		case code := <-codes:
+			if code != 0 {
+				t.Errorf("code = %d", code)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("run did not return within 1s")
+		}
+		if errb.Len() != 0 {
+			t.Errorf("stderr = %q", errb.String())
+		}
+	})
+	t.Run("Running error", func(t *testing.T) {
+		var out, errb bytes.Buffer
+		src := &fakeSource{runErr: errors.New("daemon gone")}
+		if code := run(context.Background(), nil, src, &out, &errb); code != 1 {
 			t.Errorf("code = %d", code)
 		}
-		if !strings.Contains(errb.String(), "usage:") {
-			t.Errorf("stderr = %q", errb.String())
+		if s := errb.String(); !strings.HasPrefix(s, "agent: ") || strings.Count(s, "\n") != 1 {
+			t.Errorf("stderr = %q", s)
 		}
 	})
 	t.Run("two args", func(t *testing.T) {

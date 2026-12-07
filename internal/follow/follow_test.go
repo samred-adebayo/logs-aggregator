@@ -18,6 +18,7 @@ type fakeSource struct {
 	name     string
 	nameErr  error
 	logsCall bool
+	sinces   []time.Time
 }
 
 func (f *fakeSource) Name(ctx context.Context, container string) (string, error) {
@@ -27,8 +28,9 @@ func (f *fakeSource) Name(ctx context.Context, container string) (string, error)
 	return f.name, nil
 }
 
-func (f *fakeSource) Logs(ctx context.Context, container string) (io.ReadCloser, error) {
+func (f *fakeSource) Logs(ctx context.Context, container string, since time.Time) (io.ReadCloser, error) {
 	f.logsCall = true
+	f.sinces = append(f.sinces, since)
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -261,5 +263,99 @@ func TestFollowBadTimestamp(t *testing.T) {
 	}
 	if strings.Contains(out.String(), "stopped") {
 		t.Errorf("out = %q", out.String())
+	}
+}
+
+func mustTime(t *testing.T, s string) time.Time {
+	t.Helper()
+	v, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+const (
+	r1 = "2001-02-03T04:05:01.000000000Z"
+	r2 = "2001-02-03T04:05:02.000000000Z"
+	r3 = "2001-02-03T04:05:03.000000000Z"
+)
+
+func TestStreamResume(t *testing.T) {
+	t2, t3 := mustTime(t, r2), mustTime(t, r3)
+	line := func(ts, text string) string { return ts + " web [stdout] " + text + "\n" }
+	tests := []struct {
+		name    string
+		from    Position
+		in      [][]byte
+		want    string
+		wantPos Position
+	}{
+		{"from zero", Position{}, [][]byte{stamped(1, r1, "a"), stamped(1, r2, "b")},
+			line(r1, "a") + line(r2, "b"), Position{t2, 1}},
+		{"skip earlier", Position{t2, 1}, [][]byte{stamped(1, r1, "a"), stamped(1, r2, "b"), stamped(1, r3, "c")},
+			line(r3, "c"), Position{t3, 1}},
+		{"equal timestamps", Position{t2, 2}, [][]byte{stamped(1, r2, "a"), stamped(1, r2, "b"), stamped(1, r2, "c"), stamped(1, r3, "d")},
+			line(r2, "c") + line(r3, "d"), Position{t3, 1}},
+		{"nothing new", Position{t2, 1}, [][]byte{stamped(1, r1, "a"), stamped(1, r2, "b")},
+			"", Position{t2, 1}},
+		{"out of order", Position{}, [][]byte{stamped(1, r3, "a"), stamped(1, r2, "b")},
+			line(r3, "a") + line(r2, "b"), Position{t3, 1}},
+		{"equal after print", Position{t2, 1}, [][]byte{stamped(1, r2, "a"), stamped(1, r2, "b")},
+			line(r2, "b"), Position{t2, 2}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			src := &fakeSource{r: io.NopCloser(bytes.NewReader(bytes.Join(tc.in, nil)))}
+			pos, err := Stream(context.Background(), src, "c1", "web", tc.from, &out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if out.String() != tc.want {
+				t.Errorf("out = %q, want %q", out.String(), tc.want)
+			}
+			if !pos.Time.Equal(tc.wantPos.Time) || pos.Seen != tc.wantPos.Seen {
+				t.Errorf("pos = %v, want %v", pos, tc.wantPos)
+			}
+		})
+	}
+}
+
+func TestStreamSinceSent(t *testing.T) {
+	t2 := mustTime(t, r2)
+	for _, from := range []Position{{}, {t2, 3}} {
+		src := &fakeSource{r: io.NopCloser(bytes.NewReader(nil))}
+		var out bytes.Buffer
+		if _, err := Stream(context.Background(), src, "c1", "web", from, &out); err != nil {
+			t.Fatal(err)
+		}
+		if len(src.sinces) != 1 || !src.sinces[0].Equal(from.Time) {
+			t.Errorf("sinces = %v, want [%v]", src.sinces, from.Time)
+		}
+	}
+}
+
+type recWriter struct{ writes []string }
+
+func (w *recWriter) Write(p []byte) (int, error) {
+	w.writes = append(w.writes, string(p))
+	return len(p), nil
+}
+
+func TestStreamOneWritePerLine(t *testing.T) {
+	data := bytes.Join([][]byte{stamped(1, r1, "a"), stamped(2, r2, "b"), stamped(1, r3, "c")}, nil)
+	w := &recWriter{}
+	src := &fakeSource{r: io.NopCloser(bytes.NewReader(data))}
+	if _, err := Stream(context.Background(), src, "c1", "web", Position{}, w); err != nil {
+		t.Fatal(err)
+	}
+	if len(w.writes) != 3 {
+		t.Fatalf("writes = %q", w.writes)
+	}
+	for _, s := range w.writes {
+		if !strings.HasSuffix(s, "\n") || strings.Count(s, "\n") != 1 {
+			t.Errorf("write = %q", s)
+		}
 	}
 }
