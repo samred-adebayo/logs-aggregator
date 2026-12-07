@@ -35,7 +35,7 @@ Big or hard-to-undo choices get an ADR in `docs/adr/`, written by me when the is
 
 **Already made (to be written up as ADRs, so the reasons are recorded):**
 1. Push, not pull: an agent on the VPS sends; the hub never logs into the server.
-2. gRPC streaming between agent and hub.
+2. gRPC streaming between agent and hub. See [ADR 0007](adr/0007-stream-lines-to-hub-over-grpc.md).
 3. Docker (the Engine API through the Go SDK) is the first log source. See [ADR 0002](adr/0002-read-logs-through-docker-engine-sdk.md).
 4. The hub serves its own UI: Go templates plus HTMX, no separate frontend app.
 5. Go for both agent and hub.

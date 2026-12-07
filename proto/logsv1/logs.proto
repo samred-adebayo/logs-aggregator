@@ -1,0 +1,35 @@
+syntax = "proto3";
+
+package logsaggregator.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/samred-adebayo/logs-aggregator/proto/logsv1;logsv1";
+
+// Stream says which output stream of the container a line came from.
+enum Stream {
+  STREAM_UNSPECIFIED = 0;
+  STREAM_STDOUT = 1;
+  STREAM_STDERR = 2;
+}
+
+// Line is one log line of one container.
+// Field numbers must never be reused or renumbered.
+message Line {
+  // time is the timestamp Docker recorded, with nanosecond precision.
+  google.protobuf.Timestamp time = 1;
+  // container is the container's name.
+  string container = 2;
+  // stream is stdout or stderr.
+  Stream stream = 3;
+  // text is the line without its newline. It is not guaranteed to be UTF-8.
+  bytes text = 4;
+}
+
+// PushReply is sent once, when the agent ends its stream cleanly.
+message PushReply {}
+
+service Hub {
+  // Push receives the lines of one agent, in order, on one long-lived stream.
+  rpc Push(stream Line) returns (PushReply);
+}
