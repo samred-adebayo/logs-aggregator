@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/samred-adebayo/logs-aggregator/internal/follow"
+	"github.com/samred-adebayo/logs-aggregator/internal/logline"
 )
 
 // Source reads logs and also says which containers are running and when
@@ -36,6 +37,19 @@ func (l lockedWriter) Write(p []byte) (int, error) {
 	return l.w.Write(p)
 }
 
+// lockedSink makes every Send atomic with respect to the writers that share
+// its mutex.
+type lockedSink struct {
+	mu   *sync.Mutex
+	sink logline.Sink
+}
+
+func (l lockedSink) Send(line logline.Line) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.sink.Send(line)
+}
+
 type state struct {
 	active  bool
 	restart bool
@@ -50,17 +64,19 @@ type finished struct {
 }
 
 // Run follows every running container and every container that starts
-// later, printing to out (log lines) and errOut (per-container errors).
-// A container that restarts is reopened from the last line printed, so no
-// line is printed twice. Run returns nil when ctx is cancelled, after every
+// later, sending log lines to sink and writing stopped messages to out and
+// per-container errors to errOut.
+// A container that restarts is reopened from the last line sent, so no
+// line is sent twice. Run returns nil when ctx is cancelled, after every
 // follower has returned, and an error if listing containers or the event
 // stream fails.
-func Run(ctx context.Context, src Source, out, errOut io.Writer) error {
+func Run(ctx context.Context, src Source, sink logline.Sink, out, errOut io.Writer) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	mu := &sync.Mutex{}
 	lout := lockedWriter{mu, out}
+	lsink := lockedSink{mu, sink}
 	lerr := lockedWriter{mu, errOut}
 
 	// Subscribe before listing, so a container that starts in between is not missed.
@@ -90,7 +106,7 @@ func Run(ctx context.Context, src Source, out, errOut io.Writer) error {
 				f.err = fmt.Errorf("container %q: %w", id, err)
 			} else {
 				f.name = name
-				f.pos, f.err = follow.Stream(runCtx, src, id, name, pos, lout)
+				f.pos, f.err = follow.Stream(runCtx, src, id, name, pos, lsink)
 			}
 			fin <- f
 		}()

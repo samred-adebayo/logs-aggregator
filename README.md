@@ -48,6 +48,6 @@ The agent needs the Docker socket, and access to the Docker socket amounts to ro
 
 ## Status
 
-Phase 2 is built: `go run ./cmd/agent` follows every container, including ones started later and restarts, and `go run ./cmd/agent <container>` follows one. Each line has Docker's timestamp, the container's name and the stream (stdout or stderr). The roadmap, scope and open decisions are in [docs/PLAN.md](docs/PLAN.md). Big decisions are recorded in [docs/adr/](docs/adr/).
+Phase 3 is built. `go run ./cmd/hub` prints what arrives, and `go run ./cmd/agent -hub 127.0.0.1:7070` sends lines to it (without `-hub` the agent prints locally as before). The link is not encrypted yet, so both ends accept loopback addresses only. `go run ./cmd/agent` follows every container, including ones started later and restarts, and `go run ./cmd/agent <container>` follows one. Each line has Docker's timestamp, the container's name and the stream (stdout or stderr). The roadmap, scope and open decisions are in [docs/PLAN.md](docs/PLAN.md). Big decisions are recorded in [docs/adr/](docs/adr/).
 
 This is a learning project in Go: I write the code myself, taught by ghostrider's Tutor (learn mode). It is built for my own server first, and written so it can be open-sourced later.

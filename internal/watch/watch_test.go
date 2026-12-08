@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/samred-adebayo/logs-aggregator/internal/logline"
 )
 
 // Every stamp is in 2001 so the clock can't fake it.
@@ -200,7 +202,7 @@ func start(t *testing.T, f *fakeSource) *runner {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &runner{cancel: cancel, done: make(chan error, 1), out: &safeBuf{}, errOut: &safeBuf{}}
-	go func() { r.done <- Run(ctx, f, r.out, r.errOut) }()
+	go func() { r.done <- Run(ctx, f, logline.NewPrinter(r.out), r.out, r.errOut) }()
 	t.Cleanup(cancel)
 	return r
 }
@@ -417,7 +419,7 @@ func TestRunNoInterleave(t *testing.T) {
 	defer cancel()
 	out := &safeBuf{}
 	done := make(chan error, 1)
-	go func() { done <- Run(ctx, f, out, &safeBuf{}) }()
+	go func() { done <- Run(ctx, f, logline.NewPrinter(out), out, &safeBuf{}) }()
 	var wg sync.WaitGroup
 	for i, w := range writers {
 		wg.Add(1)
@@ -473,7 +475,7 @@ func TestRunContainerError(t *testing.T) {
 func TestRunListError(t *testing.T) {
 	f := newFake()
 	f.runErr = errors.New("daemon gone")
-	err := Run(context.Background(), f, &safeBuf{}, &safeBuf{})
+	err := Run(context.Background(), f, logline.NewPrinter(&safeBuf{}), &safeBuf{}, &safeBuf{})
 	if err == nil || !strings.Contains(err.Error(), "listing containers") {
 		t.Fatalf("err = %v", err)
 	}

@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/samred-adebayo/logs-aggregator/internal/logline"
 )
 
 type fakeSource struct {
@@ -84,7 +86,7 @@ func waitFor(t *testing.T, out *safeBuf, want string) {
 
 func start(ctx context.Context, src LogSource, name string, out io.Writer) <-chan error {
 	done := make(chan error, 1)
-	go func() { done <- Follow(ctx, src, name, out) }()
+	go func() { done <- Follow(ctx, src, name, logline.NewPrinter(out), out) }()
 	return done
 }
 
@@ -102,7 +104,7 @@ func result(t *testing.T, done <-chan error) error {
 func TestFollowPrintsLinesThenStopped(t *testing.T) {
 	data := append(stamped(1, ts1, "out-1"), stamped(2, ts1, "err-1")...)
 	var out bytes.Buffer
-	err := Follow(context.Background(), &fakeSource{name: "web", r: io.NopCloser(bytes.NewReader(data))}, "c1", &out)
+	err := Follow(context.Background(), &fakeSource{name: "web", r: io.NopCloser(bytes.NewReader(data))}, "c1", logline.NewPrinter(&out), &out)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +165,7 @@ func TestFollowCancelAfterLines(t *testing.T) {
 
 func TestFollowSourceError(t *testing.T) {
 	var out bytes.Buffer
-	err := Follow(context.Background(), &fakeSource{err: errors.New("No such container: nope")}, "nope", &out)
+	err := Follow(context.Background(), &fakeSource{err: errors.New("No such container: nope")}, "nope", logline.NewPrinter(&out), &out)
 	if err == nil || !strings.Contains(err.Error(), `"nope"`) {
 		t.Fatalf("err = %v", err)
 	}
@@ -175,7 +177,7 @@ func TestFollowSourceError(t *testing.T) {
 func TestFollowTruncatedStream(t *testing.T) {
 	data := frame(1, "0123456789")[:8+3]
 	var out bytes.Buffer
-	err := Follow(context.Background(), &fakeSource{r: io.NopCloser(bytes.NewReader(data))}, "c1", &out)
+	err := Follow(context.Background(), &fakeSource{r: io.NopCloser(bytes.NewReader(data))}, "c1", logline.NewPrinter(&out), &out)
 	if err == nil || !strings.Contains(err.Error(), `"c1"`) {
 		t.Fatalf("err = %v", err)
 	}
@@ -187,7 +189,7 @@ func TestFollowTruncatedStream(t *testing.T) {
 func TestFollowFormat(t *testing.T) {
 	data := append(stamped(2, ts1, "boom"), stamped(1, ts2, "...")...)
 	var out bytes.Buffer
-	err := Follow(context.Background(), &fakeSource{name: "web", r: io.NopCloser(bytes.NewReader(data))}, "c1", &out)
+	err := Follow(context.Background(), &fakeSource{name: "web", r: io.NopCloser(bytes.NewReader(data))}, "c1", logline.NewPrinter(&out), &out)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,7 +204,7 @@ func TestFollowFormat(t *testing.T) {
 func TestFollowOffsetAndShortFraction(t *testing.T) {
 	data := stamped(1, "2026-12-06T16:50:39.5+02:00", "x")
 	var out bytes.Buffer
-	err := Follow(context.Background(), &fakeSource{name: "web", r: io.NopCloser(bytes.NewReader(data))}, "c1", &out)
+	err := Follow(context.Background(), &fakeSource{name: "web", r: io.NopCloser(bytes.NewReader(data))}, "c1", logline.NewPrinter(&out), &out)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +216,7 @@ func TestFollowOffsetAndShortFraction(t *testing.T) {
 
 func TestFollowPrintsNameNotArg(t *testing.T) {
 	var out bytes.Buffer
-	err := Follow(context.Background(), &fakeSource{name: "web", r: io.NopCloser(bytes.NewReader(stamped(1, ts1, "hi")))}, "3f2a9c", &out)
+	err := Follow(context.Background(), &fakeSource{name: "web", r: io.NopCloser(bytes.NewReader(stamped(1, ts1, "hi")))}, "3f2a9c", logline.NewPrinter(&out), &out)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +232,7 @@ func TestFollowPrintsNameNotArg(t *testing.T) {
 func TestFollowTimestampInText(t *testing.T) {
 	data := stamped(1, ts1, "2025-01-01T00:00:00Z INFO hi")
 	var out bytes.Buffer
-	err := Follow(context.Background(), &fakeSource{name: "web", r: io.NopCloser(bytes.NewReader(data))}, "c1", &out)
+	err := Follow(context.Background(), &fakeSource{name: "web", r: io.NopCloser(bytes.NewReader(data))}, "c1", logline.NewPrinter(&out), &out)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +245,7 @@ func TestFollowTimestampInText(t *testing.T) {
 func TestFollowNameError(t *testing.T) {
 	var out bytes.Buffer
 	src := &fakeSource{nameErr: errors.New("No such container: nope")}
-	err := Follow(context.Background(), src, "nope", &out)
+	err := Follow(context.Background(), src, "nope", logline.NewPrinter(&out), &out)
 	if err == nil || !strings.Contains(err.Error(), `"nope"`) {
 		t.Fatalf("err = %v", err)
 	}
@@ -257,7 +259,7 @@ func TestFollowNameError(t *testing.T) {
 
 func TestFollowBadTimestamp(t *testing.T) {
 	var out bytes.Buffer
-	err := Follow(context.Background(), &fakeSource{name: "web", r: io.NopCloser(bytes.NewReader(frame(1, "hello\n")))}, "c1", &out)
+	err := Follow(context.Background(), &fakeSource{name: "web", r: io.NopCloser(bytes.NewReader(frame(1, "hello\n")))}, "c1", logline.NewPrinter(&out), &out)
 	if err == nil || !strings.Contains(err.Error(), `"c1"`) {
 		t.Fatalf("err = %v", err)
 	}
@@ -308,7 +310,7 @@ func TestStreamResume(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var out bytes.Buffer
 			src := &fakeSource{r: io.NopCloser(bytes.NewReader(bytes.Join(tc.in, nil)))}
-			pos, err := Stream(context.Background(), src, "c1", "web", tc.from, &out)
+			pos, err := Stream(context.Background(), src, "c1", "web", tc.from, logline.NewPrinter(&out))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -327,7 +329,7 @@ func TestStreamSinceSent(t *testing.T) {
 	for _, from := range []Position{{}, {t2, 3}} {
 		src := &fakeSource{r: io.NopCloser(bytes.NewReader(nil))}
 		var out bytes.Buffer
-		if _, err := Stream(context.Background(), src, "c1", "web", from, &out); err != nil {
+		if _, err := Stream(context.Background(), src, "c1", "web", from, logline.NewPrinter(&out)); err != nil {
 			t.Fatal(err)
 		}
 		if len(src.sinces) != 1 || !src.sinces[0].Equal(from.Time) {
@@ -347,7 +349,7 @@ func TestStreamOneWritePerLine(t *testing.T) {
 	data := bytes.Join([][]byte{stamped(1, r1, "a"), stamped(2, r2, "b"), stamped(1, r3, "c")}, nil)
 	w := &recWriter{}
 	src := &fakeSource{r: io.NopCloser(bytes.NewReader(data))}
-	if _, err := Stream(context.Background(), src, "c1", "web", Position{}, w); err != nil {
+	if _, err := Stream(context.Background(), src, "c1", "web", Position{}, logline.NewPrinter(w)); err != nil {
 		t.Fatal(err)
 	}
 	if len(w.writes) != 3 {
