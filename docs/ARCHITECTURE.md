@@ -171,7 +171,7 @@ Each item names the roadmap phase in [docs/PLAN.md](PLAN.md) that is meant to bu
 
 - The web UI and live tail in the browser: not built (Phases 5 and 6).
 - Encryption of the link and agent authentication: not built (Phase 8). Until then both binaries accept loopback addresses only.
-- Any address that is not loopback: refused by both binaries until the link is encrypted (Phase 8). Where the hub runs and how the agent reaches it (Cloudflare) are open questions in PLAN (Phase 9).
+- Any address that is not loopback: refused by both binaries until the link is encrypted (Phase 8). Where the hub runs and how the agent reaches it are decided in [ADR 0017](adr/0017-deploy-agent-and-hub.md): a second container on the same VPS, deployed in Phase 9.
 - Reconnecting or buffering when the hub is lost: not built (Phase 7).
 - TTY containers: not covered (ADR 0002).
 

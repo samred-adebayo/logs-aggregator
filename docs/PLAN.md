@@ -43,12 +43,11 @@ Big or hard-to-undo choices get an ADR in `docs/adr/`, drafted in the plan of th
 6. Agent and hub in one repo, sharing the `.proto` contract from `proto/logsv1`. See [ADR 0011](adr/0011-keep-agent-and-hub-in-one-repo.md).
 7. A line is identified by its host and container name, and also carries container ID, image and compose project and service. See [ADR 0018](adr/0018-identify-lines-by-host-and-container-name.md).
 8. Storage: one SQLite file, through the pure-Go modernc.org/sqlite driver. See [ADR 0008](adr/0008-store-lines-in-sqlite.md).
+9. Deployment: the hub and the agent as two containers on the same VPS, the agent dialling the hub. See [ADR 0017](adr/0017-deploy-agent-and-hub.md).
 
 **Still open (each one an ADR):**
 - **Delivery guarantee:** when the link drops, are lines lost, or resent (and possibly duplicated)? Where does the agent buffer, and how much? Settled in Phase 7.
 - **Agent auth and encryption:** TLS plus a token, or mutual TLS? Settled in Phase 8.
-- **Where the hub runs:** on the same VPS, on another server, or at home?
-- **Reaching the hub through Cloudflare:** does a long-lived gRPC stream work through my Tunnel, or does the agent connect another way? **Check this early**: the answer can change the transport.
 - **Live tail to the browser:** SSE or WebSocket? Settled in Phase 6.
 - **Retention:** by age, by size, or both? Settled in Phase 10.
 - **Licence** before going public (MIT, Apache-2.0, AGPL, …). Settled in Phase 11.
@@ -93,9 +92,9 @@ Each phase becomes one or more issues. The factory builds each from a plan I app
 - Learn: TLS in Go and gRPC, token or mTLS auth.
 - ADR: agent auth; UI auth (built-in or in front, such as Cloudflare Access).
 
-**Phase 9: deploy for real.** The agent as a container on my VPS, the hub where ADR "where the hub runs" says, reachable through my setup.
+**Phase 9: deploy for real.** The agent as a container on my VPS, the hub as a second container on the same VPS ([ADR 0017](adr/0017-deploy-agent-and-hub.md)), its UI reachable through my setup.
 - Done when: I read my real apps' logs from my laptop without SSH.
-- ADR: where the hub runs; reaching it through Cloudflare.
+- Deployment is decided in [ADR 0017](adr/0017-deploy-agent-and-hub.md).
 
 **Phase 10: retention.** Old lines are deleted on schedule and the store stops growing.
 - ADR: retention.
