@@ -29,6 +29,10 @@ type fakeSource struct {
 	readers map[string]io.ReadCloser
 	names   map[string]string
 
+	daemonName  string
+	daemonErr   error
+	daemonCalls atomic.Int32
+
 	nameCalls atomic.Int32
 	logsCalls atomic.Int32
 }
@@ -39,12 +43,18 @@ func (f *fakeSource) Starts(ctx context.Context) (<-chan string, <-chan error) {
 	return make(chan string), make(chan error, 1)
 }
 
-func (f *fakeSource) Name(ctx context.Context, container string) (string, error) {
+func (f *fakeSource) Inspect(ctx context.Context, container string) (logline.ContainerInfo, error) {
 	f.nameCalls.Add(1)
+	name := "web"
 	if n, ok := f.names[container]; ok {
-		return n, nil
+		name = n
 	}
-	return "web", nil
+	return logline.ContainerInfo{Name: name, ID: "id-" + container, Image: "img:1", ComposeProject: "proj", ComposeService: "svc"}, nil
+}
+
+func (f *fakeSource) DaemonName(ctx context.Context) (string, error) {
+	f.daemonCalls.Add(1)
+	return f.daemonName, f.daemonErr
 }
 
 func (f *fakeSource) Logs(ctx context.Context, container string, since time.Time) (io.ReadCloser, error) {
@@ -367,7 +377,7 @@ func TestRunToHub(t *testing.T) {
 	}
 	src := &fakeSource{r: io.NopCloser(bytes.NewReader(data))}
 	var out, errb bytes.Buffer
-	if code := run(context.Background(), []string{"-hub", addr, "c1"}, src, &out, &errb); code != 0 {
+	if code := run(context.Background(), []string{"-hub", addr, "-host", "vps-1", "c1"}, src, &out, &errb); code != 0 {
 		t.Fatalf("code = %d, stderr = %q", code, errb.String())
 	}
 	got := col.get()
@@ -381,6 +391,9 @@ func TestRunToHub(t *testing.T) {
 			st = logstream.Stderr
 		}
 		g := got[i]
+		if g.Host != "vps-1" || g.ContainerID != "id-c1" || g.Image != "img:1" || g.ComposeProject != "proj" || g.ComposeService != "svc" {
+			t.Errorf("line %d attributes = %+v", i, g)
+		}
 		if !g.Time.Equal(want) || g.Container != "web" || g.Stream != st || g.Text != x.text {
 			t.Errorf("line %d = %+v, want time %v stream %v text %q", i, g, want, st, x.text)
 		}
@@ -388,6 +401,86 @@ func TestRunToHub(t *testing.T) {
 	if want := "container \"c1\" stopped\n"; out.String() != want {
 		t.Errorf("stdout = %q", out.String())
 	}
+}
+
+func TestRunHost(t *testing.T) {
+	line := frame(1, "2026-12-06T14:50:39.529588123Z hi\n")
+	t.Run("flag given", func(t *testing.T) {
+		addr, _, col := startHub(t)
+		src := &fakeSource{r: io.NopCloser(bytes.NewReader(line)), daemonName: "docker-desktop"}
+		var out, errb bytes.Buffer
+		if code := run(context.Background(), []string{"-hub", addr, "-host", "vps-1", "c1"}, src, &out, &errb); code != 0 {
+			t.Fatalf("code = %d, stderr = %q", code, errb.String())
+		}
+		got := col.get()
+		if len(got) != 1 || got[0].Host != "vps-1" {
+			t.Errorf("lines = %+v", got)
+		}
+		if src.daemonCalls.Load() != 0 {
+			t.Errorf("daemonCalls = %d", src.daemonCalls.Load())
+		}
+	})
+	t.Run("daemon name", func(t *testing.T) {
+		addr, _, col := startHub(t)
+		src := &fakeSource{r: io.NopCloser(bytes.NewReader(line)), daemonName: "docker-desktop"}
+		var out, errb bytes.Buffer
+		if code := run(context.Background(), []string{"-hub", addr, "c1"}, src, &out, &errb); code != 0 {
+			t.Fatalf("code = %d, stderr = %q", code, errb.String())
+		}
+		got := col.get()
+		if len(got) != 1 || got[0].Host != "docker-desktop" {
+			t.Errorf("lines = %+v", got)
+		}
+		if src.daemonCalls.Load() != 1 {
+			t.Errorf("daemonCalls = %d", src.daemonCalls.Load())
+		}
+	})
+	t.Run("watch asks once", func(t *testing.T) {
+		addr, _, col := startHub(t)
+		src := &fakeSource{ids: []string{"a", "b", "c"}, readers: map[string]io.ReadCloser{}, daemonName: "dd"}
+		for _, id := range src.ids {
+			src.readers[id] = io.NopCloser(bytes.NewReader(line))
+		}
+		var out, errb safeBuf
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		codes := make(chan int, 1)
+		go func() { codes <- run(ctx, []string{"-hub", addr}, src, &out, &errb) }()
+		waitFor(t, func() bool { return len(col.get()) >= 3 })
+		cancel()
+		<-codes
+		for _, l := range col.get() {
+			if l.Host != "dd" {
+				t.Errorf("line = %+v", l)
+			}
+		}
+		if src.daemonCalls.Load() != 1 {
+			t.Errorf("daemonCalls = %d", src.daemonCalls.Load())
+		}
+	})
+	t.Run("daemon error", func(t *testing.T) {
+		src := &fakeSource{r: io.NopCloser(bytes.NewReader(line)), daemonErr: errors.New("daemon gone")}
+		var out, errb bytes.Buffer
+		if code := run(context.Background(), []string{"c1"}, src, &out, &errb); code != 1 {
+			t.Errorf("code = %d", code)
+		}
+		if s := errb.String(); !strings.HasPrefix(s, "agent: ") || !strings.Contains(s, "docker system info") || strings.Count(s, "\n") != 1 {
+			t.Errorf("stderr = %q", s)
+		}
+		if src.logsCalls.Load() != 0 {
+			t.Errorf("logsCalls = %d", src.logsCalls.Load())
+		}
+	})
+	t.Run("printer output unchanged", func(t *testing.T) {
+		src := &fakeSource{r: io.NopCloser(bytes.NewReader(line))}
+		var out, errb bytes.Buffer
+		if code := run(context.Background(), []string{"-host", "vps-1", "c1"}, src, &out, &errb); code != 0 {
+			t.Fatalf("code = %d", code)
+		}
+		if want := "2026-12-06T14:50:39.529588123Z web [stdout] hi\ncontainer \"c1\" stopped\n"; out.String() != want {
+			t.Errorf("stdout = %q", out.String())
+		}
+	})
 }
 
 func TestRunToHubWatch(t *testing.T) {

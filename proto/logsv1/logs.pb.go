@@ -83,9 +83,19 @@ type Line struct {
 	// stream is stdout or stderr.
 	Stream Stream `protobuf:"varint,3,opt,name=stream,proto3,enum=logsaggregator.v1.Stream" json:"stream,omitempty"`
 	// text is the line without its newline. It is not guaranteed to be UTF-8.
-	Text          []byte `protobuf:"bytes,4,opt,name=text,proto3" json:"text,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Text []byte `protobuf:"bytes,4,opt,name=text,proto3" json:"text,omitempty"`
+	// host is the name of the machine the container runs on. Empty means unknown.
+	Host string `protobuf:"bytes,5,opt,name=host,proto3" json:"host,omitempty"`
+	// container_id is the container's full ID. Empty means unknown.
+	ContainerId string `protobuf:"bytes,6,opt,name=container_id,json=containerId,proto3" json:"container_id,omitempty"`
+	// image is the image the container was created from, as the operator named it. Empty means unknown.
+	Image string `protobuf:"bytes,7,opt,name=image,proto3" json:"image,omitempty"`
+	// compose_project is the Docker Compose project. Empty means unknown.
+	ComposeProject string `protobuf:"bytes,8,opt,name=compose_project,json=composeProject,proto3" json:"compose_project,omitempty"`
+	// compose_service is the Docker Compose service. Empty means unknown.
+	ComposeService string `protobuf:"bytes,9,opt,name=compose_service,json=composeService,proto3" json:"compose_service,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *Line) Reset() {
@@ -146,6 +156,41 @@ func (x *Line) GetText() []byte {
 	return nil
 }
 
+func (x *Line) GetHost() string {
+	if x != nil {
+		return x.Host
+	}
+	return ""
+}
+
+func (x *Line) GetContainerId() string {
+	if x != nil {
+		return x.ContainerId
+	}
+	return ""
+}
+
+func (x *Line) GetImage() string {
+	if x != nil {
+		return x.Image
+	}
+	return ""
+}
+
+func (x *Line) GetComposeProject() string {
+	if x != nil {
+		return x.ComposeProject
+	}
+	return ""
+}
+
+func (x *Line) GetComposeService() string {
+	if x != nil {
+		return x.ComposeService
+	}
+	return ""
+}
+
 // PushReply is sent once, when the agent ends its stream cleanly.
 type PushReply struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -188,12 +233,17 @@ var File_logs_proto protoreflect.FileDescriptor
 const file_logs_proto_rawDesc = "" +
 	"\n" +
 	"\n" +
-	"logs.proto\x12\x11logsaggregator.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\x9b\x01\n" +
+	"logs.proto\x12\x11logsaggregator.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xba\x02\n" +
 	"\x04Line\x12.\n" +
 	"\x04time\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\x04time\x12\x1c\n" +
 	"\tcontainer\x18\x02 \x01(\tR\tcontainer\x121\n" +
 	"\x06stream\x18\x03 \x01(\x0e2\x19.logsaggregator.v1.StreamR\x06stream\x12\x12\n" +
-	"\x04text\x18\x04 \x01(\fR\x04text\"\v\n" +
+	"\x04text\x18\x04 \x01(\fR\x04text\x12\x12\n" +
+	"\x04host\x18\x05 \x01(\tR\x04host\x12!\n" +
+	"\fcontainer_id\x18\x06 \x01(\tR\vcontainerId\x12\x14\n" +
+	"\x05image\x18\a \x01(\tR\x05image\x12'\n" +
+	"\x0fcompose_project\x18\b \x01(\tR\x0ecomposeProject\x12'\n" +
+	"\x0fcompose_service\x18\t \x01(\tR\x0ecomposeService\"\v\n" +
 	"\tPushReply*F\n" +
 	"\x06Stream\x12\x16\n" +
 	"\x12STREAM_UNSPECIFIED\x10\x00\x12\x11\n" +

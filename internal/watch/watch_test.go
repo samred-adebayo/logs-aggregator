@@ -51,6 +51,7 @@ func (r *trackedReader) Close() error {
 
 type script struct {
 	name    string
+	info    logline.ContainerInfo
 	nameErr error
 	logsErr error
 	readers []*trackedReader
@@ -106,14 +107,16 @@ func (f *fakeSource) calls(id string) int {
 	return len(f.sinces[id])
 }
 
-func (f *fakeSource) Name(ctx context.Context, id string) (string, error) {
+func (f *fakeSource) Inspect(ctx context.Context, id string) (logline.ContainerInfo, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	s := f.script(id)
 	if s.nameErr != nil {
-		return "", s.nameErr
+		return logline.ContainerInfo{}, s.nameErr
 	}
-	return s.name, nil
+	info := s.info
+	info.Name = s.name
+	return info, nil
 }
 
 func (f *fakeSource) Logs(ctx context.Context, id string, since time.Time) (io.ReadCloser, error) {
@@ -519,4 +522,53 @@ func TestRunDuplicateStart(t *testing.T) {
 		t.Errorf("max concurrent streams = %d", m)
 	}
 	r.stop(t)
+}
+
+type collectSink struct {
+	mu    sync.Mutex
+	lines []logline.Line
+}
+
+func (c *collectSink) Send(l logline.Line) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lines = append(c.lines, l)
+	return nil
+}
+
+func (c *collectSink) get() []logline.Line {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]logline.Line(nil), c.lines...)
+}
+
+func TestRunCarriesContainerInfo(t *testing.T) {
+	f := newFake()
+	f.running = []string{"a", "b"}
+	f.script("a").info = logline.ContainerInfo{ID: "id-a", Image: "img-a", ComposeProject: "pa", ComposeService: "sa"}
+	f.script("b").info = logline.ContainerInfo{ID: "id-b", Image: "img-b"}
+	wa, wb := f.pipe("a"), f.pipe("b")
+	var col collectSink
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, f, &col, &safeBuf{}, &safeBuf{}) }()
+	wa.Write(stamped(t1, "from-a"))
+	wb.Write(stamped(t1, "from-b"))
+	waitUntil(t, func() bool { return len(col.get()) == 2 }, "two lines")
+	cancel()
+	<-done
+	for _, l := range col.get() {
+		switch l.Container {
+		case "name-a":
+			if l.ContainerID != "id-a" || l.Image != "img-a" || l.ComposeProject != "pa" || l.ComposeService != "sa" {
+				t.Errorf("a line = %+v", l)
+			}
+		case "name-b":
+			if l.ContainerID != "id-b" || l.Image != "img-b" || l.ComposeProject != "" {
+				t.Errorf("b line = %+v", l)
+			}
+		default:
+			t.Errorf("unexpected container %q", l.Container)
+		}
+	}
 }

@@ -3,10 +3,13 @@ package dockerlogs
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/moby/moby/client"
+
+	"github.com/samred-adebayo/logs-aggregator/internal/logline"
 )
 
 func daemon(t *testing.T) *Source {
@@ -22,6 +25,44 @@ func daemon(t *testing.T) *Source {
 		t.Skipf("no Docker daemon reachable: %v", err)
 	}
 	return s
+}
+
+func TestContainerInfo(t *testing.T) {
+	id := strings.Repeat("3f", 32)
+	tests := []struct {
+		name   string
+		cname  string
+		labels map[string]string
+		want   logline.ContainerInfo
+	}{
+		{"full", "/web", map[string]string{
+			"com.docker.compose.project": "shop", "com.docker.compose.service": "web", "secret": "x"},
+			logline.ContainerInfo{Name: "web", ID: id, Image: "myapp:1.4", ComposeProject: "shop", ComposeService: "web"}},
+		{"nil labels", "/web", nil, logline.ContainerInfo{Name: "web", ID: id, Image: "myapp:1.4"}},
+		{"project only", "/web", map[string]string{"com.docker.compose.project": "shop"},
+			logline.ContainerInfo{Name: "web", ID: id, Image: "myapp:1.4", ComposeProject: "shop"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := containerInfo(tt.cname, id, "myapp:1.4", tt.labels)
+			if got != tt.want {
+				t.Errorf("got %+v, want %+v", got, tt.want)
+			}
+			if tt.name == "full" && strings.Contains(fmt.Sprintf("%+v", got), "secret") {
+				t.Error("a label other than the compose ones leaked")
+			}
+		})
+	}
+	if got := containerInfo("", "", "", nil); got != (logline.ContainerInfo{}) {
+		t.Errorf("empty = %+v", got)
+	}
+}
+
+func TestDockerDaemonName(t *testing.T) {
+	s := daemon(t)
+	if _, err := s.DaemonName(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestDockerRunning(t *testing.T) {
