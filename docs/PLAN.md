@@ -39,6 +39,7 @@ Big or hard-to-undo choices get an ADR in `docs/adr/`, written by me when the is
 3. Docker (the Engine API through the Go SDK) is the first log source. See [ADR 0002](adr/0002-read-logs-through-docker-engine-sdk.md).
 4. The hub serves its own UI: Go templates plus HTMX, no separate frontend app.
 5. Go for both agent and hub.
+6. Agent and hub in one repo, sharing the `.proto` contract from `proto/logsv1`. See [ADR 0011](adr/0011-keep-agent-and-hub-in-one-repo.md).
 
 **Still open (each one an ADR):**
 - **Storage:** SQLite or BadgerDB (or something else)? Decided by the questions I'll ask of the data.
@@ -49,7 +50,6 @@ Big or hard-to-undo choices get an ADR in `docs/adr/`, written by me when the is
 - **Live tail to the browser:** SSE or WebSocket?
 - **Labels:** what identifies a line (host, container name, image, compose service)? It shapes storage, queries and the UI.
 - **Retention:** by age, by size, or both?
-- **Repos:** agent and hub in one repo (sharing the `.proto` contract) or two?
 - **Licence** before going public (MIT, Apache-2.0, AGPL, …).
 
 ## Roadmap
