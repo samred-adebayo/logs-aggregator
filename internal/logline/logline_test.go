@@ -16,11 +16,11 @@ func TestFormat(t *testing.T) {
 		l    Line
 		want string
 	}{
-		{"nanos", Line{time.Date(2001, 2, 3, 4, 5, 6, 7, time.UTC), "web", logstream.Stderr, "boom"},
+		{"nanos", Line{Time: time.Date(2001, 2, 3, 4, 5, 6, 7, time.UTC), Container: "web", Stream: logstream.Stderr, Text: "boom"},
 			"2001-02-03T04:05:06.000000007Z web [stderr] boom\n"},
-		{"offset", Line{time.Date(2001, 2, 3, 6, 5, 6, 0, plus2), "web", logstream.Stdout, "hi"},
+		{"offset", Line{Time: time.Date(2001, 2, 3, 6, 5, 6, 0, plus2), Container: "web", Stream: logstream.Stdout, Text: "hi"},
 			"2001-02-03T04:05:06.000000000Z web [stdout] hi\n"},
-		{"empty", Line{time.Date(2001, 2, 3, 4, 5, 6, 0, time.UTC), "web", logstream.Stdout, ""},
+		{"empty", Line{Time: time.Date(2001, 2, 3, 4, 5, 6, 0, time.UTC), Container: "web", Stream: logstream.Stdout, Text: ""},
 			"2001-02-03T04:05:06.000000000Z web [stdout] \n"},
 	}
 	for _, tt := range tests {
@@ -29,6 +29,19 @@ func TestFormat(t *testing.T) {
 				t.Errorf("Format = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestFormatIgnoresAttributes(t *testing.T) {
+	base := Line{Time: time.Date(2001, 2, 3, 4, 5, 6, 7, time.UTC), Container: "web", Stream: logstream.Stdout, Text: "hi"}
+	full := base
+	full.Host = "vps1"
+	full.ContainerID = strings.Repeat("ab", 32)
+	full.Image = "myapp:1.4"
+	full.ComposeProject = "proj"
+	full.ComposeService = "svc"
+	if got, want := string(Format(full)), string(Format(base)); got != want {
+		t.Errorf("Format with attributes = %q, want %q", got, want)
 	}
 }
 

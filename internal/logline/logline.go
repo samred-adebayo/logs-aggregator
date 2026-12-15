@@ -19,6 +19,17 @@ type Line struct {
 	Container string
 	Stream    logstream.Stream
 	Text      string
+
+	// Host is a label (ADR 0018): the machine the container runs on. Empty means unknown.
+	Host string
+	// ContainerID is an attribute (ADR 0018): the container's full ID. Empty means unknown.
+	ContainerID string
+	// Image is an attribute (ADR 0018): the container's image. Empty means unknown.
+	Image string
+	// ComposeProject is an attribute (ADR 0018): the Compose project. Empty means unknown.
+	ComposeProject string
+	// ComposeService is an attribute (ADR 0018): the Compose service. Empty means unknown.
+	ComposeService string
 }
 
 // Sink receives lines. Send may be called from several goroutines.

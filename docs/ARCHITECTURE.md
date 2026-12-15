@@ -1,6 +1,6 @@
 # Architecture: what is built today
 
-This file describes what is on `main` today: the agent and the hub, and how one log line gets from an app to the hub's terminal. The design for v1 (storage, the web UI, an encrypted link) is in the [README](../README.md) and [docs/PLAN.md](PLAN.md); parts that are not built are marked here as such.
+This file describes what is on `main` today: the agent and the hub, and how one log line gets from an app to the hub's store. The design for v1 (the web UI, an encrypted link) is in the [README](../README.md) and [docs/PLAN.md](PLAN.md); parts that are not built are marked here as such.
 
 ## The path of a log line
 
@@ -25,9 +25,8 @@ flowchart LR
   subgraph Hub["Hub"]
     cmdhub["cmd/hub"]
     hubserver["internal/hub: Server"]
-    loglineH["internal/logline: Printer"]
-    terminal["Hub's terminal (stdout)"]
-    storage["Storage (not built)"]
+    storage["internal/store: SQLite file"]
+    hubquery["hub query"]
     webui["Web UI (not built)"]
   end
   browser["Browser (not built)"]
@@ -44,15 +43,14 @@ flowchart LR
   loglineA -->|"without -hub"| agentout
   hubclient -->|"gRPC Hub.Push stream (proto/logsv1), plaintext, loopback only"| hubserver
   cmdhub --> hubserver
-  hubserver --> loglineH
-  loglineH --> terminal
-  hubserver -.-> storage
+  hubserver --> storage
+  hubquery --> storage
   storage -.-> webui
   webui -.-> browser
   hubclient -.-> tls
 
   classDef notBuilt stroke-dasharray: 5 5
-  class storage,webui,browser,tls notBuilt
+  class webui,browser,tls notBuilt
 ```
 
 ### One line, hop by hop
@@ -65,7 +63,7 @@ flowchart LR
 6. The sink is either the local `logline.Printer` (no `-hub`: the line is printed on the agent's stdout and the path ends here) or the `hub.Client`.
 7. `hub.Client.Send` calls `hub.ToProto` and sends the result on the open gRPC stream (`stream.Send`). Text travels as bytes, because it may not be valid UTF-8.
 8. On the hub, `Server.Push` receives it, converts it back with `hub.FromProto`, and hands it to its sink.
-9. The hub's sink is `logline.Printer`, which writes `<time> <container> [<stream>] <text>` to the hub's stdout.
+9. The hub's sink is `store.Store`, which inserts the line into the SQLite file at `-db`. `hub query` reads it back later and prints it with `logline.Format`.
 
 ### When a container restarts
 
@@ -116,9 +114,9 @@ The agent has no buffer and no reconnect. When the link to the hub fails, `Clien
 
 ## `internal/logline`: the line, and where it goes
 
-- **Does:** defines `Line` (`Time`, `Container`, `Stream`, `Text`), the `Sink` interface (`Send(Line) error`), `Format`, and `Printer`. `Format` renders `<time in UTC with 9 fractional digits> <container> [<stream>] <text>` and a newline. `Printer` writes each line with one locked `Write`.
-- **Receives:** lines, from `follow` on the agent and from `internal/hub` on the hub.
-- **Hands on:** formatted text to an `io.Writer`: the agent's stdout without `-hub`, the hub's stdout on the hub.
+- **Does:** defines `Line` (`Time`, `Container`, `Stream`, `Text`, and the label and attributes `Host`, `ContainerID`, `Image`, `ComposeProject`, `ComposeService` of ADR 0018, which are empty until the wire carries them), the `Sink` interface (`Send(Line) error`), `Format`, and `Printer`. `Format` renders `<time in UTC with 9 fractional digits> <container> [<stream>] <text>` and a newline. `Printer` writes each line with one locked `Write`.
+- **Receives:** lines, from `follow` on the agent and from `internal/hub` on the hub (which hands them to `internal/store`).
+- **Hands on:** formatted text to an `io.Writer`: the agent's stdout without `-hub`, and the output of `hub query`.
 - **Files:** `internal/logline/logline.go`, `internal/logline/logline_test.go`.
 
 ## `internal/hub`: both ends of the agent-to-hub link
@@ -139,23 +137,24 @@ The agent has no buffer and no reconnect. When the link to the hub fails, `Clien
 
 ## `cmd/hub`: the program that receives
 
-- **Does:** listens for agents on `-addr` (default `127.0.0.1:7070`), writes `hub: listening on <addr>` to stderr, and serves the `Hub` service. It only prints what arrives.
-- **Receives:** the `-addr` flag, and lines from agents over gRPC.
-- **Hands on:** lines to the hub's stdout through `logline.Printer`; it stores nothing and serves no web page.
+- **Does:** listens for agents on `-addr` (default `127.0.0.1:7070`), writes `hub: listening on <addr>` to stderr, and serves the `Hub` service. It saves every line to a SQLite file at `-db` (default `logs.db`, created with mode 0600), and writes nothing to stdout. `hub query -container name [-host name] [-since time] [-n count] [-db path]` prints the last N lines (default 100) at or after the time, oldest first.
+- **Receives:** the `-addr` and `-db` flags, and lines from agents over gRPC.
+- **Hands on:** lines to `internal/store`; `hub query` prints them back through `logline.Format`. It serves no web page.
 - **Files:** `cmd/hub/main.go`, `cmd/hub/main_test.go`.
 - **Worth knowing:** a non-loopback `-addr` is refused with exit code 2, for the same reason as in the agent.
 
 ## Dependencies
 
-Three direct dependencies, each chosen in an ADR:
+Four direct dependencies, each chosen in an ADR:
 
 - `github.com/moby/moby/client` (the Docker SDK): [ADR 0002](adr/0002-read-logs-through-docker-engine-sdk.md).
 - `google.golang.org/grpc`: [ADR 0007](adr/0007-stream-lines-to-hub-over-grpc.md).
 - `google.golang.org/protobuf`: [ADR 0007](adr/0007-stream-lines-to-hub-over-grpc.md).
+- `modernc.org/sqlite` (SQLite translated to Go, no cgo): [ADR 0008](adr/0008-store-lines-in-sqlite.md).
 
-`go.mod` lists 23 indirect modules. Measured with `go mod why -m <module>`: 19 arrive with the Docker SDK and 4 with gRPC (`golang.org/x/net`, `golang.org/x/sys`, `golang.org/x/text`, `google.golang.org/genproto/googleapis/rpc`). Some are needed by both trees; each is counted once, under the one `go mod why` names. For example `golang.org/x/sys` is also required by several Docker SDK modules.
+`go.mod` lists 31 indirect modules. Measured with `go mod why -m <module>`: 19 arrive with the Docker SDK, 3 with gRPC (`golang.org/x/net`, `golang.org/x/text`, `google.golang.org/genproto/googleapis/rpc`) and 9 with `modernc.org/sqlite` (`github.com/dustin/go-humanize`, `github.com/google/uuid`, `github.com/mattn/go-isatty`, `github.com/ncruces/go-strftime`, `github.com/remyoudompheng/bigfft`, `golang.org/x/sys`, `modernc.org/libc`, `modernc.org/mathutil`, `modernc.org/memory`). Some are needed by several trees; each is counted once, under the one `go mod why` names. For example `golang.org/x/sys` is also required by several Docker SDK modules.
 
-Third-party modules each binary links, on Linux: the agent links 25 and the hub links 6. `github.com/Microsoft/go-winio` is in `go.mod` but the agent does not link it on Linux, because it is Windows-only. The hub links no Docker code.
+Third-party modules each binary links, on Linux: the agent links 25 and the hub links 13. `github.com/Microsoft/go-winio` is in `go.mod` but the agent does not link it on Linux, because it is Windows-only. The hub links no Docker code; only the hub links the SQLite driver.
 
 To measure again:
 
@@ -170,7 +169,6 @@ GOOS=linux go list -deps ./cmd/agent | grep winio
 
 Each item names the roadmap phase in [docs/PLAN.md](PLAN.md) that is meant to build it. None of them is designed here.
 
-- Storage: not designed, not built (Phase 4). The choice is still open in PLAN.
 - The web UI and live tail in the browser: not built (Phases 5 and 6).
 - Encryption of the link and agent authentication: not built (Phase 8). Until then both binaries accept loopback addresses only.
 - Any address that is not loopback: refused by both binaries until the link is encrypted (Phase 8). Where the hub runs and how the agent reaches it (Cloudflare) are open questions in PLAN (Phase 9).
@@ -182,6 +180,7 @@ Each item names the roadmap phase in [docs/PLAN.md](PLAN.md) that is meant to bu
 ## Try it
 
 ```
-go run ./cmd/hub
+go run ./cmd/hub -db logs.db
 go run ./cmd/agent -hub 127.0.0.1:7070
+go run ./cmd/hub query -container <name> -n 20
 ```
