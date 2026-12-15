@@ -25,7 +25,7 @@ When something goes wrong with an app on my server, I have to SSH in and dig thr
 - **Agent:** a Go program on the VPS. It follows container logs through the Docker Engine API and streams them to the hub over gRPC.
 - **Hub:** a Go server. It receives the stream, stores the lines, and serves the UI with Go templates and HTMX. New lines reach the browser live.
 
-This is the design for v1. Storage and the web UI are not built yet; see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for what runs today.
+This is the design for v1. The web UI is not built yet; see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for what runs today.
 
 ## What v1 will do
 
@@ -50,6 +50,6 @@ The agent needs the Docker socket, and access to the Docker socket amounts to ro
 
 ## Status
 
-Phase 3 is built. `go run ./cmd/hub` prints what arrives, and `go run ./cmd/agent -hub 127.0.0.1:7070` sends lines to it (without `-hub` the agent prints locally as before). The link is not encrypted yet, so both ends accept loopback addresses only. `go run ./cmd/agent` follows every container, including ones started later and restarts, and `go run ./cmd/agent <container>` follows one. Each line has Docker's timestamp, the container's name and the stream (stdout or stderr). The roadmap, scope and open decisions are in [docs/PLAN.md](docs/PLAN.md). How the parts fit, and what is not built yet: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Big decisions are recorded in [docs/adr/](docs/adr/).
+Phase 4 is built. `go run ./cmd/hub -db logs.db` stores what arrives, and `go run ./cmd/hub query -container <name> -since <RFC 3339 time> -n 100` reads it back, also after a restart. `go run ./cmd/agent -hub 127.0.0.1:7070` sends lines to it (without `-hub` the agent prints locally as before). The link is not encrypted yet, so both ends accept loopback addresses only. `go run ./cmd/agent` follows every container, including ones started later and restarts, and `go run ./cmd/agent <container>` follows one. Each line has Docker's timestamp, the container's name and the stream (stdout or stderr). The roadmap, scope and open decisions are in [docs/PLAN.md](docs/PLAN.md). How the parts fit, and what is not built yet: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Big decisions are recorded in [docs/adr/](docs/adr/).
 
 This is a Go project I build with ghostrider in ship mode: its factory builds each issue from a plan I approved. When I want to write an issue myself, it gets the `mode:learn` label and the Tutor teaches me through it. I explain each part back, in my own words, in `LEARNING.md`. It is built for my own server first, and written so it can be open-sourced later.

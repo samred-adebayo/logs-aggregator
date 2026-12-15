@@ -42,9 +42,9 @@ Big or hard-to-undo choices get an ADR in `docs/adr/`, drafted in the plan of th
 5. Go for both agent and hub.
 6. Agent and hub in one repo, sharing the `.proto` contract from `proto/logsv1`. See [ADR 0011](adr/0011-keep-agent-and-hub-in-one-repo.md).
 7. A line is identified by its host and container name, and also carries container ID, image and compose project and service. See [ADR 0018](adr/0018-identify-lines-by-host-and-container-name.md).
+8. Storage: one SQLite file, through the pure-Go modernc.org/sqlite driver. See [ADR 0008](adr/0008-store-lines-in-sqlite.md).
 
 **Still open (each one an ADR):**
-- **Storage:** SQLite or BadgerDB (or something else)? Decided by the questions I'll ask of the data.
 - **Delivery guarantee:** when the link drops, are lines lost, or resent (and possibly duplicated)? Where does the agent buffer, and how much? Settled in Phase 7.
 - **Agent auth and encryption:** TLS plus a token, or mutual TLS? Settled in Phase 8.
 - **Where the hub runs:** on the same VPS, on another server, or at home?

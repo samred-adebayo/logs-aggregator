@@ -21,3 +21,8 @@
 .DS_Store
 .idea/
 .vscode/
+
+# SQLite stores
+*.db
+*.db-wal
+*.db-shm
