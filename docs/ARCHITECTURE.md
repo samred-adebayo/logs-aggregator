@@ -1,0 +1,187 @@
+# Architecture: what is built today
+
+This file describes what is on `main` today: the agent and the hub, and how one log line gets from an app to the hub's terminal. The design for v1 (storage, the web UI, an encrypted link) is in the [README](../README.md) and [docs/PLAN.md](PLAN.md); parts that are not built are marked here as such.
+
+## The path of a log line
+
+Solid boxes are built. Dashed boxes marked `(not built)` do not exist yet.
+
+```mermaid
+flowchart LR
+  subgraph VPS["VPS"]
+    apps["App containers"]
+    engine["Docker Engine (socket, Engine API)"]
+    subgraph agent["Agent"]
+      cmdagent["cmd/agent"]
+      dockerlogs["internal/dockerlogs"]
+      watch["internal/watch"]
+      follow["internal/follow"]
+      logstream["internal/logstream"]
+      loglineA["internal/logline: Line, Printer"]
+      hubclient["internal/hub: Client"]
+    end
+    agentout["Agent's own stdout (no -hub)"]
+  end
+  subgraph Hub["Hub"]
+    cmdhub["cmd/hub"]
+    hubserver["internal/hub: Server"]
+    loglineH["internal/logline: Printer"]
+    terminal["Hub's terminal (stdout)"]
+    storage["Storage (not built)"]
+    webui["Web UI (not built)"]
+  end
+  browser["Browser (not built)"]
+  tls["Hub on a non-loopback address, with encryption (not built)"]
+
+  apps --> engine
+  engine --> dockerlogs
+  cmdagent --> watch
+  watch --> follow
+  follow --> dockerlogs
+  follow --> logstream
+  follow --> loglineA
+  loglineA -->|"with -hub"| hubclient
+  loglineA -->|"without -hub"| agentout
+  hubclient -->|"gRPC Hub.Push stream (proto/logsv1), plaintext, loopback only"| hubserver
+  cmdhub --> hubserver
+  hubserver --> loglineH
+  loglineH --> terminal
+  hubserver -.-> storage
+  storage -.-> webui
+  webui -.-> browser
+  hubclient -.-> tls
+
+  classDef notBuilt stroke-dasharray: 5 5
+  class storage,webui,browser,tls notBuilt
+```
+
+### One line, hop by hop
+
+1. An app prints a line, for example with `fmt.Println`. Docker keeps it as stdout or stderr output of that container.
+2. `dockerlogs.Source.Logs` asks the Docker Engine API for that container's logs, with timestamps, following, from a given time. Docker answers with a framed stream: an 8-byte header (which stream, how long) and then the bytes.
+3. `logstream.Split` reads the frames and emits each complete line, without its newline, with its stream (stdout or stderr).
+4. `logstream.CutTimestamp` cuts Docker's timestamp off the front of the line.
+5. `follow.Stream` skips lines it already sent (see `Position` below), then calls `sink.Send` once with a `logline.Line` (time, container name, stream, text).
+6. The sink is either the local `logline.Printer` (no `-hub`: the line is printed on the agent's stdout and the path ends here) or the `hub.Client`.
+7. `hub.Client.Send` calls `hub.ToProto` and sends the result on the open gRPC stream (`stream.Send`). Text travels as bytes, because it may not be valid UTF-8.
+8. On the hub, `Server.Push` receives it, converts it back with `hub.FromProto`, and hands it to its sink.
+9. The hub's sink is `logline.Printer`, which writes `<time> <container> [<stream>] <text>` to the hub's stdout.
+
+### When a container restarts
+
+In watch mode (`agent` with no container argument), `internal/watch` remembers, for each container, a `follow.Position`: the time of the latest line sent, and how many sent lines carried exactly that time. When a container stops and starts again, `watch` follows it again from that saved position. Docker may resend lines stamped exactly at the `since` time, so `Position.Seen` is how many of those to skip. This holds whether the restart overlaps the old follower or the container was not followed for a while. Single-container mode (`agent <name>`) starts from nothing, ends when that container stops, and does not reopen a restarted container.
+
+### When the hub goes away
+
+The agent has no buffer and no reconnect. When the link to the hub fails, `Client.Send` records `lost connection to hub at <addr>: ...`, calls its `onFail` once (which cancels everything the agent follows), and keeps returning that error. The agent prints `agent: <error>` and exits with 1. Lines in flight at that moment are lost (ADR 0007: there are no acknowledgements). With one stream per agent, a slow hub holds up every container.
+
+## `cmd/agent`: the program on the VPS
+
+- **Does:** parses flags, then follows containers and sends their lines to a sink. `agent [-hub address] [container-name-or-id]`. With no argument it runs `watch.Run` (every container, including ones started later). With one argument it runs `follow.Follow` for that container. Without `-hub` the sink is a printer on stdout; with `-hub` it dials the hub. SIGINT and SIGTERM stop it cleanly.
+- **Receives:** command-line flags and arguments, and the `DOCKER_HOST` environment variable (through `dockerlogs`).
+- **Hands on:** a `logline.Sink` and a `dockerlogs.Source` to `watch` or `follow`; its exit code.
+- **Files:** `cmd/agent/main.go`, `cmd/agent/main_test.go`.
+- **Worth knowing:** a `-hub` address that is not loopback is refused with exit code 2 ("is not a loopback address; the link is not encrypted yet"). The agent needs the Docker socket, which amounts to root on the server, and mounting it `:ro` does not change that (ADR 0002).
+
+## `internal/dockerlogs`: the Docker Engine, as the agent sees it
+
+- **Does:** wraps the Docker SDK client. `New()` builds it from the environment (`DOCKER_HOST`) with API version negotiation. It offers four calls: the container's name (`ContainerInspect`), its log stream (`ContainerLogs`: stdout, stderr, following, timestamps, from a given time), the IDs of running containers (`ContainerList`), and a stream of container start events (`Events`, filtered to type `container`, event `start`).
+- **Receives:** a container name or ID and a `since` time; the Engine's answers.
+- **Hands on:** the log stream as a reader of framed bytes, the name with its leading `/` removed, container IDs, and start events as IDs.
+- **Files:** `internal/dockerlogs/dockerlogs.go`, `internal/dockerlogs/dockerlogs_test.go`.
+- **Worth knowing:** this is the only package that imports the Docker SDK, and all four calls are read endpoints. The socket is still root (ADR 0002). TTY containers are not covered.
+
+## `internal/watch`: every container, including later ones
+
+- **Does:** `Run` follows every running container and every container that starts later. It subscribes to start events before it lists the running containers, so a container that starts in between is not missed. It starts one goroutine per container, which looks up the name and calls `follow.Stream` from the saved `follow.Position`. A start event for a container that is still being followed makes `watch` reopen it when the current follower ends; a container not being followed is reopened straight away from its saved position. Positions are kept for the life of `Run`.
+- **Receives:** a source (the log source plus `Running` and `Starts`), a sink, and two writers for messages and errors.
+- **Hands on:** each line to the sink, one `container "<name>" stopped` message per ended follower to the agent's own output, and per-container errors to its error writer. If the event stream fails, `Run` returns `docker events: ...`.
+- **Files:** `internal/watch/watch.go`, `internal/watch/watch_test.go`.
+- **Worth knowing:** one mutex covers the sink and both writers, so one line is sent at a time. The "stopped" messages and errors go to the agent's own stdout and stderr, never to the hub.
+
+## `internal/follow`: one container, one position
+
+- **Does:** `Stream` opens a container's logs from a time, splits them into lines, cuts the timestamp, skips what was already sent (lines before `from.Time`, and the first `from.Seen` lines stamped exactly `from.Time`), and sends each remaining line to the sink with one `Send`. `Follow` is the single-container mode: it starts from an empty position and writes `container "<arg>" stopped` when the stream ends.
+- **Receives:** a log source, a container, its name, a `Position`, and a sink.
+- **Hands on:** `logline.Line` values to the sink, and the `Position` it reached when it returns.
+- **Files:** `internal/follow/follow.go`, `internal/follow/follow_test.go`.
+- **Worth knowing:** `Position` is `{Time, Seen}`: the latest Docker timestamp sent, and how many sent lines carried exactly that timestamp. It closes the log reader when its context is done.
+
+## `internal/logstream`: Docker's framed log stream
+
+- **Does:** `Split` reads Docker's frames (an 8-byte header: byte 0 is the stream, bytes 4 to 7 are the big-endian length) and emits each complete line without its newline as soon as it is complete. A partial last line is emitted at a clean end of stream. Stream byte 0 counts as stdout, and a byte above 2 is an error. `CutTimestamp` cuts a line at its first space and parses the front as an RFC 3339 time with nanoseconds.
+- **Receives:** a reader of frames.
+- **Hands on:** `(Stream, line)` pairs through a callback, where `Stream` is `Stdout` (1) or `Stderr` (2); the parsed time and the rest of the line.
+- **Files:** `internal/logstream/logstream.go`, `internal/logstream/logstream_test.go`.
+
+## `internal/logline`: the line, and where it goes
+
+- **Does:** defines `Line` (`Time`, `Container`, `Stream`, `Text`), the `Sink` interface (`Send(Line) error`), `Format`, and `Printer`. `Format` renders `<time in UTC with 9 fractional digits> <container> [<stream>] <text>` and a newline. `Printer` writes each line with one locked `Write`.
+- **Receives:** lines, from `follow` on the agent and from `internal/hub` on the hub.
+- **Hands on:** formatted text to an `io.Writer`: the agent's stdout without `-hub`, the hub's stdout on the hub.
+- **Files:** `internal/logline/logline.go`, `internal/logline/logline_test.go`.
+
+## `internal/hub`: both ends of the agent-to-hub link
+
+- **Does:** holds the gRPC client the agent uses (`Dial`, `Client.Send`, `Client.Close`), the gRPC server the hub runs (`Serve`, `Server.Push`), the conversion between `logline.Line` and the protobuf `Line` (`ToProto`, `FromProto`), and `IsLoopback`. `Dial` opens one `Push` stream with no transport encryption and gives up after 5 seconds. `Send` is synchronous. `Server.Push` receives lines in a loop, converts each, and hands it to its sink; at the end of the stream it replies `PushReply`. It ends the stream with `InvalidArgument` for a line with no valid time or an unknown stream, and with `Internal` if the sink fails. `Serve` uses no credentials and stops without waiting for open streams when its context ends.
+- **Receives:** on the agent, lines from `follow`; on the hub, lines from the gRPC stream.
+- **Hands on:** on the agent, `Hub.Push` messages; on the hub, `logline.Line` values to a sink.
+- **Files:** `internal/hub/client.go`, `internal/hub/convert.go`, `internal/hub/server.go`, `internal/hub/hub_test.go`.
+- **Worth knowing:** `IsLoopback` accepts only `host:port` with `localhost` or a loopback IP. It lives in `client.go`, but both binaries call it. The link is plaintext, so it is only safe on loopback; do not read the loopback rule as permission to expose it. A hub that closes the stream on a bad line makes the agent exit as on any lost connection.
+
+## `proto/logsv1`: the contract between agent and hub
+
+- **Does:** defines the wire format in `logs.proto`, package `logsaggregator.v1`: `enum Stream` (`UNSPECIFIED`, `STDOUT`, `STDERR`), `message Line` (`time`, `container`, `stream`, `text` as bytes), an empty `PushReply`, and `service Hub` with one call, `Push(stream Line) returns (PushReply)`.
+- **Receives:** nothing at run time; it is a schema.
+- **Hands on:** generated Go types and gRPC stubs, used by `internal/hub`.
+- **Files:** `proto/logsv1/logs.proto`, `proto/logsv1/logs.pb.go`, `proto/logsv1/logs_grpc.pb.go`, `proto/logsv1/doc.go`.
+- **Worth knowing:** the generated files are committed; `protoc` is needed only to regenerate them (the command is in `doc.go`). Field numbers are never reused.
+
+## `cmd/hub`: the program that receives
+
+- **Does:** listens for agents on `-addr` (default `127.0.0.1:7070`), writes `hub: listening on <addr>` to stderr, and serves the `Hub` service. It only prints what arrives.
+- **Receives:** the `-addr` flag, and lines from agents over gRPC.
+- **Hands on:** lines to the hub's stdout through `logline.Printer`; it stores nothing and serves no web page.
+- **Files:** `cmd/hub/main.go`, `cmd/hub/main_test.go`.
+- **Worth knowing:** a non-loopback `-addr` is refused with exit code 2, for the same reason as in the agent.
+
+## Dependencies
+
+Three direct dependencies, each chosen in an ADR:
+
+- `github.com/moby/moby/client` (the Docker SDK): [ADR 0002](adr/0002-read-logs-through-docker-engine-sdk.md).
+- `google.golang.org/grpc`: [ADR 0007](adr/0007-stream-lines-to-hub-over-grpc.md).
+- `google.golang.org/protobuf`: [ADR 0007](adr/0007-stream-lines-to-hub-over-grpc.md).
+
+`go.mod` lists 23 indirect modules. Measured with `go mod why -m <module>`: 19 arrive with the Docker SDK and 4 with gRPC (`golang.org/x/net`, `golang.org/x/sys`, `golang.org/x/text`, `google.golang.org/genproto/googleapis/rpc`). Some are needed by both trees; each is counted once, under the one `go mod why` names. For example `golang.org/x/sys` is also required by several Docker SDK modules.
+
+Third-party modules each binary links, on Linux: the agent links 25 and the hub links 6. `github.com/Microsoft/go-winio` is in `go.mod` but the agent does not link it on Linux, because it is Windows-only. The hub links no Docker code.
+
+To measure again:
+
+```
+for m in $(awk '/\/\/ indirect/{print $1}' go.mod); do echo "$m: $(go mod why -m $m | sed -n '2,3p' | tr '\n' ' ')"; done
+GOOS=linux go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}}{{end}}{{end}}' ./cmd/agent | sort -u | grep -c .
+GOOS=linux go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}}{{end}}{{end}}' ./cmd/hub | sort -u | grep -c .
+GOOS=linux go list -deps ./cmd/agent | grep winio
+```
+
+## Not built yet
+
+Each item names the roadmap phase in [docs/PLAN.md](PLAN.md) that is meant to build it. None of them is designed here.
+
+- Storage: not designed, not built (Phase 4). The choice is still open in PLAN.
+- The web UI and live tail in the browser: not built (Phases 5 and 6).
+- Encryption of the link and agent authentication: not built (Phase 8). Until then both binaries accept loopback addresses only.
+- Any address that is not loopback: refused by both binaries until the link is encrypted (Phase 8). Where the hub runs and how the agent reaches it (Cloudflare) are open questions in PLAN (Phase 9).
+- Reconnecting or buffering when the hub is lost: not built (Phase 7).
+- TTY containers: not covered (ADR 0002).
+
+`internal/version` exists, but neither binary uses it yet.
+
+## Try it
+
+```
+go run ./cmd/hub
+go run ./cmd/agent -hub 127.0.0.1:7070
+```

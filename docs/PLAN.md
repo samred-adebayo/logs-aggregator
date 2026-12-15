@@ -1,6 +1,6 @@
 # logs-aggregator: plan
 
-What the project is and how it works: see the [README](../README.md). This file holds who it is for, the scope, the decisions, the roadmap and the reading list.
+What the project is and how it works: see the [README](../README.md); what is built today is in [ARCHITECTURE.md](ARCHITECTURE.md). This file holds who it is for, the scope, the decisions, the roadmap and the reading list.
 
 ## Who it's for
 
@@ -18,6 +18,7 @@ What the project is and how it works: see the [README](../README.md). This file 
 - encrypted link and an authenticated agent; the UI is never open to the internet without a login.
 
 **Later:**
+- container CPU and memory (the first thing after v1; v1 is logs only, decided 2026-12-14);
 - several VPSs (several agents, one hub);
 - full-text search;
 - log sources other than Docker (files, journald);
@@ -26,12 +27,12 @@ What the project is and how it works: see the [README](../README.md). This file 
 - packaging for other people: releases, a sample compose file, docs.
 
 **Not planned:**
-- metrics or traces (logs only);
+- traces; v1 is logs only, and container CPU and memory come later (above);
 - replacing Loki or ELK at large scale.
 
 ## Decisions
 
-Big or hard-to-undo choices get an ADR in `docs/adr/`, written by me when the issue that forces the choice comes up.
+Big or hard-to-undo choices get an ADR in `docs/adr/`, drafted in the plan of the issue that forces the choice, and accepted when I approve that plan.
 
 **Already made (to be written up as ADRs, so the reasons are recorded):**
 1. Push, not pull: an agent on the VPS sends; the hub never logs into the server.
@@ -43,18 +44,18 @@ Big or hard-to-undo choices get an ADR in `docs/adr/`, written by me when the is
 
 **Still open (each one an ADR):**
 - **Storage:** SQLite or BadgerDB (or something else)? Decided by the questions I'll ask of the data.
-- **Delivery guarantee:** when the link drops, are lines lost, or resent (and possibly duplicated)? Where does the agent buffer, and how much?
-- **Agent auth and encryption:** TLS plus a token, or mutual TLS?
+- **Delivery guarantee:** when the link drops, are lines lost, or resent (and possibly duplicated)? Where does the agent buffer, and how much? Settled in Phase 7.
+- **Agent auth and encryption:** TLS plus a token, or mutual TLS? Settled in Phase 8.
 - **Where the hub runs:** on the same VPS, on another server, or at home?
 - **Reaching the hub through Cloudflare:** does a long-lived gRPC stream work through my Tunnel, or does the agent connect another way? **Check this early**: the answer can change the transport.
-- **Live tail to the browser:** SSE or WebSocket?
+- **Live tail to the browser:** SSE or WebSocket? Settled in Phase 6.
 - **Labels:** what identifies a line (host, container name, image, compose service)? It shapes storage, queries and the UI.
-- **Retention:** by age, by size, or both?
-- **Licence** before going public (MIT, Apache-2.0, AGPL, …).
+- **Retention:** by age, by size, or both? Settled in Phase 10.
+- **Licence** before going public (MIT, Apache-2.0, AGPL, …). Settled in Phase 11.
 
 ## Roadmap
 
-Each phase becomes one or more learn-mode issues. The Tutor turns each issue into milestones. "Done when" is something I can run and see.
+Each phase becomes one or more issues. The factory builds each from a plan I approve; an issue I want to write myself gets `mode:learn`, and the Tutor turns it into milestones. "Done when" is something I can run and see.
 
 **Phase 0: set up.** A new Go repo, `/ghostrider:setup learn`, CI running `go vet` and `go test`.
 - Learn: Go modules, the harness's learn-mode loop.
@@ -110,10 +111,10 @@ Each phase becomes one or more learn-mode issues. The Tutor turns each issue int
 
 ## How I build it with ghostrider
 
-- The repo is in **learn mode**: I write the code and tests, and no agent writes them.
-- Each phase becomes issues (`/ghostrider:issue`, pasted into GitHub by me in learn mode), each with a goal, acceptance criteria and learning goals.
-- `/tutor plan N` gives each issue its milestones. `/tutor` hints when I'm stuck, reviews my code, and runs the debrief for `LEARNING.md`.
-- I write the ADRs. A step counts as learned when I can explain it back.
+- The repo is in ship mode. The factory plans, builds and verifies each issue, and I approve the plan and merge.
+- Each phase becomes issues (`/ghostrider:issue`), each with a goal and acceptance criteria.
+- A single issue gets `mode:learn` when I want to write it myself. For those, `/tutor plan N` gives the issue its milestones, `/tutor` hints when I'm stuck and reviews my code, and runs the debrief for `LEARNING.md`.
+- ADRs come in the plans I approve. A part counts as understood when I have explained it back in `LEARNING.md`.
 - Ghostrider logs what its agents do in `.runs/events.jsonl` (JSON Lines). That is a handy sample of structured logs while building.
 
 ## Reading
