@@ -41,6 +41,7 @@ Big or hard-to-undo choices get an ADR in `docs/adr/`, drafted in the plan of th
 4. The hub serves its own UI: Go templates plus HTMX, no separate frontend app.
 5. Go for both agent and hub.
 6. Agent and hub in one repo, sharing the `.proto` contract from `proto/logsv1`. See [ADR 0011](adr/0011-keep-agent-and-hub-in-one-repo.md).
+7. A line is identified by its host and container name, and also carries container ID, image and compose project and service. See [ADR 0018](adr/0018-identify-lines-by-host-and-container-name.md).
 
 **Still open (each one an ADR):**
 - **Storage:** SQLite or BadgerDB (or something else)? Decided by the questions I'll ask of the data.
@@ -49,7 +50,6 @@ Big or hard-to-undo choices get an ADR in `docs/adr/`, drafted in the plan of th
 - **Where the hub runs:** on the same VPS, on another server, or at home?
 - **Reaching the hub through Cloudflare:** does a long-lived gRPC stream work through my Tunnel, or does the agent connect another way? **Check this early**: the answer can change the transport.
 - **Live tail to the browser:** SSE or WebSocket? Settled in Phase 6.
-- **Labels:** what identifies a line (host, container name, image, compose service)? It shapes storage, queries and the UI.
 - **Retention:** by age, by size, or both? Settled in Phase 10.
 - **Licence** before going public (MIT, Apache-2.0, AGPL, …). Settled in Phase 11.
 
@@ -75,7 +75,7 @@ Each phase becomes one or more issues. The factory builds each from a plan I app
 
 **Phase 4: store and look back.** The hub saves lines and answers "last N lines of container X since time T", even after a restart.
 - Learn: the chosen store, indexes, batching writes.
-- ADR: storage; labels.
+- ADR: storage. Labels are settled in [ADR 0018](adr/0018-identify-lines-by-host-and-container-name.md).
 
 **Phase 5: web UI.** A page that lists and filters stored logs.
 - Learn: `html/template`, HTMX requests and swaps.
