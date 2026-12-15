@@ -11,13 +11,13 @@ import (
 	"github.com/samred-adebayo/logs-aggregator/internal/logstream"
 )
 
-// LogSource names a container and opens a followed, multiplexed,
+// LogSource inspects a container and opens a followed, multiplexed,
 // timestamped log stream for it (each line starts with an RFC 3339 time and a space).
 // Logs starts at since; the zero time means from the beginning. The source
 // may or may not include lines stamped exactly at since, so callers skip
 // the ones they have already printed.
 type LogSource interface {
-	Name(ctx context.Context, container string) (string, error)
+	Inspect(ctx context.Context, container string) (logline.ContainerInfo, error)
 	Logs(ctx context.Context, container string, since time.Time) (io.ReadCloser, error)
 }
 
@@ -30,15 +30,15 @@ type Position struct {
 }
 
 // Follow sends each line of the container's logs to sink, with the time
-// Docker recorded and the container's name. It returns nil when the stream
-// ends (after writing a stopped message to out) or when ctx is cancelled
-// (writing nothing more).
+// Docker recorded, the container's name, and its ID, image and Compose project
+// and service. It returns nil when the stream ends (after writing a stopped
+// message to out) or when ctx is cancelled (writing nothing more).
 func Follow(ctx context.Context, src LogSource, container string, sink logline.Sink, out io.Writer) error {
-	name, err := src.Name(ctx, container)
+	info, err := src.Inspect(ctx, container)
 	if err != nil {
 		return fmt.Errorf("container %q: %w", container, err)
 	}
-	if _, err := Stream(ctx, src, container, name, Position{}, sink); err != nil {
+	if _, err := Stream(ctx, src, container, info, Position{}, sink); err != nil {
 		return err
 	}
 	if ctx.Err() != nil {
@@ -53,7 +53,7 @@ func Follow(ctx context.Context, src LogSource, container string, sink logline.S
 // lines stamped exactly from.Time) are skipped. Each line is handed over
 // with one sink.Send call. It writes no stopped message. It returns the position
 // reached, and a nil error on a clean end or when ctx is cancelled.
-func Stream(ctx context.Context, src LogSource, container, name string, from Position, sink logline.Sink) (Position, error) {
+func Stream(ctx context.Context, src LogSource, container string, info logline.ContainerInfo, from Position, sink logline.Sink) (Position, error) {
 	pos := from
 	rc, err := src.Logs(ctx, container, from.Time)
 	if err != nil {
@@ -89,7 +89,11 @@ func Stream(ctx context.Context, src LogSource, container, name string, from Pos
 			skipped++
 			return nil
 		}
-		if err := sink.Send(logline.Line{Time: t, Container: name, Stream: l.Stream, Text: text}); err != nil {
+		if err := sink.Send(logline.Line{
+			Time: t, Container: info.Name, Stream: l.Stream, Text: text,
+			ContainerID: info.ID, Image: info.Image,
+			ComposeProject: info.ComposeProject, ComposeService: info.ComposeService,
+		}); err != nil {
 			return err
 		}
 		switch {

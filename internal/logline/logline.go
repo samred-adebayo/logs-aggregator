@@ -32,6 +32,17 @@ type Line struct {
 	ComposeService string
 }
 
+// ContainerInfo is what the agent knows about one container: its name and
+// the attributes that travel on each of its lines (ADR 0018). An empty field
+// means unknown.
+type ContainerInfo struct {
+	Name           string
+	ID             string
+	Image          string
+	ComposeProject string
+	ComposeService string
+}
+
 // Sink receives lines. Send may be called from several goroutines.
 type Sink interface {
 	Send(Line) error

@@ -24,6 +24,16 @@ message Line {
   Stream stream = 3;
   // text is the line without its newline. It is not guaranteed to be UTF-8.
   bytes text = 4;
+  // host is the name of the machine the container runs on. Empty means unknown.
+  string host = 5;
+  // container_id is the container's full ID. Empty means unknown.
+  string container_id = 6;
+  // image is the image the container was created from, as the operator named it. Empty means unknown.
+  string image = 7;
+  // compose_project is the Docker Compose project. Empty means unknown.
+  string compose_project = 8;
+  // compose_service is the Docker Compose service. Empty means unknown.
+  string compose_service = 9;
 }
 
 // PushReply is sent once, when the agent ends its stream cleanly.

@@ -101,12 +101,12 @@ func Run(ctx context.Context, src Source, sink logline.Sink, out, errOut io.Writ
 		pos := st.pos
 		go func() {
 			f := finished{id: id, pos: pos}
-			name, err := src.Name(runCtx, id)
+			info, err := src.Inspect(runCtx, id)
 			if err != nil {
 				f.err = fmt.Errorf("container %q: %w", id, err)
 			} else {
-				f.name = name
-				f.pos, f.err = follow.Stream(runCtx, src, id, name, pos, lsink)
+				f.name = info.Name
+				f.pos, f.err = follow.Stream(runCtx, src, id, info, pos, lsink)
 			}
 			fin <- f
 		}()

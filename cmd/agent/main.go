@@ -33,11 +33,31 @@ func main() {
 	os.Exit(code)
 }
 
-func run(ctx context.Context, args []string, src watch.Source, stdout, stderr io.Writer) int {
+// source is what the agent reads from Docker: logs and container info, and
+// the name of the daemon.
+type source interface {
+	watch.Source
+	// DaemonName returns the name the Docker daemon gives itself.
+	DaemonName(ctx context.Context) (string, error)
+}
+
+// hostSink sets the host on every line and forwards it.
+type hostSink struct {
+	host string
+	next logline.Sink
+}
+
+func (h hostSink) Send(l logline.Line) error {
+	l.Host = h.host
+	return h.next.Send(l)
+}
+
+func run(ctx context.Context, args []string, src source, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("agent", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	fs.Usage = func() { fmt.Fprintln(stderr, "usage: agent [-hub address] [container-name-or-id]") }
+	fs.Usage = func() { fmt.Fprintln(stderr, "usage: agent [-hub address] [-host name] [container-name-or-id]") }
 	hubAddr := fs.String("hub", "", "send lines to the hub at this loopback address instead of printing them")
+	hostName := fs.String("host", "", "name of this Docker host, sent on every line (default: the Docker daemon's name)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -46,14 +66,26 @@ func run(ctx context.Context, args []string, src watch.Source, stdout, stderr io
 		return 2
 	}
 
+	if *hubAddr != "" && !hub.IsLoopback(*hubAddr) {
+		fmt.Fprintf(stderr, "agent: -hub %s is not a loopback address; the link is not encrypted yet\n", *hubAddr)
+		return 2
+	}
+
+	// The host is asked of the daemon once, and only when -host is not given.
+	host := *hostName
+	if host == "" {
+		n, err := src.DaemonName(ctx)
+		if err != nil {
+			fmt.Fprintf(stderr, "agent: docker system info: %v\n", err)
+			return 1
+		}
+		host = n
+	}
+
 	var sink logline.Sink
 	runCtx := ctx
 	var client *hub.Client
 	if *hubAddr != "" {
-		if !hub.IsLoopback(*hubAddr) {
-			fmt.Fprintf(stderr, "agent: -hub %s is not a loopback address; the link is not encrypted yet\n", *hubAddr)
-			return 2
-		}
 		var cancel context.CancelFunc
 		runCtx, cancel = context.WithCancel(ctx)
 		defer cancel()
@@ -70,6 +102,7 @@ func run(ctx context.Context, args []string, src watch.Source, stdout, stderr io
 	} else {
 		sink = logline.NewPrinter(stdout)
 	}
+	sink = hostSink{host: host, next: sink}
 
 	var err error
 	if fs.NArg() == 0 {

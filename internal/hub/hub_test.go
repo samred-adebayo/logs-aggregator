@@ -15,6 +15,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/samred-adebayo/logs-aggregator/internal/logline"
 	"github.com/samred-adebayo/logs-aggregator/internal/logstream"
@@ -94,6 +96,67 @@ func TestConvertRoundTrip(t *testing.T) {
 				got.Stream != l.Stream || got.Text != l.Text {
 				t.Errorf("round trip of %+v = %+v", l, got)
 			}
+		}
+	}
+}
+
+func TestConvertRoundTripAttributes(t *testing.T) {
+	ts := time.Date(2001, 2, 3, 4, 5, 6, 7, time.UTC)
+	for name, l := range map[string]logline.Line{
+		"full": {Time: ts, Container: "web", Stream: logstream.Stdout, Text: "x", Host: "vps-1",
+			ContainerID: strings.Repeat("ab", 32), Image: "myapp:1.4", ComposeProject: "shop", ComposeService: "web"},
+		"empty": {Time: ts, Container: "web", Stream: logstream.Stderr, Text: "x"},
+	} {
+		got, err := FromProto(ToProto(l))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Host != l.Host || got.ContainerID != l.ContainerID || got.Image != l.Image ||
+			got.ComposeProject != l.ComposeProject || got.ComposeService != l.ComposeService {
+			t.Errorf("%s: round trip of %+v = %+v", name, l, got)
+		}
+	}
+}
+
+func TestFromProtoOldAgent(t *testing.T) {
+	old := &logsv1.Line{Time: timestamppb.New(time.Unix(1, 0)), Container: "web", Stream: logsv1.Stream_STREAM_STDOUT, Text: []byte("hi")}
+	b, err := proto.Marshal(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p logsv1.Line
+	if err := proto.Unmarshal(b, &p); err != nil {
+		t.Fatal(err)
+	}
+	got, err := FromProto(&p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Host != "" || got.ContainerID != "" || got.Image != "" || got.ComposeProject != "" || got.ComposeService != "" {
+		t.Errorf("old agent line = %+v, want empty attributes", got)
+	}
+}
+
+func TestLineFieldNumbers(t *testing.T) {
+	fields := (&logsv1.Line{}).ProtoReflect().Descriptor().Fields()
+	want := map[string]struct {
+		n    int
+		kind protoreflect.Kind
+	}{
+		"time": {1, protoreflect.MessageKind}, "container": {2, protoreflect.StringKind},
+		"stream": {3, protoreflect.EnumKind}, "text": {4, protoreflect.BytesKind},
+		"host": {5, protoreflect.StringKind}, "container_id": {6, protoreflect.StringKind},
+		"image": {7, protoreflect.StringKind}, "compose_project": {8, protoreflect.StringKind},
+		"compose_service": {9, protoreflect.StringKind},
+	}
+	for name, w := range want {
+		f := fields.ByName(protoreflect.Name(name))
+		if f == nil {
+			t.Errorf("field %s missing", name)
+			continue
+		}
+		if int(f.Number()) != w.n || f.Kind() != w.kind {
+			t.Errorf("field %s = %d %v, want %d %v", name, f.Number(), f.Kind(), w.n, w.kind)
 		}
 	}
 }

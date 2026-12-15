@@ -28,6 +28,12 @@ func ToProto(l logline.Line) *logsv1.Line {
 		Container: l.Container,
 		Stream:    st,
 		Text:      []byte(l.Text),
+
+		Host:           l.Host,
+		ContainerId:    l.ContainerID,
+		Image:          l.Image,
+		ComposeProject: l.ComposeProject,
+		ComposeService: l.ComposeService,
 	}
 }
 
@@ -54,5 +60,11 @@ func FromProto(p *logsv1.Line) (logline.Line, error) {
 		Container: p.GetContainer(),
 		Stream:    st,
 		Text:      string(p.GetText()),
+
+		Host:           p.GetHost(),
+		ContainerID:    p.GetContainerId(),
+		Image:          p.GetImage(),
+		ComposeProject: p.GetComposeProject(),
+		ComposeService: p.GetComposeService(),
 	}, nil
 }

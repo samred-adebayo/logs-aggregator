@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/moby/moby/client"
+
+	"github.com/samred-adebayo/logs-aggregator/internal/logline"
 )
 
 // Source reads logs from the daemon named by the environment (DOCKER_HOST and friends).
@@ -27,14 +29,44 @@ func New() (*Source, error) {
 	return &Source{c: c}, nil
 }
 
-// Name returns the container's name without the leading slash Docker adds.
-// It reads only the name from the inspect result.
-func (s *Source) Name(ctx context.Context, container string) (string, error) {
+// Inspect returns what the agent keeps of the container: its name without
+// the leading slash Docker adds, its full ID, the image as the operator named
+// it, and its Compose project and service. It reads nothing else from the
+// inspect result.
+func (s *Source) Inspect(ctx context.Context, container string) (logline.ContainerInfo, error) {
 	res, err := s.c.ContainerInspect(ctx, container, client.ContainerInspectOptions{})
+	if err != nil {
+		return logline.ContainerInfo{}, err
+	}
+	var image string
+	var labels map[string]string
+	if cfg := res.Container.Config; cfg != nil {
+		image = cfg.Image
+		labels = cfg.Labels
+	}
+	return containerInfo(res.Container.Name, res.Container.ID, image, labels), nil
+}
+
+// DaemonName returns the name the Docker daemon gives itself. It reads only
+// the name from the system info.
+func (s *Source) DaemonName(ctx context.Context) (string, error) {
+	res, err := s.c.Info(ctx, client.InfoOptions{})
 	if err != nil {
 		return "", err
 	}
-	return containerName(res.Container.Name), nil
+	return res.Info.Name, nil
+}
+
+// containerInfo builds the container info from plain values. Of the labels it
+// reads only the two Compose keys, because labels can hold secrets.
+func containerInfo(name, id, image string, labels map[string]string) logline.ContainerInfo {
+	return logline.ContainerInfo{
+		Name:           containerName(name),
+		ID:             id,
+		Image:          image,
+		ComposeProject: labels["com.docker.compose.project"],
+		ComposeService: labels["com.docker.compose.service"],
+	}
 }
 
 // containerName removes exactly one leading slash.

@@ -59,7 +59,7 @@ flowchart LR
 2. `dockerlogs.Source.Logs` asks the Docker Engine API for that container's logs, with timestamps, following, from a given time. Docker answers with a framed stream: an 8-byte header (which stream, how long) and then the bytes.
 3. `logstream.Split` reads the frames and emits each complete line, without its newline, with its stream (stdout or stderr).
 4. `logstream.CutTimestamp` cuts Docker's timestamp off the front of the line.
-5. `follow.Stream` skips lines it already sent (see `Position` below), then calls `sink.Send` once with a `logline.Line` (time, container name, stream, text).
+5. `follow.Stream` skips lines it already sent (see `Position` below), then calls `sink.Send` once with a `logline.Line` (its time, stream and text, and the container's name, ID, image and Compose project and service; the agent's sink wrapper adds the host).
 6. The sink is either the local `logline.Printer` (no `-hub`: the line is printed on the agent's stdout and the path ends here) or the `hub.Client`.
 7. `hub.Client.Send` calls `hub.ToProto` and sends the result on the open gRPC stream (`stream.Send`). Text travels as bytes, because it may not be valid UTF-8.
 8. On the hub, `Server.Push` receives it, converts it back with `hub.FromProto`, and hands it to its sink.
@@ -75,7 +75,7 @@ The agent has no buffer and no reconnect. When the link to the hub fails, `Clien
 
 ## `cmd/agent`: the program on the VPS
 
-- **Does:** parses flags, then follows containers and sends their lines to a sink. `agent [-hub address] [container-name-or-id]`. With no argument it runs `watch.Run` (every container, including ones started later). With one argument it runs `follow.Follow` for that container. Without `-hub` the sink is a printer on stdout; with `-hub` it dials the hub. SIGINT and SIGTERM stop it cleanly.
+- **Does:** parses flags, then follows containers and sends their lines to a sink. `agent [-hub address] [-host name] [container-name-or-id]`. `-host` is the name of this Docker host, sent on every line; without it the agent asks the Docker daemon for its name once, at start (if that fails it exits 1 with `agent: docker system info: ...`). With no argument it runs `watch.Run` (every container, including ones started later). With one argument it runs `follow.Follow` for that container. Without `-hub` the sink is a printer on stdout; with `-hub` it dials the hub. SIGINT and SIGTERM stop it cleanly.
 - **Receives:** command-line flags and arguments, and the `DOCKER_HOST` environment variable (through `dockerlogs`).
 - **Hands on:** a `logline.Sink` and a `dockerlogs.Source` to `watch` or `follow`; its exit code.
 - **Files:** `cmd/agent/main.go`, `cmd/agent/main_test.go`.
@@ -83,15 +83,15 @@ The agent has no buffer and no reconnect. When the link to the hub fails, `Clien
 
 ## `internal/dockerlogs`: the Docker Engine, as the agent sees it
 
-- **Does:** wraps the Docker SDK client. `New()` builds it from the environment (`DOCKER_HOST`) with API version negotiation. It offers four calls: the container's name (`ContainerInspect`), its log stream (`ContainerLogs`: stdout, stderr, following, timestamps, from a given time), the IDs of running containers (`ContainerList`), and a stream of container start events (`Events`, filtered to type `container`, event `start`).
+- **Does:** wraps the Docker SDK client. `New()` builds it from the environment (`DOCKER_HOST`) with API version negotiation. It offers five calls: the container's info (`ContainerInspect`: name, full ID, the image as the operator named it, and the two Compose labels, and nothing else), the daemon's name (`Info`), its log stream (`ContainerLogs`: stdout, stderr, following, timestamps, from a given time), the IDs of running containers (`ContainerList`), and a stream of container start events (`Events`, filtered to type `container`, event `start`).
 - **Receives:** a container name or ID and a `since` time; the Engine's answers.
-- **Hands on:** the log stream as a reader of framed bytes, the name with its leading `/` removed, container IDs, and start events as IDs.
+- **Hands on:** the log stream as a reader of framed bytes, the container info (name with its leading `/` removed, ID, image, Compose project and service), the daemon's name, container IDs, and start events as IDs.
 - **Files:** `internal/dockerlogs/dockerlogs.go`, `internal/dockerlogs/dockerlogs_test.go`.
-- **Worth knowing:** this is the only package that imports the Docker SDK, and all four calls are read endpoints. The socket is still root (ADR 0002). TTY containers are not covered.
+- **Worth knowing:** this is the only package that imports the Docker SDK, and all five calls are read endpoints. The socket is still root (ADR 0002). TTY containers are not covered.
 
 ## `internal/watch`: every container, including later ones
 
-- **Does:** `Run` follows every running container and every container that starts later. It subscribes to start events before it lists the running containers, so a container that starts in between is not missed. It starts one goroutine per container, which looks up the name and calls `follow.Stream` from the saved `follow.Position`. A start event for a container that is still being followed makes `watch` reopen it when the current follower ends; a container not being followed is reopened straight away from its saved position. Positions are kept for the life of `Run`.
+- **Does:** `Run` follows every running container and every container that starts later. It subscribes to start events before it lists the running containers, so a container that starts in between is not missed. It starts one goroutine per container, which inspects the container and calls `follow.Stream` from the saved `follow.Position`. A start event for a container that is still being followed makes `watch` reopen it when the current follower ends; a container not being followed is reopened straight away from its saved position. Positions are kept for the life of `Run`.
 - **Receives:** a source (the log source plus `Running` and `Starts`), a sink, and two writers for messages and errors.
 - **Hands on:** each line to the sink, one `container "<name>" stopped` message per ended follower to the agent's own output, and per-container errors to its error writer. If the event stream fails, `Run` returns `docker events: ...`.
 - **Files:** `internal/watch/watch.go`, `internal/watch/watch_test.go`.
@@ -100,7 +100,7 @@ The agent has no buffer and no reconnect. When the link to the hub fails, `Clien
 ## `internal/follow`: one container, one position
 
 - **Does:** `Stream` opens a container's logs from a time, splits them into lines, cuts the timestamp, skips what was already sent (lines before `from.Time`, and the first `from.Seen` lines stamped exactly `from.Time`), and sends each remaining line to the sink with one `Send`. `Follow` is the single-container mode: it starts from an empty position and writes `container "<arg>" stopped` when the stream ends.
-- **Receives:** a log source, a container, its name, a `Position`, and a sink.
+- **Receives:** a log source, a container, its `logline.ContainerInfo`, a `Position`, and a sink.
 - **Hands on:** `logline.Line` values to the sink, and the `Position` it reached when it returns.
 - **Files:** `internal/follow/follow.go`, `internal/follow/follow_test.go`.
 - **Worth knowing:** `Position` is `{Time, Seen}`: the latest Docker timestamp sent, and how many sent lines carried exactly that timestamp. It closes the log reader when its context is done.
@@ -114,7 +114,7 @@ The agent has no buffer and no reconnect. When the link to the hub fails, `Clien
 
 ## `internal/logline`: the line, and where it goes
 
-- **Does:** defines `Line` (`Time`, `Container`, `Stream`, `Text`, and the label and attributes `Host`, `ContainerID`, `Image`, `ComposeProject`, `ComposeService` of ADR 0018, which are empty until the wire carries them), the `Sink` interface (`Send(Line) error`), `Format`, and `Printer`. `Format` renders `<time in UTC with 9 fractional digits> <container> [<stream>] <text>` and a newline. `Printer` writes each line with one locked `Write`.
+- **Does:** defines `Line` (the fields `Time`, `Stream` and `Text`, the name in `Container`, and the label and attributes `Host`, `ContainerID`, `Image`, `ComposeProject`, `ComposeService` of ADR 0018, which travel on the wire; empty means unknown), `ContainerInfo` (name, ID, image, Compose project and service of one container), the `Sink` interface (`Send(Line) error`), `Format`, and `Printer`. `Format` renders `<time in UTC with 9 fractional digits> <container> [<stream>] <text>` and a newline. `Printer` writes each line with one locked `Write`.
 - **Receives:** lines, from `follow` on the agent and from `internal/hub` on the hub (which hands them to `internal/store`).
 - **Hands on:** formatted text to an `io.Writer`: the agent's stdout without `-hub`, and the output of `hub query`.
 - **Files:** `internal/logline/logline.go`, `internal/logline/logline_test.go`.
@@ -129,7 +129,7 @@ The agent has no buffer and no reconnect. When the link to the hub fails, `Clien
 
 ## `proto/logsv1`: the contract between agent and hub
 
-- **Does:** defines the wire format in `logs.proto`, package `logsaggregator.v1`: `enum Stream` (`UNSPECIFIED`, `STDOUT`, `STDERR`), `message Line` (`time`, `container`, `stream`, `text` as bytes), an empty `PushReply`, and `service Hub` with one call, `Push(stream Line) returns (PushReply)`.
+- **Does:** defines the wire format in `logs.proto`, package `logsaggregator.v1`: `enum Stream` (`UNSPECIFIED`, `STDOUT`, `STDERR`), `message Line` (`time`, `container`, `stream`, `text` as bytes, and `host`, `container_id`, `image`, `compose_project`, `compose_service`, fields 5 to 9), an empty `PushReply`, and `service Hub` with one call, `Push(stream Line) returns (PushReply)`.
 - **Receives:** nothing at run time; it is a schema.
 - **Hands on:** generated Go types and gRPC stubs, used by `internal/hub`.
 - **Files:** `proto/logsv1/logs.proto`, `proto/logsv1/logs.pb.go`, `proto/logsv1/logs_grpc.pb.go`, `proto/logsv1/doc.go`.
