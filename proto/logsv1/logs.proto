@@ -39,7 +39,23 @@ message Line {
 // PushReply is sent once, when the agent ends its stream cleanly.
 message PushReply {}
 
+// EnrollRequest swaps a join token for an agent key.
+message EnrollRequest {
+  // token_secret is the secret part of the join token.
+  string token_secret = 1;
+  // host is the name of the machine the agent runs on.
+  string host = 2;
+}
+
+// EnrollReply carries the agent's new key. It is sent only over TLS.
+message EnrollReply {
+  // agent_key is the key the agent sends with every later connection.
+  string agent_key = 1;
+}
+
 service Hub {
   // Push receives the lines of one agent, in order, on one long-lived stream.
   rpc Push(stream Line) returns (PushReply);
+  // Enroll swaps a one-time join token for an agent key. A hub without TLS refuses it.
+  rpc Enroll(EnrollRequest) returns (EnrollReply);
 }

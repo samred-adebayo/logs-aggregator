@@ -241,7 +241,7 @@ func TestReopen(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(before, after) {
 		t.Errorf("after = %+v, %v; before %+v", after, err, before)
 	}
-	if v := userVersion(t, path); v != 1 {
+	if v := userVersion(t, path); v != 2 {
 		t.Errorf("user_version = %d", v)
 	}
 }
@@ -253,11 +253,11 @@ func TestOpenRefusesNewerSchema(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec("PRAGMA user_version = 2"); err != nil {
+	if _, err := db.Exec("PRAGMA user_version = 3"); err != nil {
 		t.Fatal(err)
 	}
 	db.Close()
-	if _, err := Open(path); err == nil || !contains(err.Error(), "2") {
+	if _, err := Open(path); err == nil || !contains(err.Error(), "3") {
 		t.Errorf("err = %v", err)
 	}
 }
@@ -815,7 +815,7 @@ func TestDeleteBeforeExistingFile(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if v := userVersion(t, path); v != 1 {
+	if v := userVersion(t, path); v != 2 {
 		t.Errorf("user_version = %d", v)
 	}
 }

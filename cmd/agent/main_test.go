@@ -8,15 +8,19 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/samred-adebayo/logs-aggregator/internal/enroll"
 	"github.com/samred-adebayo/logs-aggregator/internal/hub"
 	"github.com/samred-adebayo/logs-aggregator/internal/logline"
 	"github.com/samred-adebayo/logs-aggregator/internal/logstream"
+	"github.com/samred-adebayo/logs-aggregator/internal/store"
 )
 
 type fakeSource struct {
@@ -527,6 +531,452 @@ func TestRunToHubWatch(t *testing.T) {
 	for c := 0; c < containers; c++ {
 		if n := next[fmt.Sprint("name", c)]; n != perContainer {
 			t.Errorf("name%d: %d lines", c, n)
+		}
+	}
+}
+
+// ---- TLS link and enrolment ----
+
+// tlsHub is a hub with TLS, a real store and a TLS file in one folder. It can
+// be stopped and started again on the same files.
+type tlsHub struct {
+	dir, pem, db string
+	addr, fp     string
+	st           *store.Store
+	errs         *safeBuf
+	col          *collector
+	cancel       context.CancelFunc
+	done         chan error
+}
+
+func startTLSHub(t *testing.T, dir string) *tlsHub {
+	t.Helper()
+	h := &tlsHub{dir: dir, pem: filepath.Join(dir, "hub.pem"), db: filepath.Join(dir, "t.db"), errs: &safeBuf{}, col: &collector{}}
+	h.start(t)
+	t.Cleanup(h.stop)
+	return h
+}
+
+func (h *tlsHub) start(t *testing.T) {
+	t.Helper()
+	cert, fp, err := enroll.LoadOrCreateCert(h.pem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.st, err = store.Open(h.db); err != nil {
+		t.Fatal(err)
+	}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.fp, h.addr = fp, lis.Addr().String()
+	var ctx context.Context
+	ctx, h.cancel = context.WithCancel(context.Background())
+	h.done = make(chan error, 1)
+	go func() { h.done <- hub.ServeTLS(ctx, lis, cert, h.st, h.col, h.errs) }()
+}
+
+func (h *tlsHub) stop() {
+	if h.cancel != nil {
+		h.cancel()
+		<-h.done
+		h.st.Close()
+		h.cancel = nil
+	}
+}
+
+// token adds a join token that works for an hour and returns it.
+func (h *tlsHub) token(t *testing.T) string {
+	t.Helper()
+	return h.tokenAt(t, time.Now(), time.Now().Add(time.Hour), h.fp)
+}
+
+func (h *tlsHub) tokenAt(t *testing.T, created, expires time.Time, fp string) string {
+	t.Helper()
+	tok, secret, err := enroll.NewToken(fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.st.AddToken(context.Background(), enroll.Hash(secret), created, expires); err != nil {
+		t.Fatal(err)
+	}
+	return tok
+}
+
+func (h *tlsHub) lines() int { return strings.Count(h.errs.String(), "\n") }
+
+var oneLine = frame(1, "2026-12-06T14:50:39.529588123Z hi\n")
+
+// runAgent runs the agent against a container that holds one line.
+func runAgent(t *testing.T, args ...string) (code int, stdout, stderr string) {
+	t.Helper()
+	t.Setenv(tokenEnv, "")
+	return runAgentEnv(t, args...)
+}
+
+func runAgentEnv(t *testing.T, args ...string) (int, string, string) {
+	t.Helper()
+	src := &fakeSource{r: io.NopCloser(bytes.NewReader(oneLine)), daemonName: "docker-host"}
+	var out, errb safeBuf
+	done := make(chan int, 1)
+	go func() { done <- run(context.Background(), args, src, &out, &errb) }()
+	select {
+	case code := <-done:
+		return code, out.String(), errb.String()
+	case <-time.After(15 * time.Second):
+		t.Fatal("agent did not return within 15s")
+	}
+	return 0, "", ""
+}
+
+func writeFile(t *testing.T, dir, name, content string) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestEnrollAndRestart(t *testing.T) {
+	dir := t.TempDir()
+	h := startTLSHub(t, dir)
+	kf := filepath.Join(dir, "agent.key")
+	tf := writeFile(t, dir, "token", h.token(t)+"\n")
+	code, _, errs := runAgent(t, "-hub", h.addr, "-key-file", kf, "-token-file", tf, "-host", "vps-1", "c1")
+	if code != 0 || errs != "" {
+		t.Fatalf("first run: code = %d, stderr = %q", code, errs)
+	}
+	fi, err := os.Stat(kf)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("key file: %v, %v", fi, err)
+	}
+	if got := h.col.get(); len(got) != 1 || got[0].Host != "vps-1" {
+		t.Fatalf("lines = %+v", got)
+	}
+
+	// Restart both ends. The token file is gone: the key is enough.
+	h.stop()
+	os.Remove(tf)
+	h.start(t)
+	code, _, errs = runAgent(t, "-hub", h.addr, "-key-file", kf, "c1")
+	if code != 0 || errs != "" {
+		t.Fatalf("second run: code = %d, stderr = %q", code, errs)
+	}
+	got := h.col.get()
+	if len(got) != 2 || got[1].Host != "vps-1" {
+		t.Errorf("lines = %+v", got)
+	}
+}
+
+// noSecrets fails the test when any output holds one of the secrets, or the
+// hub's output so far does.
+func noSecrets(t *testing.T, h *tlsHub, secrets []string, outs ...string) {
+	t.Helper()
+	outs = append(outs, h.errs.String())
+	for _, s := range secrets {
+		if s == "" {
+			continue
+		}
+		for _, o := range outs {
+			if strings.Contains(o, s) {
+				t.Errorf("output holds a secret: %q", o)
+			}
+		}
+	}
+}
+
+// tokenSecrets returns the token text and the secret inside it.
+func tokenSecrets(tok string) []string {
+	s, _, _ := enroll.ParseToken(tok)
+	return []string{tok, s}
+}
+
+func TestRefused(t *testing.T) {
+	dir := t.TempDir()
+	h := startTLSHub(t, dir)
+	run1 := func(t *testing.T, name string, tokenText string, extra ...string) (int, string, int) {
+		kf := filepath.Join(t.TempDir(), "agent.key")
+		args := []string{"-hub", h.addr, "-key-file", kf, "-host", "host-" + name, "c1"}
+		if tokenText != "" {
+			args = append([]string{"-token-file", writeFile(t, t.TempDir(), "token", tokenText)}, args...)
+		}
+		before := h.lines()
+		code, out, errs := runAgent(t, append(args, extra...)...)
+		secrets := tokenSecrets(tokenText)
+		if cred, err := enroll.LoadCredential(kf); err == nil {
+			secrets = append(secrets, cred.Key)
+		}
+		noSecrets(t, h, secrets, out, errs)
+		return code, errs, h.lines() - before
+	}
+	check := func(t *testing.T, code int, errs string, hubLines int, want string, wantHub int) {
+		t.Helper()
+		if code != 1 || strings.Count(errs, "\n") != 1 || !strings.Contains(errs, want) {
+			t.Errorf("code = %d, stderr = %q, want a line with %q", code, errs, want)
+		}
+		if hubLines != wantHub {
+			t.Errorf("hub wrote %d lines, want %d: %q", hubLines, wantHub, h.errs.String())
+		}
+	}
+	t.Run("used token", func(t *testing.T) {
+		tok := h.token(t)
+		if code, errs, _ := run1(t, "used1", tok); code != 0 {
+			t.Fatalf("first use: %d %q", code, errs)
+		}
+		code, errs, n := run1(t, "used2", tok)
+		check(t, code, errs, n, "already used", 1)
+	})
+	t.Run("expired token", func(t *testing.T) {
+		now := time.Now()
+		code, errs, n := run1(t, "expired", h.tokenAt(t, now.Add(-2*time.Hour), now.Add(-time.Hour), h.fp))
+		check(t, code, errs, n, "expired", 1)
+	})
+	t.Run("unknown token", func(t *testing.T) {
+		tok, _, _ := enroll.NewToken(h.fp)
+		code, errs, n := run1(t, "unknown", tok)
+		check(t, code, errs, n, "not recognised", 1)
+	})
+	t.Run("wrong key", func(t *testing.T) {
+		kf := writeFile(t, t.TempDir(), "agent.key", `{"key":"`+strings.Repeat("A", 43)+`","fingerprint":"`+h.fp+`","host":"ghost"}`)
+		before := h.lines()
+		code, out, errs := runAgent(t, "-hub", h.addr, "-key-file", kf, "c1")
+		check(t, code, errs, h.lines()-before, "refused this agent", 1)
+		noSecrets(t, h, []string{strings.Repeat("A", 43)}, out, errs)
+	})
+	t.Run("revoked agent", func(t *testing.T) {
+		kf := filepath.Join(t.TempDir(), "agent.key")
+		tok := h.token(t)
+		tf := writeFile(t, t.TempDir(), "token", tok)
+		if code, _, errs := runAgent(t, "-hub", h.addr, "-key-file", kf, "-token-file", tf, "-host", "to-revoke", "c1"); code != 0 {
+			t.Fatalf("enrol: %d %q", code, errs)
+		}
+		cred, _ := enroll.LoadCredential(kf)
+		if err := h.st.RevokeAgent(context.Background(), "to-revoke", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		before := h.lines()
+		code, out, errs := runAgent(t, "-hub", h.addr, "-key-file", kf, "c1")
+		check(t, code, errs, h.lines()-before, "revoked", 1)
+		noSecrets(t, h, append(tokenSecrets(tok), cred.Key), out, errs)
+	})
+	t.Run("wrong certificate", func(t *testing.T) {
+		tok := h.tokenAt(t, time.Now(), time.Now().Add(time.Hour), strings.Repeat("cd", 32))
+		code, errs, n := run1(t, "wrongcert", tok)
+		check(t, code, errs, n, "does not match", 0)
+	})
+	t.Run("plaintext hub", func(t *testing.T) {
+		addr, _, _ := startHub(t)
+		tok, _, _ := enroll.NewToken(strings.Repeat("ab", 32))
+		kf := filepath.Join(t.TempDir(), "agent.key")
+		code, out, errs := runAgent(t, "-hub", addr, "-key-file", kf, "-token-file", writeFile(t, t.TempDir(), "token", tok), "-host", "x", "c1")
+		if code != 1 || strings.Count(errs, "\n") != 1 {
+			t.Errorf("code = %d, stderr = %q", code, errs)
+		}
+		noSecrets(t, h, tokenSecrets(tok), out, errs)
+		if _, err := os.Stat(kf); err == nil {
+			t.Error("a key file was written")
+		}
+	})
+}
+
+func TestNonLoopback(t *testing.T) {
+	dir := t.TempDir()
+	h := startTLSHub(t, dir)
+	_, port, _ := net.SplitHostPort(h.addr)
+	kf := filepath.Join(dir, "agent.key")
+	tf := writeFile(t, dir, "token", h.token(t))
+	code, _, errs := runAgent(t, "-hub", "0.0.0.0:"+port, "-key-file", kf, "-token-file", tf, "-host", "vps-1", "c1")
+	if code != 0 || errs != "" {
+		t.Fatalf("code = %d, stderr = %q", code, errs)
+	}
+	if got := h.col.get(); len(got) != 1 {
+		t.Errorf("lines = %+v", got)
+	}
+	// Without the flags the same address is refused.
+	if code, _, errs := runAgent(t, "-hub", "0.0.0.0:"+port, "c1"); code != 2 || strings.Count(errs, "\n") != 1 {
+		t.Errorf("without -key-file: code = %d, stderr = %q", code, errs)
+	}
+}
+
+func TestFlagErrors(t *testing.T) {
+	dir := t.TempDir()
+	tf := writeFile(t, dir, "token", "x")
+	cases := map[string][]string{
+		"key file without hub":        {"-key-file", filepath.Join(dir, "k")},
+		"token file without key":      {"-hub", "127.0.0.1:1", "-token-file", tf},
+		"no key file and no token":    {"-hub", "127.0.0.1:1", "-key-file", filepath.Join(dir, "k")},
+		"missing token file":          {"-hub", "127.0.0.1:1", "-key-file", filepath.Join(dir, "k"), "-token-file", filepath.Join(dir, "none")},
+		"token file that is no token": {"-hub", "127.0.0.1:1", "-key-file", filepath.Join(dir, "k"), "-token-file", tf},
+	}
+	for name, args := range cases {
+		code, _, errs := runAgent(t, args...)
+		if code != 2 || strings.Count(errs, "\n") != 1 || !strings.HasPrefix(errs, "agent: ") {
+			t.Errorf("%s: code = %d, stderr = %q", name, code, errs)
+		}
+	}
+	t.Setenv(tokenEnv, "something")
+	if code, _, errs := runAgentEnv(t, "-hub", "127.0.0.1:1"); code != 2 {
+		t.Errorf("token variable without key file: code = %d, stderr = %q", code, errs)
+	}
+}
+
+func TestTokenSources(t *testing.T) {
+	dir := t.TempDir()
+	h := startTLSHub(t, dir)
+	enrol := func(t *testing.T, name string, env string, args ...string) (int, string) {
+		t.Helper()
+		kf := filepath.Join(t.TempDir(), "agent.key")
+		t.Setenv(tokenEnv, env)
+		code, _, errs := runAgentEnv(t, append(append([]string{"-hub", h.addr, "-key-file", kf, "-host", name}, args...), "c1")...)
+		return code, errs
+	}
+	t.Run("file", func(t *testing.T) {
+		if code, errs := enrol(t, "f", "", "-token-file", writeFile(t, t.TempDir(), "t", h.token(t))); code != 0 {
+			t.Errorf("%d %q", code, errs)
+		}
+	})
+	t.Run("trailing newline and spaces", func(t *testing.T) {
+		if code, errs := enrol(t, "nl", "", "-token-file", writeFile(t, t.TempDir(), "t", "  "+h.token(t)+" \r\n\n")); code != 0 {
+			t.Errorf("%d %q", code, errs)
+		}
+	})
+	t.Run("variable", func(t *testing.T) {
+		if code, errs := enrol(t, "v", h.token(t)); code != 0 {
+			t.Errorf("%d %q", code, errs)
+		}
+	})
+	t.Run("both: the file wins", func(t *testing.T) {
+		if code, errs := enrol(t, "b", "not-a-token", "-token-file", writeFile(t, t.TempDir(), "t", h.token(t))); code != 0 {
+			t.Errorf("%d %q", code, errs)
+		}
+	})
+	t.Run("neither", func(t *testing.T) {
+		if code, _ := enrol(t, "n", ""); code != 2 {
+			t.Errorf("code = %d", code)
+		}
+	})
+	t.Run("a token where a path belongs", func(t *testing.T) {
+		tok := h.token(t)
+		secret, _, _ := enroll.ParseToken(tok)
+		code, errs := enrol(t, "p", "", "-token-file", tok)
+		if code != 2 || strings.Contains(errs, secret) || !strings.Contains(errs, "path") {
+			t.Errorf("code = %d, stderr = %q", code, errs)
+		}
+	})
+	t.Run("existing key file ignores the token", func(t *testing.T) {
+		kf := filepath.Join(t.TempDir(), "agent.key")
+		t.Setenv(tokenEnv, "")
+		if code, _, errs := runAgentEnv(t, "-hub", h.addr, "-key-file", kf, "-host", "again", "-token-file", writeFile(t, t.TempDir(), "t", h.token(t)), "c1"); code != 0 {
+			t.Fatalf("%d %q", code, errs)
+		}
+		src := &fakeSource{r: io.NopCloser(bytes.NewReader(oneLine)), daemonName: "docker-host"}
+		var out, errb safeBuf
+		if code := run(context.Background(), []string{"-hub", h.addr, "-key-file", kf, "-token-file", "/nonexistent/token", "c1"}, src, &out, &errb); code != 0 {
+			t.Errorf("code = %d, stderr = %q", code, errb.String())
+		}
+		if src.daemonCalls.Load() != 0 {
+			t.Error("asked Docker for the host name of an enrolled agent")
+		}
+		if code, _, errs := runAgentEnv(t, "-hub", h.addr, "-key-file", kf, "-host", "different", "c1"); code != 2 || strings.Count(errs, "\n") != 1 {
+			t.Errorf("different -host: code = %d, stderr = %q", code, errs)
+		}
+	})
+	t.Run("bad key file folder keeps the token", func(t *testing.T) {
+		tok := h.token(t)
+		tf := writeFile(t, t.TempDir(), "t", tok)
+		t.Setenv(tokenEnv, "")
+		if code, _, errs := runAgentEnv(t, "-hub", h.addr, "-key-file", filepath.Join(t.TempDir(), "no", "such", "k"), "-token-file", tf, "-host", "x", "c1"); code != 1 {
+			t.Errorf("code = %d, stderr = %q", code, errs)
+		}
+		if code, errs := enrol(t, "afterwards", "", "-token-file", tf); code != 0 {
+			t.Errorf("the token was spent: %d %q", code, errs)
+		}
+	})
+	t.Run("damaged key file", func(t *testing.T) {
+		kf := writeFile(t, t.TempDir(), "agent.key", "garbage")
+		t.Setenv(tokenEnv, "")
+		code, _, errs := runAgentEnv(t, "-hub", h.addr, "-key-file", kf, "-token-file", writeFile(t, t.TempDir(), "t", h.token(t)), "-host", "x", "c1")
+		if b, _ := os.ReadFile(kf); code != 1 || string(b) != "garbage" || strings.Count(errs, "\n") != 1 {
+			t.Errorf("code = %d, stderr = %q, file = %q", code, errs, b)
+		}
+	})
+}
+
+func TestStoreHoldsOnlyHashes(t *testing.T) {
+	dir := t.TempDir()
+	h := startTLSHub(t, dir)
+	tok := h.token(t)
+	secret, _, _ := enroll.ParseToken(tok)
+	kf := filepath.Join(dir, "agent.key")
+	code, _, errs := runAgent(t, "-hub", h.addr, "-key-file", kf, "-token-file", writeFile(t, dir, "token", tok), "-host", "vps-1", "c1")
+	if code != 0 {
+		t.Fatalf("code = %d, stderr = %q", code, errs)
+	}
+	cred, err := enroll.LoadCredential(kf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{h.db, h.db + "-wal", h.pem} {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			if f == h.db+"-wal" {
+				continue
+			}
+			t.Fatal(err)
+		}
+		for name, secretText := range map[string]string{"token secret": secret, "agent key": cred.Key} {
+			if bytes.Contains(b, []byte(secretText)) {
+				t.Errorf("%s holds the %s", filepath.Base(f), name)
+			}
+		}
+	}
+	if b, _ := os.ReadFile(h.db + "-wal"); len(b) == 0 {
+		t.Log("no -wal content to search; the store file was searched")
+	}
+}
+
+func TestNoSecretsInOutput(t *testing.T) {
+	dir := t.TempDir()
+	h := startTLSHub(t, dir)
+	var all []string
+	var secrets []string
+	collect := func(code int, out, errs string) { all = append(all, out, errs) }
+
+	good := h.token(t)
+	gs, _, _ := enroll.ParseToken(good)
+	secrets = append(secrets, good, gs)
+	kf := filepath.Join(dir, "agent.key")
+	tf := writeFile(t, dir, "token", good)
+	collect(runAgent(t, "-hub", h.addr, "-key-file", kf, "-token-file", tf, "-host", "vps-1", "c1"))
+	cred, _ := enroll.LoadCredential(kf)
+	secrets = append(secrets, cred.Key)
+	collect(runAgent(t, "-hub", h.addr, "-key-file", kf, "c1")) // reconnect
+
+	collect(runAgent(t, "-hub", h.addr, "-key-file", filepath.Join(dir, "k2"), "-token-file", tf, "-host", "vps-2", "c1")) // used
+	bad := "lagg1." + strings.Repeat("S", 43) + ".short"
+	secrets = append(secrets, bad, strings.Repeat("S", 43))
+	collect(runAgent(t, "-hub", h.addr, "-key-file", filepath.Join(dir, "k3"), "-token-file", writeFile(t, dir, "bad", bad), "-host", "vps-3", "c1"))
+	collect(runAgent(t, "-hub", h.addr, "-key-file", filepath.Join(dir, "k4"), "-token-file", bad, "c1"))
+	t.Setenv(tokenEnv, "")
+	t.Setenv(tokenEnv, bad)
+	collect(runAgentEnv(t, "-hub", h.addr, "-key-file", filepath.Join(dir, "k5"), "c1"))
+	fresh := h.token(t)
+	fs, _, _ := enroll.ParseToken(fresh)
+	secrets = append(secrets, fresh, fs)
+	collect(runAgent(t, "-hub", h.addr, "-key-file", filepath.Join(dir, "k6"), "-token-file", fresh, "c1")) // token where a path belongs
+	wrongKey := strings.Repeat("W", 43)
+	secrets = append(secrets, wrongKey)
+	collect(runAgent(t, "-hub", h.addr, "-key-file", writeFile(t, dir, "k7", `{"key":"`+wrongKey+`","fingerprint":"`+h.fp+`","host":"x"}`), "c1"))
+	collect(runAgent(t, "-hub", h.addr, "-key-file", writeFile(t, dir, "k8", "damaged "+wrongKey), "c1"))
+	all = append(all, h.errs.String())
+
+	for _, text := range all {
+		for _, s := range secrets {
+			if strings.Contains(text, s) {
+				t.Errorf("output holds a secret: %q", text)
+			}
 		}
 	}
 }

@@ -1,17 +1,22 @@
 // Command agent follows the logs of every container, or of one, and prints
-// them, or with -hub sends them to a hub.
+// them, or with -hub sends them to a hub. With -key-file the link is encrypted
+// and the agent enrols once, with a join token from `hub token`, then keeps
+// its key in that file.
 package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/samred-adebayo/logs-aggregator/internal/dockerlogs"
+	"github.com/samred-adebayo/logs-aggregator/internal/enroll"
 	"github.com/samred-adebayo/logs-aggregator/internal/follow"
 	"github.com/samred-adebayo/logs-aggregator/internal/hub"
 	"github.com/samred-adebayo/logs-aggregator/internal/logline"
@@ -52,11 +57,45 @@ func (h hostSink) Send(l logline.Line) error {
 	return h.next.Send(l)
 }
 
+// tokenEnv is the environment variable that can hold a join token.
+const tokenEnv = "LOGS_AGGREGATOR_TOKEN"
+
+// readToken returns the secret and hub fingerprint of the join token given in
+// -token-file or, failing that, in the environment. Its errors never quote the
+// token. The second result is the exit code to use with a non-nil error.
+func readToken(tokenFile, keyFile string) (secret, fingerprint string, code int, err error) {
+	var text string
+	switch {
+	case tokenFile != "":
+		if strings.HasPrefix(tokenFile, "lagg1.") {
+			return "", "", 2, errors.New("-token-file takes the path of a file that holds the token, not the token itself")
+		}
+		b, rerr := os.ReadFile(tokenFile)
+		if rerr != nil {
+			return "", "", 2, fmt.Errorf("-token-file: %w", rerr)
+		}
+		text = string(b)
+	case os.Getenv(tokenEnv) != "":
+		text = os.Getenv(tokenEnv)
+	default:
+		return "", "", 2, fmt.Errorf("no key file at %s and no join token: make one with `hub token` and give it in -token-file or %s", keyFile, tokenEnv)
+	}
+	secret, fingerprint, perr := enroll.ParseToken(strings.TrimSpace(text))
+	if perr != nil {
+		return "", "", 2, fmt.Errorf("join token: %w", perr)
+	}
+	return secret, fingerprint, 0, nil
+}
+
 func run(ctx context.Context, args []string, src source, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("agent", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	fs.Usage = func() { fmt.Fprintln(stderr, "usage: agent [-hub address] [-host name] [container-name-or-id]") }
-	hubAddr := fs.String("hub", "", "send lines to the hub at this loopback address instead of printing them")
+	fs.Usage = func() {
+		fmt.Fprintln(stderr, "usage: agent [-hub address [-key-file path [-token-file path]]] [-host name] [container-name-or-id]")
+	}
+	hubAddr := fs.String("hub", "", "send lines to the hub at this address instead of printing them; without -key-file it must be a loopback address")
+	keyFile := fs.String("key-file", "", "encrypt the link and keep this agent's key in this file; the first run enrols with a join token")
+	tokenFile := fs.String("token-file", "", "file holding the join token for the first run (or set "+tokenEnv+")")
 	hostName := fs.String("host", "", "name of this Docker host, sent on every line (default: the Docker daemon's name)")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -66,20 +105,81 @@ func run(ctx context.Context, args []string, src source, stdout, stderr io.Write
 		return 2
 	}
 
-	if *hubAddr != "" && !hub.IsLoopback(*hubAddr) {
-		fmt.Fprintf(stderr, "agent: -hub %s is not a loopback address; the link is not encrypted yet\n", *hubAddr)
+	secure := *keyFile != ""
+	if secure && *hubAddr == "" {
+		fmt.Fprintln(stderr, "agent: -key-file needs -hub")
 		return 2
 	}
+	if *hubAddr != "" && !secure {
+		if *tokenFile != "" || os.Getenv(tokenEnv) != "" {
+			fmt.Fprintln(stderr, "agent: a join token needs -key-file, to keep the key it is swapped for")
+			return 2
+		}
+		if !hub.IsLoopback(*hubAddr) {
+			fmt.Fprintf(stderr, "agent: -hub %s is not a loopback address; pass -key-file to encrypt the link\n", *hubAddr)
+			return 2
+		}
+	}
 
-	// The host is asked of the daemon once, and only when -host is not given.
+	// With a key file that exists, the agent is enrolled: its host is the one
+	// saved there and any token is ignored.
+	var cred enroll.Credential
+	enrolled := false
+	var tokenSecret, tokenFP string
+	if secure {
+		c, err := enroll.LoadCredential(*keyFile)
+		switch {
+		case err == nil:
+			cred, enrolled = c, true
+			if *hostName != "" && *hostName != c.Host {
+				fmt.Fprintf(stderr, "agent: -host %q is not the host this agent enrolled as (%q); delete %s and enrol again to change it\n", *hostName, c.Host, *keyFile)
+				return 2
+			}
+		case os.IsNotExist(err):
+			var code int
+			if tokenSecret, tokenFP, code, err = readToken(*tokenFile, *keyFile); err != nil {
+				fmt.Fprintf(stderr, "agent: %v\n", err)
+				return code
+			}
+		default:
+			fmt.Fprintf(stderr, "agent: %v\n", err)
+			return 1
+		}
+	}
+
+	// The host is asked of the daemon once, and only when it is neither given
+	// nor saved.
 	host := *hostName
-	if host == "" {
+	if enrolled {
+		host = cred.Host
+	} else if host == "" {
 		n, err := src.DaemonName(ctx)
 		if err != nil {
 			fmt.Fprintf(stderr, "agent: docker system info: %v\n", err)
 			return 1
 		}
 		host = n
+	}
+
+	if secure && !enrolled {
+		// Check the folder first, so a bad path does not waste the token.
+		if err := enroll.CheckWritable(*keyFile); err != nil {
+			fmt.Fprintf(stderr, "agent: %v\n", err)
+			return 1
+		}
+		key, err := hub.Enroll(ctx, *hubAddr, tokenFP, tokenSecret, host)
+		if err != nil {
+			if ctx.Err() != nil {
+				return 0
+			}
+			fmt.Fprintf(stderr, "agent: %v\n", err)
+			return 1
+		}
+		cred = enroll.Credential{Key: key, Fingerprint: tokenFP, Host: host}
+		if err := enroll.SaveCredential(*keyFile, cred); err != nil {
+			fmt.Fprintf(stderr, "agent: enrolled, but the key could not be saved, so the token is spent; revoke the host with `hub revoke` and enrol again: %v\n", err)
+			return 1
+		}
 	}
 
 	var sink logline.Sink
@@ -89,7 +189,13 @@ func run(ctx context.Context, args []string, src source, stdout, stderr io.Write
 		var cancel context.CancelFunc
 		runCtx, cancel = context.WithCancel(ctx)
 		defer cancel()
-		c, err := hub.Dial(ctx, *hubAddr, cancel)
+		var c *hub.Client
+		var err error
+		if secure {
+			c, err = hub.DialTLS(ctx, *hubAddr, cred.Fingerprint, cred.Key, cancel)
+		} else {
+			c, err = hub.Dial(ctx, *hubAddr, cancel)
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return 0

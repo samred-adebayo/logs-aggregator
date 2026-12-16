@@ -1,10 +1,12 @@
 // Command hub receives log lines from agents over gRPC and stores them, serves them as a JSON API on a
 // second loopback address (-web), deletes lines older than -retention (30 days by default), and
-// `hub query` reads them back.
+// `hub query` reads them back. With -tls-file the link is encrypted and only enrolled agents may
+// send: `hub token` makes a one-time join token for a new agent and `hub revoke` shuts an agent out.
 package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -18,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/samred-adebayo/logs-aggregator/internal/enroll"
 	"github.com/samred-adebayo/logs-aggregator/internal/hub"
 	"github.com/samred-adebayo/logs-aggregator/internal/logline"
 	"github.com/samred-adebayo/logs-aggregator/internal/store"
@@ -75,32 +78,43 @@ func main() {
 	os.Exit(code)
 }
 
-func parseFlags(args []string, stderr io.Writer) (addr, web, db string, retention time.Duration, err error) {
+// config is what the hub's flags say.
+type config struct {
+	addr, web, db, tlsFile string
+	retention              time.Duration
+}
+
+func parseFlags(args []string, stderr io.Writer) (config, error) {
+	var c config
 	fs := flag.NewFlagSet("hub", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "usage: hub [-addr address] [-web address] [-db path] [-retention age]")
+		fmt.Fprintln(stderr, "usage: hub [-addr address] [-web address] [-db path] [-retention age] [-tls-file path]")
 		fmt.Fprintln(stderr, "usage: hub query -container name [-host name] [-since time] [-n count] [-db path]")
+		fmt.Fprintln(stderr, "usage: hub token -tls-file path [-db path]")
+		fmt.Fprintln(stderr, "usage: hub revoke [-db path] host")
 	}
-	fs.StringVar(&addr, "addr", defaultAddr, "loopback address to listen on")
-	fs.StringVar(&web, "web", defaultWeb, "loopback address of the JSON API")
-	fs.StringVar(&db, "db", defaultDB, "path of the SQLite store")
+	fs.StringVar(&c.addr, "addr", defaultAddr, "address to listen on for agents; any address with -tls-file, otherwise loopback only")
+	fs.StringVar(&c.web, "web", defaultWeb, "loopback address of the JSON API")
+	fs.StringVar(&c.db, "db", defaultDB, "path of the SQLite store")
+	fs.StringVar(&c.tlsFile, "tls-file", "", "encrypt the link and accept only enrolled agents; the hub's certificate and key live in this file, which it creates if missing")
 	retentionStr := fmt.Sprintf("%dd", int(defaultRetention/(24*time.Hour)))
 	fs.StringVar(&retentionStr, "retention", retentionStr, "delete lines older than this: days such as 30d, a duration such as 36h, or 0 to keep every line")
 	if err := fs.Parse(args); err != nil {
-		return "", "", "", 0, err
+		return config{}, err
 	}
 	if fs.NArg() > 0 {
 		fs.Usage()
-		return "", "", "", 0, fmt.Errorf("unexpected argument %q", fs.Arg(0))
+		return config{}, fmt.Errorf("unexpected argument %q", fs.Arg(0))
 	}
-	if retention, err = parseRetention(retentionStr); err != nil {
+	var err error
+	if c.retention, err = parseRetention(retentionStr); err != nil {
 		err = fmt.Errorf("-retention: %w", err)
 		fmt.Fprintf(stderr, "hub: %v\n", err)
 		fs.Usage()
-		return "", "", "", 0, err
+		return config{}, err
 	}
-	return addr, web, db, retention, nil
+	return c, nil
 }
 
 // clean deletes the lines older than age at once, then on every tick, until
@@ -133,17 +147,32 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "query" {
 		return runQuery(ctx, args[1:], stdout, stderr)
 	}
-	addr, web, db, retention, err := parseFlags(args, stderr)
+	if len(args) > 0 && args[0] == "token" {
+		return runToken(args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "revoke" {
+		return runRevoke(ctx, args[1:], stderr)
+	}
+	cfg, err := parseFlags(args, stderr)
 	if err != nil {
 		return 2
 	}
-	if !hub.IsLoopback(addr) {
-		fmt.Fprintf(stderr, "hub: -addr %s is not a loopback address; the link is not encrypted yet\n", addr)
+	addr, web, db, retention := cfg.addr, cfg.web, cfg.db, cfg.retention
+	if cfg.tlsFile == "" && !hub.IsLoopback(addr) {
+		fmt.Fprintf(stderr, "hub: -addr %s is not a loopback address; pass -tls-file to encrypt the link first\n", addr)
 		return 2
 	}
 	if !hub.IsLoopback(web) {
 		fmt.Fprintf(stderr, "hub: -web %s is not a loopback address; the page has no login yet\n", web)
 		return 2
+	}
+	var cert tls.Certificate
+	if cfg.tlsFile != "" {
+		var err error
+		if cert, _, err = enroll.LoadOrCreateCert(cfg.tlsFile); err != nil {
+			fmt.Fprintf(stderr, "hub: %v\n", err)
+			return 1
+		}
 	}
 	st, err := store.Open(db)
 	if err != nil {
@@ -181,7 +210,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		stopServers()
 	}
 	wg.Add(2)
-	go func() { defer wg.Done(); finish(hub.Serve(sctx, lis, st, stderr)) }()
+	go func() {
+		defer wg.Done()
+		if cfg.tlsFile != "" {
+			finish(hub.ServeTLS(sctx, lis, cert, st, st, stderr))
+		} else {
+			finish(hub.Serve(sctx, lis, st, stderr))
+		}
+	}()
 	go func() { defer wg.Done(); finish(webapi.Serve(sctx, webLis, st, stderr)) }()
 	if retention > 0 {
 		// One goroutine does every clean-up, so two never overlap. It stops with
@@ -260,5 +296,101 @@ func runQuery(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		fmt.Fprintf(stderr, "hub query: %v\n", err)
 		return 1
 	}
+	return 0
+}
+
+// tokenLife is how long a join token works.
+const tokenLife = time.Hour
+
+// runToken makes a one-time join token for a new agent. It needs the hub's
+// store and TLS file to exist already, so it never creates either: a token
+// made against a file the hub would later replace would never work.
+func runToken(args []string, stdout, stderr io.Writer) int {
+	var db, tlsFile string
+	fs := flag.NewFlagSet("hub token", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() { fmt.Fprintln(stderr, "usage: hub token -tls-file path [-db path]") }
+	fs.StringVar(&tlsFile, "tls-file", "", "the hub's TLS file (required)")
+	fs.StringVar(&db, "db", defaultDB, "path of the SQLite store")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 || tlsFile == "" {
+		if tlsFile == "" {
+			fmt.Fprintln(stderr, "hub token: -tls-file is required")
+		} else {
+			fmt.Fprintf(stderr, "hub token: unexpected argument %q\n", fs.Arg(0))
+		}
+		fs.Usage()
+		return 2
+	}
+	for _, f := range []string{db, tlsFile} {
+		if _, err := os.Stat(f); errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintf(stderr, "hub token: %s does not exist; start the hub first\n", f)
+			return 1
+		}
+	}
+	_, fp, err := enroll.LoadCert(tlsFile)
+	if err != nil {
+		fmt.Fprintf(stderr, "hub token: %v\n", err)
+		return 1
+	}
+	token, secret, err := enroll.NewToken(fp)
+	if err != nil {
+		fmt.Fprintf(stderr, "hub token: %v\n", err)
+		return 1
+	}
+	st, err := store.Open(db)
+	if err != nil {
+		fmt.Fprintf(stderr, "hub token: %v\n", err)
+		return 1
+	}
+	now := time.Now()
+	err = st.AddToken(context.Background(), enroll.Hash(secret), now, now.Add(tokenLife))
+	if cerr := st.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "hub token: %v\n", err)
+		return 1
+	}
+	fmt.Fprintln(stdout, token)
+	fmt.Fprintf(stderr, "hub token: works once and expires at %s\n", now.Add(tokenLife).Format(time.RFC3339))
+	return 0
+}
+
+// runRevoke shuts the agent of a host out.
+func runRevoke(ctx context.Context, args []string, stderr io.Writer) int {
+	var db string
+	fs := flag.NewFlagSet("hub revoke", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() { fmt.Fprintln(stderr, "usage: hub revoke [-db path] host") }
+	fs.StringVar(&db, "db", defaultDB, "path of the SQLite store")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(stderr, "hub revoke: want exactly one host name")
+		fs.Usage()
+		return 2
+	}
+	if _, err := os.Stat(db); errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(stderr, "hub revoke: no store at %s\n", db)
+		return 1
+	}
+	st, err := store.Open(db)
+	if err != nil {
+		fmt.Fprintf(stderr, "hub revoke: %v\n", err)
+		return 1
+	}
+	err = st.RevokeAgent(ctx, fs.Arg(0), time.Now())
+	if cerr := st.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "hub revoke: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stderr, "hub revoke: agent of %q revoked; a connection that is open lasts until it ends, restart the hub to end it now\n", fs.Arg(0))
 	return 0
 }
