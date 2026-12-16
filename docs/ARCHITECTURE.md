@@ -27,6 +27,7 @@ flowchart LR
     hubserver["internal/hub: Server"]
     storage["internal/store: SQLite file"]
     hubquery["hub query"]
+    webapi["internal/webapi: JSON API"]
     webui["Web UI (not built)"]
   end
   browser["Browser (not built)"]
@@ -45,7 +46,9 @@ flowchart LR
   cmdhub --> hubserver
   hubserver --> storage
   hubquery --> storage
-  storage -.-> webui
+  storage --> webapi
+  cmdhub --> webapi
+  webapi -.-> webui
   webui -.-> browser
   hubclient -.-> tls
 
@@ -141,15 +144,34 @@ The agent has no buffer and no reconnect. When the link to the hub fails, `Clien
 - **Receives:** lines from `internal/hub` (through `Send`), and read calls from `cmd/hub`.
 - **Hands on:** `logline.Line` values, `Container` pairs and a `Cursor`.
 - **Files:** `internal/store/store.go`, `internal/store/store_test.go`.
-- **Worth knowing:** there is one table and one index, `lines_container_host_ts` on `(container, host, ts, id)`; `TestQueryPlans` checks that every statement `Containers` and `Between` run is a `SEARCH` on it, seeking on `container` and `host` separately. `Containers` jumps from one pair to the next with those seeks instead of reading every line. `Between` with an empty host reads each host's lines in index order and merges them, so up to `n` lines per host are held in memory. The store has one connection, so each result is closed before the next query. A line stored during paging with a time before the cursor is not returned by that run. Nothing outside the tests calls `Containers` or `Between` yet.
+- **Worth knowing:** there is one table and one index, `lines_container_host_ts` on `(container, host, ts, id)`; `TestQueryPlans` checks that every statement `Containers` and `Between` run is a `SEARCH` on it, seeking on `container` and `host` separately. `Containers` jumps from one pair to the next with those seeks instead of reading every line. `Between` with an empty host reads each host's lines in index order and merges them, so up to `n` lines per host are held in memory. The store has one connection, so each result is closed before the next query. A line stored during paging with a time before the cursor is not returned by that run. `internal/webapi` calls `Containers` and `Between`.
+
+## `internal/webapi`: stored lines as JSON
+
+- **Does:** serves a read-only JSON API with `net/http` ([ADR 0030](adr/0030-serve-json-api-over-http.md)). `NewHandler(Reader, errOut)` is the handler; `Serve(ctx, listener, Reader, errOut)` runs it with timeouts and, when `ctx` is done, shuts down within 500 ms and returns nil.
+  - `GET /api/containers`, optional `host`: `{"containers":[{"host":"vps-1","container":"web"}]}`, ordered by container then host. An empty store gives `[]`.
+  - `GET /api/lines`: `container` (required); `host` (optional, empty means every host); `start` and `end` (RFC 3339, optional, `start <= time < end`; write a `+` offset as `%2B`); `limit` (1 to 1000, default 500); `cursor` (the `next` of the previous page, sent with the other parameters unchanged). Lines come oldest first:
+    ```
+    {"lines":[{"time":"2026-12-06T14:00:00.000000001Z","host":"vps-1","container":"web",
+      "stream":"stdout","text":"�� raw","text_base64":"//4gcmF3","container_id":"...",
+      "image":"myapp:1.4","compose_project":"shop","compose_service":"web"}],
+     "next":"1796565600000000001.42"}
+    ```
+  - `time` always has 9 fractional digits, in UTC. `next` is `<ts>.<id>` when the page holds exactly `limit` lines, otherwise `null`, so a full last page is followed by one empty page. An unknown container gives `"lines":[]` and `"next":null`.
+  - `text` is always valid UTF-8, each invalid byte replaced by `�` (U+FFFD). Only when the stored text is not valid UTF-8, `text_base64` also holds the exact bytes.
+  - Errors are `{"error":"..."}`: 400 for a missing container or a bad time, limit, cursor or query string; 403 for a refused request; 404 for an unknown path; 405 (with `Allow`) for a method other than GET and HEAD; 500 with `internal error` for a store error (the cause goes to `errOut` as one `hub: ` line).
+- **Receives:** requests from the hub's own page, and `curl`, on the loopback `-web` address; reads from `internal/store` through a `Reader` interface (`Containers`, `Between`).
+- **Hands on:** JSON. Every response has `Content-Type: application/json`, `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`. No response has an `Access-Control-` header.
+- **Files:** `internal/webapi/webapi.go`, `internal/webapi/webapi_test.go`.
+- **Worth knowing:** a request is refused with 403 when its `Host` (any port) is not `localhost` or a loopback IP, when `Sec-Fetch-Site` is present and is not `same-origin` or `none`, or when `Origin` is present and differs from `Host`. A line stored with no host is listed with `"host":""`, but an empty `host` parameter means every host, so such lines cannot be fetched alone. Nothing logs per request. Reads and agent writes share the store's one connection.
 
 ## `cmd/hub`: the program that receives
 
-- **Does:** listens for agents on `-addr` (default `127.0.0.1:7070`), writes `hub: listening on <addr>` to stderr, and serves the `Hub` service. It saves every line to a SQLite file at `-db` (default `logs.db`, created with mode 0600), and writes nothing to stdout. `hub query -container name [-host name] [-since time] [-n count] [-db path]` prints the last N lines (default 100) at or after the time, oldest first.
-- **Receives:** the `-addr` and `-db` flags, and lines from agents over gRPC.
-- **Hands on:** lines to `internal/store`; `hub query` prints them back through `logline.Format`. It serves no web page.
+- **Does:** listens for agents on `-addr` (default `127.0.0.1:7070`) and serves the `Hub` service, and serves the JSON API of `internal/webapi` on `-web` (default `127.0.0.1:7071`). When both are bound it writes `hub: listening on <addr>` and `hub: web API on http://<addr>` to stderr in one write. If either server fails, it stops the other and exits 1; it closes the store only after both have returned. It saves every line to a SQLite file at `-db` (default `logs.db`, created with mode 0600), and writes nothing to stdout. `hub query -container name [-host name] [-since time] [-n count] [-db path]` prints the last N lines (default 100) at or after the time, oldest first.
+- **Receives:** the `-addr`, `-web` and `-db` flags, and lines from agents over gRPC.
+- **Hands on:** lines to `internal/store`; `hub query` prints them back through `logline.Format`; the web address serves the JSON API, and the page itself is not built.
 - **Files:** `cmd/hub/main.go`, `cmd/hub/main_test.go`.
-- **Worth knowing:** a non-loopback `-addr` is refused with exit code 2, for the same reason as in the agent.
+- **Worth knowing:** a non-loopback `-addr` is refused with exit code 2, for the same reason as in the agent. A non-loopback `-web` is refused with exit code 2 too, because the page has no login yet ([ADR 0030](adr/0030-serve-json-api-over-http.md)).
 
 ## Dependencies
 
@@ -177,7 +199,7 @@ GOOS=linux go list -deps ./cmd/agent | grep winio
 
 Each item names the roadmap phase in [docs/PLAN.md](PLAN.md) that is meant to build it. None of them is designed here.
 
-- The web UI and live tail in the browser: not built (Phases 5 and 6).
+- The web UI and live tail in the browser: not built (Phases 5 and 6). The JSON API the page will use is built (`internal/webapi`).
 - Encryption of the link and agent authentication: not built (Phase 8). Until then both binaries accept loopback addresses only.
 - Any address that is not loopback: refused by both binaries until the link is encrypted (Phase 8). Where the hub runs and how the agent reaches it are decided in [ADR 0017](adr/0017-deploy-agent-and-hub.md): a second container on the same VPS, deployed in Phase 9.
 - Reconnecting or buffering when the hub is lost: not built (Phase 7).
@@ -189,6 +211,7 @@ Each item names the roadmap phase in [docs/PLAN.md](PLAN.md) that is meant to bu
 
 ```
 go run ./cmd/hub -db logs.db
+curl -s http://127.0.0.1:7071/api/containers
 go run ./cmd/agent -hub 127.0.0.1:7070
 go run ./cmd/hub query -container <name> -n 20
 ```

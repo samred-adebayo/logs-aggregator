@@ -44,6 +44,7 @@ Big or hard-to-undo choices get an ADR in `docs/adr/`, drafted in the plan of th
 7. A line is identified by its host and container name, and also carries container ID, image and compose project and service. See [ADR 0018](adr/0018-identify-lines-by-host-and-container-name.md).
 8. Storage: one SQLite file, through the pure-Go modernc.org/sqlite driver. See [ADR 0008](adr/0008-store-lines-in-sqlite.md).
 9. Deployment: the hub and the agent as two containers on the same VPS, the agent dialling the hub. See [ADR 0017](adr/0017-deploy-agent-and-hub.md).
+10. The hub serves stored lines to the page as a JSON API over `net/http`, on a second loopback listener. See [ADR 0030](adr/0030-serve-json-api-over-http.md).
 
 **Still open (each one an ADR):**
 - **Delivery guarantee:** when the link drops, are lines lost, or resent (and possibly duplicated)? Where does the agent buffer, and how much? Settled in Phase 7.

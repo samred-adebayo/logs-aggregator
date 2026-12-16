@@ -3,8 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,15 +39,15 @@ func (s *safeBuf) String() string {
 }
 
 func TestParseFlags(t *testing.T) {
-	addr, db, err := parseFlags(nil, io.Discard)
-	if err != nil || addr != "127.0.0.1:7070" || db != "logs.db" {
-		t.Errorf("default = %q, %q, %v", addr, db, err)
+	addr, web, db, err := parseFlags(nil, io.Discard)
+	if err != nil || addr != "127.0.0.1:7070" || web != "127.0.0.1:7071" || db != "logs.db" {
+		t.Errorf("default = %q, %q, %q, %v", addr, web, db, err)
 	}
-	addr, db, err = parseFlags([]string{"-addr", "127.0.0.1:9000", "-db", "/x/y.db"}, io.Discard)
-	if err != nil || addr != "127.0.0.1:9000" || db != "/x/y.db" {
-		t.Errorf("flags = %q, %q, %v", addr, db, err)
+	addr, web, db, err = parseFlags([]string{"-addr", "127.0.0.1:9000", "-web", "127.0.0.1:9001", "-db", "/x/y.db"}, io.Discard)
+	if err != nil || addr != "127.0.0.1:9000" || web != "127.0.0.1:9001" || db != "/x/y.db" {
+		t.Errorf("flags = %q, %q, %q, %v", addr, web, db, err)
 	}
-	if _, _, err = parseFlags([]string{"extra"}, io.Discard); err == nil {
+	if _, _, _, err = parseFlags([]string{"extra"}, io.Discard); err == nil {
 		t.Error("extra arg: no error")
 	}
 }
@@ -55,7 +58,9 @@ func startHub(t *testing.T, db string, out, errb *safeBuf) (addr string, cancel 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	codes = make(chan int, 1)
-	go func() { codes <- run(ctx, []string{"-addr", "127.0.0.1:0", "-db", db}, out, errb) }()
+	go func() {
+		codes <- run(ctx, []string{"-addr", "127.0.0.1:0", "-web", "127.0.0.1:0", "-db", db}, out, errb)
+	}()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		s := errb.String()
@@ -325,5 +330,167 @@ func TestRunLoopback(t *testing.T) {
 		if strings.Count(errb.String(), "\n") != 1 {
 			t.Errorf("%s: stderr = %q", addr, errb.String())
 		}
+	}
+}
+
+// webAddr reads the web address from the hub's start lines.
+func webAddr(t *testing.T, errb *safeBuf) string {
+	t.Helper()
+	s := errb.String()
+	i := strings.Index(s, "web API on http://")
+	if i < 0 {
+		t.Fatalf("no web line in %q", s)
+	}
+	rest := s[i+len("web API on http://"):]
+	return strings.TrimSpace(rest[:strings.Index(rest, "\n")])
+}
+
+type webLines struct {
+	Lines []struct {
+		Text       string `json:"text"`
+		TextBase64 string `json:"text_base64"`
+	} `json:"lines"`
+	Next *string `json:"next"`
+}
+
+// waitLines polls the web API until the container has n lines.
+func waitLines(t *testing.T, web, container string, n int) webLines {
+	t.Helper()
+	var r webLines
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		resp, err := http.Get("http://" + web + "/api/lines?limit=1000&container=" + container)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r = webLines{}
+		err = json.NewDecoder(resp.Body).Decode(&r)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != 200 {
+			t.Fatalf("status %d, err %v", resp.StatusCode, err)
+		}
+		if len(r.Lines) == n {
+			return r
+		}
+	}
+	t.Fatalf("web API never showed %d lines, last %d", n, len(r.Lines))
+	return r
+}
+
+func TestWebServes(t *testing.T) {
+	var out, errb safeBuf
+	addr, cancel, codes := startHub(t, tempDB(t), &out, &errb)
+	web := webAddr(t, &errb)
+	at := time.Date(2026, 12, 6, 14, 0, 0, 0, time.UTC)
+	sendVia(t, addr,
+		logline.Line{Time: at, Container: "web", Host: "h", Stream: logstream.Stdout, Text: "hello"},
+		logline.Line{Time: at.Add(1), Container: "web", Host: "h", Stream: logstream.Stderr, Text: "\xff\xfe raw"})
+	r := waitLines(t, web, "web", 2)
+	if r.Lines[0].Text != "hello" || r.Lines[0].TextBase64 != "" || r.Lines[1].Text != "\uFFFD\uFFFD raw" || r.Lines[1].TextBase64 != "//4gcmF3" {
+		t.Errorf("lines = %+v", r.Lines)
+	}
+	resp, err := http.Get("http://" + web + "/api/containers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if strings.TrimSpace(string(body)) != `{"containers":[{"host":"h","container":"web"}]}` {
+		t.Errorf("containers = %s", body)
+	}
+	cancel()
+	if code := <-codes; code != 0 {
+		t.Errorf("code = %d", code)
+	}
+}
+
+func TestWebLoopback(t *testing.T) {
+	for _, web := range []string{":7071", "0.0.0.0:7071", "192.168.1.2:7071", ""} {
+		var out, errb safeBuf
+		db := tempDB(t)
+		code := run(context.Background(), []string{"-addr", "127.0.0.1:0", "-web", web, "-db", db}, &out, &errb)
+		s := errb.String()
+		if code != 2 || strings.Count(s, "\n") != 1 || !strings.Contains(s, "login") {
+			t.Errorf("%q: code = %d, stderr = %q", web, code, s)
+		}
+		if _, err := os.Stat(db); err == nil {
+			t.Errorf("%q: store file created", web)
+		}
+	}
+}
+
+func TestWebListenError(t *testing.T) {
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	free, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := free.Addr().String()
+	free.Close()
+	var out, errb safeBuf
+	code := run(context.Background(), []string{"-addr", addr, "-web", taken.Addr().String(), "-db", tempDB(t)}, &out, &errb)
+	s := errb.String()
+	if code != 1 || !strings.HasPrefix(s, "hub: ") || strings.Count(s, "\n") != 1 {
+		t.Errorf("code = %d, stderr = %q", code, s)
+	}
+	again, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Errorf("gRPC port not released: %v", err)
+	} else {
+		again.Close()
+	}
+}
+
+func TestRunCancelWeb(t *testing.T) {
+	var out, errb safeBuf
+	addr, cancel, codes := startHub(t, tempDB(t), &out, &errb)
+	web := webAddr(t, &errb)
+	c, err := hub.Dial(context.Background(), addr, func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	idle, err := net.Dial("tcp", web)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idle.Close()
+	cancel()
+	select {
+	case code := <-codes:
+		if code != 0 {
+			t.Errorf("code = %d", code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("run did not return within 1s")
+	}
+	for _, a := range []string{addr, web} {
+		if conn, err := net.DialTimeout("tcp", a, time.Second); err == nil {
+			conn.Close()
+			t.Errorf("%s still accepts connections", a)
+		}
+	}
+}
+
+func TestWebQuiet(t *testing.T) {
+	var out, errb safeBuf
+	addr, cancel, codes := startHub(t, tempDB(t), &out, &errb)
+	web := webAddr(t, &errb)
+	var lines []logline.Line
+	for i := 0; i < 100; i++ {
+		lines = append(lines, logline.Line{Time: time.Date(2026, 12, 6, 14, 0, 0, i, time.UTC), Container: "web", Stream: logstream.Stdout, Text: fmt.Sprint(i)})
+	}
+	sendVia(t, addr, lines...)
+	waitLines(t, web, "web", 100)
+	cancel()
+	if code := <-codes; code != 0 {
+		t.Errorf("code = %d", code)
+	}
+	s := errb.String()
+	if out.String() != "" || strings.Count(s, "\n") != 2 || !strings.HasPrefix(s, "hub: listening on ") || !strings.Contains(s, "\nhub: web API on http://") {
+		t.Errorf("stdout = %q, stderr = %q", out.String(), s)
 	}
 }

@@ -1,4 +1,5 @@
-// Command hub receives log lines from agents over gRPC and stores them; `hub query` reads them back.
+// Command hub receives log lines from agents over gRPC and stores them, serves them as a JSON API on a
+// second loopback address (-web), and `hub query` reads them back.
 package main
 
 import (
@@ -10,16 +11,19 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/samred-adebayo/logs-aggregator/internal/hub"
 	"github.com/samred-adebayo/logs-aggregator/internal/logline"
 	"github.com/samred-adebayo/logs-aggregator/internal/store"
+	"github.com/samred-adebayo/logs-aggregator/internal/webapi"
 )
 
 const (
 	defaultAddr = "127.0.0.1:7070"
+	defaultWeb  = "127.0.0.1:7071"
 	defaultDB   = "logs.db"
 )
 
@@ -30,35 +34,40 @@ func main() {
 	os.Exit(code)
 }
 
-func parseFlags(args []string, stderr io.Writer) (addr, db string, err error) {
+func parseFlags(args []string, stderr io.Writer) (addr, web, db string, err error) {
 	fs := flag.NewFlagSet("hub", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "usage: hub [-addr address] [-db path]")
+		fmt.Fprintln(stderr, "usage: hub [-addr address] [-web address] [-db path]")
 		fmt.Fprintln(stderr, "usage: hub query -container name [-host name] [-since time] [-n count] [-db path]")
 	}
 	fs.StringVar(&addr, "addr", defaultAddr, "loopback address to listen on")
+	fs.StringVar(&web, "web", defaultWeb, "loopback address of the JSON API")
 	fs.StringVar(&db, "db", defaultDB, "path of the SQLite store")
 	if err := fs.Parse(args); err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	if fs.NArg() > 0 {
 		fs.Usage()
-		return "", "", fmt.Errorf("unexpected argument %q", fs.Arg(0))
+		return "", "", "", fmt.Errorf("unexpected argument %q", fs.Arg(0))
 	}
-	return addr, db, nil
+	return addr, web, db, nil
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "query" {
 		return runQuery(ctx, args[1:], stdout, stderr)
 	}
-	addr, db, err := parseFlags(args, stderr)
+	addr, web, db, err := parseFlags(args, stderr)
 	if err != nil {
 		return 2
 	}
 	if !hub.IsLoopback(addr) {
 		fmt.Fprintf(stderr, "hub: -addr %s is not a loopback address; the link is not encrypted yet\n", addr)
+		return 2
+	}
+	if !hub.IsLoopback(web) {
+		fmt.Fprintf(stderr, "hub: -web %s is not a loopback address; the page has no login yet\n", web)
 		return 2
 	}
 	st, err := store.Open(db)
@@ -72,12 +81,34 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		st.Close()
 		return 1
 	}
-	fmt.Fprintf(stderr, "hub: listening on %s\n", lis.Addr())
-	code := 0
-	if err := hub.Serve(ctx, lis, st, stderr); err != nil {
+	webLis, err := net.Listen("tcp", web)
+	if err != nil {
 		fmt.Fprintf(stderr, "hub: %v\n", err)
-		code = 1
+		lis.Close()
+		st.Close()
+		return 1
 	}
+	fmt.Fprintf(stderr, "hub: listening on %s\nhub: web API on http://%s\n", lis.Addr(), webLis.Addr())
+
+	// Both servers run until ctx is done; if one fails, stop the other.
+	sctx, stopServers := context.WithCancel(ctx)
+	defer stopServers()
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	code := 0
+	finish := func(err error) {
+		if err != nil {
+			mu.Lock()
+			fmt.Fprintf(stderr, "hub: %v\n", err)
+			code = 1
+			mu.Unlock()
+		}
+		stopServers()
+	}
+	wg.Add(2)
+	go func() { defer wg.Done(); finish(hub.Serve(sctx, lis, st, stderr)) }()
+	go func() { defer wg.Done(); finish(webapi.Serve(sctx, webLis, st, stderr)) }()
+	wg.Wait()
 	if err := st.Close(); err != nil {
 		fmt.Fprintf(stderr, "hub: %v\n", err)
 		code = 1
