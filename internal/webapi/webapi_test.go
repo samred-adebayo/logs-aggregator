@@ -1,0 +1,357 @@
+package webapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/samred-adebayo/logs-aggregator/internal/logline"
+	"github.com/samred-adebayo/logs-aggregator/internal/logstream"
+	"github.com/samred-adebayo/logs-aggregator/internal/store"
+)
+
+type safeBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *safeBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *safeBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func newStore(t *testing.T, lines ...logline.Line) *store.Store {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	if err := st.Append(lines...); err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+var base = time.Date(2026, 12, 6, 14, 0, 0, 0, time.UTC)
+
+func mk(host, container string, d time.Duration, text string) logline.Line {
+	return logline.Line{Time: base.Add(d), Host: host, Container: container, Stream: logstream.Stdout, Text: text}
+}
+
+func get(t *testing.T, h http.Handler, target string, hdr ...string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest("GET", "http://127.0.0.1:7071"+target, nil)
+	req.Host = "127.0.0.1:7071"
+	for i := 0; i+1 < len(hdr); i += 2 {
+		if hdr[i] == "Host" {
+			req.Host = hdr[i+1]
+		} else {
+			req.Header.Set(hdr[i], hdr[i+1])
+		}
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+type jsonLine struct {
+	Time           string `json:"time"`
+	Host           string `json:"host"`
+	Container      string `json:"container"`
+	Stream         string `json:"stream"`
+	Text           string `json:"text"`
+	TextBase64     string `json:"text_base64"`
+	ContainerID    string `json:"container_id"`
+	Image          string `json:"image"`
+	ComposeProject string `json:"compose_project"`
+	ComposeService string `json:"compose_service"`
+}
+
+type linesResp struct {
+	Lines []jsonLine `json:"lines"`
+	Next  *string    `json:"next"`
+}
+
+func getLines(t *testing.T, h http.Handler, target string) linesResp {
+	t.Helper()
+	rec := get(t, h, target)
+	if rec.Code != 200 {
+		t.Fatalf("%s: status %d, body %s", target, rec.Code, rec.Body)
+	}
+	var r linesResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &r); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func TestContainers(t *testing.T) {
+	h := NewHandler(newStore(t), &safeBuf{})
+	rec := get(t, h, "/api/containers")
+	if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != `{"containers":[]}` {
+		t.Errorf("empty = %d %q", rec.Code, rec.Body)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+		t.Errorf("content type = %q", ct)
+	}
+	h = NewHandler(newStore(t,
+		mk("a", "web", 0, "x"), mk("a", "web", 1, "y"), mk("b", "web", 2, "z"), mk("a", "db", 3, "w")), &safeBuf{})
+	rec = get(t, h, "/api/containers")
+	want := `{"containers":[{"host":"a","container":"db"},{"host":"a","container":"web"},{"host":"b","container":"web"}]}`
+	if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != want {
+		t.Errorf("all = %d %q", rec.Code, rec.Body)
+	}
+	rec = get(t, h, "/api/containers?host=b")
+	want = `{"containers":[{"host":"b","container":"web"}]}`
+	if strings.TrimSpace(rec.Body.String()) != want {
+		t.Errorf("host b = %q", rec.Body)
+	}
+}
+
+func TestLinesFields(t *testing.T) {
+	l := logline.Line{Time: base.Add(1), Host: "vps-1", Container: "web", Stream: logstream.Stderr, Text: "hi",
+		ContainerID: "abc", Image: "myapp:1.4", ComposeProject: "shop", ComposeService: "web"}
+	whole := mk("vps-1", "web", time.Hour, "whole")
+	h := NewHandler(newStore(t, l, whole), &safeBuf{})
+	rec := get(t, h, "/api/lines?container=web")
+	want := `{"lines":[{"time":"2026-12-06T14:00:00.000000001Z","host":"vps-1","container":"web","stream":"stderr","text":"hi",` +
+		`"container_id":"abc","image":"myapp:1.4","compose_project":"shop","compose_service":"web"},` +
+		`{"time":"2026-12-06T15:00:00.000000000Z","host":"vps-1","container":"web","stream":"stdout","text":"whole",` +
+		`"container_id":"","image":"","compose_project":"","compose_service":""}],"next":null}`
+	if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != want {
+		t.Errorf("got %d %s\nwant %s", rec.Code, rec.Body, want)
+	}
+	for k, v := range map[string]string{"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store", "Content-Type": "application/json"} {
+		if rec.Header().Get(k) != v {
+			t.Errorf("%s = %q", k, rec.Header().Get(k))
+		}
+	}
+}
+
+func TestLinesPages(t *testing.T) {
+	for _, n := range []int{25, 20} {
+		var lines []logline.Line
+		for i := 0; i < n; i++ {
+			lines = append(lines, mk("a", "web", time.Duration(i/3)*time.Second, fmt.Sprint(i)))
+		}
+		h := NewHandler(newStore(t, lines...), &safeBuf{})
+		var sizes []int
+		seen := map[string]bool{}
+		target := "/api/lines?container=web&limit=10"
+		for page := 0; page < 10; page++ {
+			r := getLines(t, h, target)
+			sizes = append(sizes, len(r.Lines))
+			for _, l := range r.Lines {
+				if seen[l.Text] {
+					t.Errorf("n=%d: line %s twice", n, l.Text)
+				}
+				seen[l.Text] = true
+			}
+			if r.Next == nil {
+				break
+			}
+			target = "/api/lines?container=web&limit=10&cursor=" + *r.Next
+		}
+		if len(seen) != n {
+			t.Errorf("n=%d: saw %d lines", n, len(seen))
+		}
+		want := fmt.Sprint([]int{10, 10, 5})
+		if n == 20 {
+			want = fmt.Sprint([]int{10, 10, 0})
+		}
+		if fmt.Sprint(sizes) != want {
+			t.Errorf("n=%d: pages %v, want %s", n, sizes, want)
+		}
+	}
+}
+
+func TestLinesBounds(t *testing.T) {
+	h := NewHandler(newStore(t, mk("a", "web", 0, "0"), mk("a", "web", time.Hour, "1"), mk("a", "web", 2*time.Hour, "2")), &safeBuf{})
+	texts := func(q string) string {
+		r := getLines(t, h, "/api/lines?container=web"+q)
+		var s []string
+		for _, l := range r.Lines {
+			s = append(s, l.Text)
+		}
+		return strings.Join(s, ",")
+	}
+	cases := []struct{ q, want string }{
+		{"", "0,1,2"},
+		{"&start=2026-12-06T15:00:00Z", "1,2"},
+		{"&end=2026-12-06T15:00:00Z", "0"},
+		{"&start=2026-12-06T14:00:00Z&end=2026-12-06T16:00:00Z", "0,1"},
+		{"&start=&end=", "0,1,2"},
+		{"&start=2026-12-06T16:00:00Z&end=2026-12-06T15:00:00Z", ""},
+		{"&start=2026-12-06T17:00:00%2B02:00&end=2026-12-06T18:00:00%2B02:00", "1"},
+		{"&start=2026-12-06T15:00:00.000000000Z", "1,2"},
+	}
+	for _, c := range cases {
+		if got := texts(c.q); got != c.want {
+			t.Errorf("%q: got %q, want %q", c.q, got, c.want)
+		}
+	}
+	rec := get(t, h, "/api/lines?container=web&start=2026-12-06T17:00:00+02:00")
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "%2B") {
+		t.Errorf("unencoded plus = %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestLinesInvalidUTF8(t *testing.T) {
+	texts := []string{"\xff\xfe raw", "ok", "has � in it", "tab\tctl\x01", "<script>alert(1)</script>", ""}
+	var lines []logline.Line
+	for i, s := range texts {
+		lines = append(lines, mk("a", "web", time.Duration(i), s))
+	}
+	h := NewHandler(newStore(t, lines...), &safeBuf{})
+	r := getLines(t, h, "/api/lines?container=web")
+	if len(r.Lines) != len(texts) {
+		t.Fatalf("got %d lines", len(r.Lines))
+	}
+	if r.Lines[0].Text != "�� raw" || r.Lines[0].TextBase64 != "//4gcmF3" {
+		t.Errorf("bad line = %+v", r.Lines[0])
+	}
+	for i := 1; i < len(texts); i++ {
+		if r.Lines[i].Text != texts[i] || r.Lines[i].TextBase64 != "" {
+			t.Errorf("line %d = %+v", i, r.Lines[i])
+		}
+	}
+	rec := get(t, h, "/api/lines?container=web&limit=1")
+	if strings.Contains(rec.Body.String(), "text_base64") != true {
+		t.Errorf("body lacks text_base64: %s", rec.Body)
+	}
+	rec = get(t, h, "/api/lines?container=web&start=2026-12-06T14:00:00.000000001Z&limit=1")
+	if strings.Contains(rec.Body.String(), "text_base64") {
+		t.Errorf("valid line has text_base64: %s", rec.Body)
+	}
+}
+
+func TestLinesBadRequest(t *testing.T) {
+	h := NewHandler(newStore(t, mk("a", "web", 0, "x")), &safeBuf{})
+	for _, q := range []string{
+		"", "?container=", "?host=a", "?container=web&start=yesterday", "?container=web&end=1",
+		"?container=web&limit=0", "?container=web&limit=-1", "?container=web&limit=1001", "?container=web&limit=x",
+		"?container=web&cursor=x", "?container=web&cursor=1", "?container=web&cursor=1.0", "?container=web&cursor=1.2.3",
+		"?container=web&cursor=1.-2", "?container=web&cursor=a.1", "?container=web&cursor=1.2x",
+		"?container=%zz",
+	} {
+		rec := get(t, h, "/api/lines"+q)
+		var e struct{ Error string }
+		if err := json.Unmarshal(rec.Body.Bytes(), &e); rec.Code != 400 || err != nil || e.Error == "" ||
+			rec.Header().Get("Content-Type") != "application/json" {
+			t.Errorf("%q: %d %s", q, rec.Code, rec.Body)
+		}
+	}
+}
+
+func TestLinesNone(t *testing.T) {
+	h := NewHandler(newStore(t, mk("a", "web", 0, "x")), &safeBuf{})
+	for _, q := range []string{"?container=nothere", "?container=web&start=2030-01-01T00:00:00Z"} {
+		rec := get(t, h, "/api/lines"+q)
+		if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != `{"lines":[],"next":null}` {
+			t.Errorf("%q: %d %s", q, rec.Code, rec.Body)
+		}
+	}
+}
+
+func TestOwnPageOnly(t *testing.T) {
+	h := NewHandler(newStore(t, mk("a", "web", 0, "x")), &safeBuf{})
+	refused := [][]string{
+		{"Host", "evil.example"},
+		{"Host", "evil.example:7071"},
+		{"Sec-Fetch-Site", "cross-site"},
+		{"Sec-Fetch-Site", "same-site"},
+		{"Origin", "http://127.0.0.1:9999"},
+		{"Origin", "http://evil.example"},
+	}
+	for _, hdr := range refused {
+		for _, p := range []string{"/api/containers", "/api/lines?container=web"} {
+			rec := get(t, h, p, hdr...)
+			if rec.Code != 403 {
+				t.Errorf("%v %s: %d", hdr, p, rec.Code)
+			}
+			for k := range rec.Header() {
+				if strings.HasPrefix(k, "Access-Control-") {
+					t.Errorf("%v: header %s", hdr, k)
+				}
+			}
+		}
+	}
+	allowed := [][]string{
+		nil,
+		{"Sec-Fetch-Site", "same-origin"},
+		{"Sec-Fetch-Site", "none"},
+		{"Host", "localhost:9000"},
+		{"Host", "localhost"},
+		{"Host", "[::1]:7071"},
+		{"Origin", "http://127.0.0.1:7071"},
+	}
+	for _, hdr := range allowed {
+		rec := get(t, h, "/api/containers", hdr...)
+		if rec.Code != 200 {
+			t.Errorf("%v: %d", hdr, rec.Code)
+		}
+		for k := range rec.Header() {
+			if strings.HasPrefix(k, "Access-Control-") {
+				t.Errorf("%v: header %s", hdr, k)
+			}
+		}
+	}
+}
+
+type failing struct{}
+
+func (failing) Containers(context.Context, string) ([]store.Container, error) {
+	return nil, errors.New("store /secret/path.db: boom")
+}
+
+func (failing) Between(context.Context, string, string, time.Time, time.Time, store.Cursor, int) ([]logline.Line, store.Cursor, error) {
+	return nil, store.Cursor{}, errors.New("store /secret/path.db: boom")
+}
+
+func TestStoreError(t *testing.T) {
+	var errb safeBuf
+	h := NewHandler(failing{}, &errb)
+	for _, p := range []string{"/api/containers", "/api/lines?container=web"} {
+		rec := get(t, h, p)
+		if rec.Code != 500 || strings.Contains(rec.Body.String(), "secret") || !strings.Contains(rec.Body.String(), "internal error") {
+			t.Errorf("%s: %d %s", p, rec.Code, rec.Body)
+		}
+	}
+	s := errb.String()
+	if strings.Count(s, "\n") != 2 || !strings.HasPrefix(s, "hub: ") {
+		t.Errorf("errOut = %q", s)
+	}
+}
+
+func TestMethodsAndPaths(t *testing.T) {
+	h := NewHandler(newStore(t), &safeBuf{})
+	req := httptest.NewRequest("POST", "http://127.0.0.1:7071/api/containers", nil)
+	req.Host = "127.0.0.1:7071"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 405 || rec.Header().Get("Allow") == "" || !json.Valid(rec.Body.Bytes()) {
+		t.Errorf("POST: %d %v %s", rec.Code, rec.Header(), rec.Body)
+	}
+	rec = get(t, h, "/nope")
+	var e struct{ Error string }
+	if err := json.Unmarshal(rec.Body.Bytes(), &e); rec.Code != 404 || err != nil || e.Error == "" {
+		t.Errorf("/nope: %d %s", rec.Code, rec.Body)
+	}
+}
