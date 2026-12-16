@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	_ "modernc.org/sqlite" // registers the "sqlite" driver
@@ -204,4 +205,210 @@ func (s *Store) Close() error {
 		return fmt.Errorf("store %s: %w", s.path, err)
 	}
 	return nil
+}
+
+// The pair statements each seek the index on one or two leading columns and
+// stop at the first entry, so none walks the lines of the pair it leaves:
+// containerFirstSQL finds the first pair of the first container at or after a
+// name; containerNextSQL the first pair of the next container after a name;
+// hostFirstSQL the first host of a container at or after a host; hostNextSQL
+// the first host of that container after a host.
+const containerFirstSQL = `SELECT container, host FROM lines WHERE container >= ? ORDER BY container, host LIMIT 1`
+
+const containerNextSQL = `SELECT container, host FROM lines WHERE container > ? ORDER BY container, host LIMIT 1`
+
+const hostFirstSQL = `SELECT container, host FROM lines WHERE container = ? AND host >= ? ORDER BY host LIMIT 1`
+
+const hostNextSQL = `SELECT container, host FROM lines WHERE container = ? AND host > ? ORDER BY host LIMIT 1`
+
+// betweenTieSQL reads the rest of one timestamp, after a row id, for one host
+// of one container. betweenRangeSQL reads the lines from a time on, before an
+// end time. Each seeks on the index; one statement on (ts, id) > (?, ?) would
+// walk every line that shares the cursor's timestamp.
+const betweenCols = `SELECT id, host, container, ts, stream, text, container_id, image, compose_project, compose_service
+FROM lines WHERE container = ? AND host = ? AND `
+
+const betweenTieSQL = betweenCols + `ts = ? AND id > ? AND ts < ? ORDER BY id LIMIT ?`
+
+const betweenRangeSQL = betweenCols + `ts >= ? AND ts < ? ORDER BY ts, id LIMIT ?`
+
+// Container names one container on one host.
+type Container struct{ Host, Name string }
+
+// Cursor is a position in a container's lines: the time in Unix nanoseconds
+// and the row id of the last line returned. The zero value means "from the
+// start". The fields are exported so a later web page can put them in a link.
+type Cursor struct{ TS, ID int64 }
+
+// pair runs one of the pair statements and reports whether a row was found.
+func (s *Store) pair(ctx context.Context, q string, args ...any) (Container, bool, error) {
+	var c Container
+	err := s.db.QueryRowContext(ctx, q, args...).Scan(&c.Name, &c.Host)
+	if errors.Is(err, sql.ErrNoRows) {
+		return c, false, nil
+	}
+	if err != nil {
+		return c, false, fmt.Errorf("store %s: %w", s.path, err)
+	}
+	return c, true, nil
+}
+
+// Containers lists each (host, container) pair that has lines, ordered by
+// container name then host. An empty host means every host. It jumps from one
+// pair to the next with index seeks, so its cost grows with the number of
+// pairs, not lines.
+func (s *Store) Containers(ctx context.Context, host string) ([]Container, error) {
+	var out []Container
+	c, ok, err := s.pair(ctx, containerFirstSQL, "")
+	for {
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return out, nil
+		}
+		if host == "" || c.Host == host {
+			out = append(out, c)
+		}
+		name := c.Name
+		if c, ok, err = s.pair(ctx, hostNextSQL, name, c.Host); err == nil && !ok {
+			c, ok, err = s.pair(ctx, containerNextSQL, name)
+		}
+	}
+}
+
+// nanos converts t to Unix nanoseconds, clamping times outside minTime..maxTime
+// instead of overflowing. A zero t gives zeroVal.
+func nanos(t time.Time, zeroVal int64) int64 {
+	switch {
+	case t.IsZero():
+		return zeroVal
+	case t.Before(minTime):
+		return math.MinInt64
+	case !t.Before(maxTime):
+		return math.MaxInt64
+	}
+	return t.UnixNano()
+}
+
+type rowLine struct {
+	id int64
+	ts int64
+	l  logline.Line
+}
+
+// betweenHost reads up to n lines of one host after lo: first the rest of
+// lo's timestamp, then later times. Each result is closed before the next
+// query, because the store has one connection.
+func (s *Store) betweenHost(ctx context.Context, host, container string, lo Cursor, hi int64, n int) ([]rowLine, error) {
+	var out []rowLine
+	from := lo.TS
+	if lo.ID != 0 {
+		var err error
+		if out, err = s.readLines(ctx, betweenTieSQL, container, host, lo.TS, lo.ID, hi, n); err != nil {
+			return nil, err
+		}
+		if lo.TS == math.MaxInt64 {
+			return out, nil
+		}
+		from = lo.TS + 1
+	}
+	if len(out) >= n {
+		return out, nil
+	}
+	rest, err := s.readLines(ctx, betweenRangeSQL, container, host, from, hi, n-len(out))
+	if err != nil {
+		return nil, err
+	}
+	return append(out, rest...), nil
+}
+
+func (s *Store) readLines(ctx context.Context, q string, args ...any) ([]rowLine, error) {
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store %s: %w", s.path, err)
+	}
+	defer rows.Close()
+	var out []rowLine
+	for rows.Next() {
+		var r rowLine
+		var stream int64
+		var text []byte
+		l := &r.l
+		if err := rows.Scan(&r.id, &l.Host, &l.Container, &r.ts, &stream, &text, &l.ContainerID, &l.Image, &l.ComposeProject, &l.ComposeService); err != nil {
+			return nil, fmt.Errorf("store %s: %w", s.path, err)
+		}
+		l.Time = time.Unix(0, r.ts).UTC()
+		l.Stream = logstream.Stream(stream)
+		l.Text = string(text)
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store %s: %w", s.path, err)
+	}
+	return out, nil
+}
+
+// Between returns up to n lines of container with start <= time < end, oldest
+// first, ordered by time and then by stored order. An empty host means every
+// host; a zero start or end means no bound. Pass the zero Cursor for the first
+// page, then the Cursor each call returns for the next. The returned cursor
+// is the position of the last line returned, or after unchanged when there is
+// none. Fewer than n lines means there are no more for now; a line stored
+// later with a time before the cursor is not returned by that paging run.
+// A cursor before start is ignored.
+func (s *Store) Between(ctx context.Context, host, container string, start, end time.Time, after Cursor, n int) ([]logline.Line, Cursor, error) {
+	if n <= 0 {
+		return nil, after, fmt.Errorf("store %s: n must be at least 1, got %d", s.path, n)
+	}
+	lo := Cursor{TS: nanos(start, math.MinInt64)}
+	if after.ID != 0 && after.TS >= lo.TS {
+		lo = after
+	}
+	hi := nanos(end, math.MaxInt64)
+	var all []rowLine
+	if host != "" {
+		var err error
+		if all, err = s.betweenHost(ctx, host, container, lo, hi, n); err != nil {
+			return nil, after, err
+		}
+	} else {
+		var hosts []string
+		c, ok, err := s.pair(ctx, hostFirstSQL, container, "")
+		for {
+			if err != nil {
+				return nil, after, err
+			}
+			if !ok {
+				break
+			}
+			hosts = append(hosts, c.Host)
+			c, ok, err = s.pair(ctx, hostNextSQL, container, c.Host)
+		}
+		for _, h := range hosts {
+			rs, err := s.betweenHost(ctx, h, container, lo, hi, n)
+			if err != nil {
+				return nil, after, err
+			}
+			all = append(all, rs...)
+		}
+		sort.Slice(all, func(i, j int) bool {
+			if all[i].ts != all[j].ts {
+				return all[i].ts < all[j].ts
+			}
+			return all[i].id < all[j].id
+		})
+		if len(all) > n {
+			all = all[:n]
+		}
+	}
+	if len(all) == 0 {
+		return nil, after, nil
+	}
+	out := make([]logline.Line, len(all))
+	for i, r := range all {
+		out[i] = r.l
+	}
+	last := all[len(all)-1]
+	return out, Cursor{TS: last.ts, ID: last.id}, nil
 }

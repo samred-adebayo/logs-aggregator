@@ -135,6 +135,14 @@ The agent has no buffer and no reconnect. When the link to the hub fails, `Clien
 - **Files:** `proto/logsv1/logs.proto`, `proto/logsv1/logs.pb.go`, `proto/logsv1/logs_grpc.pb.go`, `proto/logsv1/doc.go`.
 - **Worth knowing:** the generated files are committed; `protoc` is needed only to regenerate them (the command is in `doc.go`). Field numbers are never reused.
 
+## `internal/store`: lines in one SQLite file
+
+- **Does:** `Open` opens (or creates, mode 0600) the file and its schema. `Append` stores lines in one transaction; `Send` stores one and makes `Store` a `logline.Sink`. `Last` returns the last N lines of a container, oldest first. `Containers(host)` lists each `(host, container)` pair that has lines, ordered by container then host; an empty host means every host. `Between(host, container, start, end, after, n)` returns at most `n` lines with `start <= time < end`, oldest first, ordered by time and then stored order; a zero start or end means no bound. It returns a `Cursor` (`TS` in Unix nanoseconds and the row `ID` of the last line returned); pass it back as `after` for the next page, and the zero `Cursor` for the first. Fewer than `n` lines means no more for now.
+- **Receives:** lines from `internal/hub` (through `Send`), and read calls from `cmd/hub`.
+- **Hands on:** `logline.Line` values, `Container` pairs and a `Cursor`.
+- **Files:** `internal/store/store.go`, `internal/store/store_test.go`.
+- **Worth knowing:** there is one table and one index, `lines_container_host_ts` on `(container, host, ts, id)`; `TestQueryPlans` checks that every statement `Containers` and `Between` run is a `SEARCH` on it, seeking on `container` and `host` separately. `Containers` jumps from one pair to the next with those seeks instead of reading every line. `Between` with an empty host reads each host's lines in index order and merges them, so up to `n` lines per host are held in memory. The store has one connection, so each result is closed before the next query. A line stored during paging with a time before the cursor is not returned by that run. Nothing outside the tests calls `Containers` or `Between` yet.
+
 ## `cmd/hub`: the program that receives
 
 - **Does:** listens for agents on `-addr` (default `127.0.0.1:7070`), writes `hub: listening on <addr>` to stderr, and serves the `Hub` service. It saves every line to a SQLite file at `-db` (default `logs.db`, created with mode 0600), and writes nothing to stdout. `hub query -container name [-host name] [-since time] [-n count] [-db path]` prints the last N lines (default 100) at or after the time, oldest first.
