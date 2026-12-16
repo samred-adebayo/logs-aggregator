@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -379,5 +380,287 @@ func TestSendAfterClose(t *testing.T) {
 	s.Close()
 	if err := s.Send(logline.Line{Time: time.Now(), Container: "web", Stream: logstream.Stdout}); err == nil {
 		t.Error("no error")
+	}
+}
+
+// ---- Containers and Between ----
+
+func ln(host, c string, ts time.Time, text string) logline.Line {
+	return logline.Line{Host: host, Container: c, Time: ts, Stream: logstream.Stdout, Text: text}
+}
+
+var t0 = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+func texts(ls []logline.Line) []string {
+	var o []string
+	for _, l := range ls {
+		o = append(o, l.Text)
+	}
+	return o
+}
+
+func TestContainers(t *testing.T) {
+	s, _ := openTemp(t)
+	got, err := s.Containers(bg, "")
+	if err != nil || len(got) != 0 {
+		t.Fatalf("empty = %v, %v", got, err)
+	}
+	var ls []logline.Line
+	for i := 0; i < 3; i++ {
+		for _, h := range []string{"b", "a"} {
+			for _, c := range []string{"web", "db", "api"} {
+				if c == "api" && h == "b" {
+					continue
+				}
+				ls = append(ls, ln(h, c, t0.Add(time.Duration(len(ls))), "x"))
+			}
+		}
+	}
+	if err := s.Append(ls...); err != nil {
+		t.Fatal(err)
+	}
+	want := []Container{{"a", "api"}, {"a", "db"}, {"b", "db"}, {"a", "web"}, {"b", "web"}}
+	for i := 0; i < 2; i++ {
+		got, err := s.Containers(bg, "")
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("Containers = %v, %v; want %v", got, err, want)
+		}
+	}
+}
+
+func TestContainersHost(t *testing.T) {
+	s, _ := openTemp(t)
+	s.Append(ln("a", "web", t0, "x"), ln("b", "web", t0, "x"), ln("a", "db", t0, "x"))
+	got, _ := s.Containers(bg, "a")
+	if want := []Container{{"a", "db"}, {"a", "web"}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("a = %v", got)
+	}
+	got, _ = s.Containers(bg, "")
+	if len(got) != 3 {
+		t.Errorf("all = %v", got)
+	}
+	got, err := s.Containers(bg, "zzz")
+	if err != nil || len(got) != 0 {
+		t.Errorf("unknown = %v, %v", got, err)
+	}
+}
+
+func pageAll(t *testing.T, s *Store, host, c string, start, end time.Time, n int) ([][]logline.Line, Cursor) {
+	t.Helper()
+	var pages [][]logline.Line
+	var cur Cursor
+	for i := 0; i < 100; i++ {
+		got, next, err := s.Between(bg, host, c, start, end, cur, n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cur = next
+		if len(got) == 0 {
+			return pages, cur
+		}
+		pages = append(pages, got)
+	}
+	t.Fatal("too many pages")
+	return nil, cur
+}
+
+func TestBetweenPages(t *testing.T) {
+	for _, spread := range []bool{false, true} {
+		s, _ := openTemp(t)
+		var want, all []logline.Line
+		for i := 0; i < 2500; i++ {
+			h := "a"
+			if spread && i%3 == 0 {
+				h = "b"
+			}
+			l := ln(h, "web", t0.Add(time.Duration(i)*time.Second), fmt.Sprint(i))
+			want = append(want, l)
+			all = append(all, l, ln(h, "other", t0.Add(time.Duration(i)*time.Second), "o"))
+		}
+		if err := s.Append(all...); err != nil {
+			t.Fatal(err)
+		}
+		host := "a"
+		if spread {
+			host = ""
+		}
+		pages, cur := pageAll(t, s, host, "web", time.Time{}, time.Time{}, 1000)
+		if spread {
+			pages, cur = pageAll(t, s, "", "web", time.Time{}, time.Time{}, 1000)
+		}
+		if !spread {
+			// host a only: lines are all host a
+			if len(pages) != 3 || len(pages[0]) != 1000 || len(pages[1]) != 1000 || len(pages[2]) != 500 {
+				t.Fatalf("pages = %d", len(pages))
+			}
+		} else if len(pages) != 3 || len(pages[2]) != 500 {
+			t.Fatalf("spread pages = %d", len(pages))
+		}
+		var joined []logline.Line
+		for _, p := range pages {
+			joined = append(joined, p...)
+		}
+		if len(joined) != 2500 {
+			t.Fatalf("joined = %d", len(joined))
+		}
+		for i := range joined {
+			if joined[i].Text != want[i].Text || joined[i].Host != want[i].Host {
+				t.Fatalf("line %d = %+v, want %+v", i, joined[i], want[i])
+			}
+		}
+		got, next, err := s.Between(bg, host, "web", time.Time{}, time.Time{}, cur, 1000)
+		if err != nil || len(got) != 0 || next != cur {
+			t.Fatalf("after end = %v, %v, %v", got, next, err)
+		}
+	}
+}
+
+func TestBetweenBounds(t *testing.T) {
+	s, _ := openTemp(t)
+	var ls []logline.Line
+	for i := 0; i < 5; i++ {
+		ls = append(ls, ln("a", "web", t0.Add(time.Duration(i)*time.Hour), fmt.Sprint(i)))
+	}
+	s.Append(ls...)
+	get := func(start, end time.Time) []string {
+		t.Helper()
+		got, _, err := s.Between(bg, "", "web", start, end, Cursor{}, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return texts(got)
+	}
+	eq := func(name string, got []string, want ...string) {
+		t.Helper()
+		if len(got) == 0 && len(want) == 0 {
+			return
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s = %v, want %v", name, got, want)
+		}
+	}
+	eq("start incl end excl", get(t0.Add(1*time.Hour), t0.Add(3*time.Hour)), "1", "2")
+	eq("zero start", get(time.Time{}, t0.Add(2*time.Hour)), "0", "1")
+	eq("zero end", get(t0.Add(3*time.Hour), time.Time{}), "3", "4")
+	eq("both zero", get(time.Time{}, time.Time{}), "0", "1", "2", "3", "4")
+	eq("start==end", get(t0.Add(time.Hour), t0.Add(time.Hour)))
+	eq("start>end", get(t0.Add(3*time.Hour), t0.Add(time.Hour)))
+	eq("1500..2500", get(time.Date(1500, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2500, 1, 1, 0, 0, 0, 0, time.UTC)), "0", "1", "2", "3", "4")
+	eq("year 2500 start", get(time.Date(2500, 1, 1, 0, 0, 0, 0, time.UTC), time.Time{}))
+	eq("year 1500 end", get(time.Time{}, time.Date(1500, 1, 1, 0, 0, 0, 0, time.UTC)))
+	plus5 := time.FixedZone("p", 5*3600)
+	eq("zone", get(t0.Add(2*time.Hour).In(plus5), time.Time{}), "2", "3", "4")
+}
+
+func TestBetweenEqualTimestamps(t *testing.T) {
+	for _, host := range []string{"", "a"} {
+		s, _ := openTemp(t)
+		var ls []logline.Line
+		for i := 0; i < 9; i++ {
+			h := "a"
+			if i%2 == 1 && host == "" {
+				h = "b"
+			}
+			ls = append(ls, ln(h, "web", t0, fmt.Sprint(i)))
+		}
+		s.Append(ls...)
+		pages, _ := pageAll(t, s, host, "web", time.Time{}, time.Time{}, 2)
+		var got []string
+		for _, p := range pages {
+			got = append(got, texts(p)...)
+		}
+		want := []string{"0", "1", "2", "3", "4", "5", "6", "7", "8"}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("host %q = %v", host, got)
+		}
+	}
+}
+
+func TestBetweenHost(t *testing.T) {
+	s, _ := openTemp(t)
+	s.Append(ln("a", "web", t0, "1"), ln("b", "web", t0.Add(1), "2"), ln("a", "web", t0.Add(2), "3"), ln("", "web", t0.Add(3), "4"))
+	got, _, _ := s.Between(bg, "a", "web", time.Time{}, time.Time{}, Cursor{}, 10)
+	if g := texts(got); !reflect.DeepEqual(g, []string{"1", "3"}) {
+		t.Errorf("a = %v", g)
+	}
+	got, _, _ = s.Between(bg, "", "web", time.Time{}, time.Time{}, Cursor{}, 10)
+	if g := texts(got); !reflect.DeepEqual(g, []string{"1", "2", "3", "4"}) {
+		t.Errorf("all = %v", g)
+	}
+}
+
+func TestBetweenFields(t *testing.T) {
+	s, _ := openTemp(t)
+	l := logline.Line{Time: t0.Add(5), Container: "web", Stream: logstream.Stderr, Text: "\xff\xfe raw",
+		Host: "h", ContainerID: "cid", Image: "img:1", ComposeProject: "p", ComposeService: "svc"}
+	s.Append(l)
+	got, cur, err := s.Between(bg, "", "web", time.Time{}, time.Time{}, Cursor{}, 5)
+	if err != nil || len(got) != 1 || got[0] != l || !got[0].Time.Equal(l.Time) {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+	if cur.TS != l.Time.UnixNano() || cur.ID == 0 {
+		t.Errorf("cursor = %+v", cur)
+	}
+}
+
+func TestBetweenRejectsBadN(t *testing.T) {
+	s, _ := openTemp(t)
+	for _, n := range []int{0, -1} {
+		if _, _, err := s.Between(bg, "", "web", time.Time{}, time.Time{}, Cursor{}, n); err == nil {
+			t.Errorf("n=%d: no error", n)
+		}
+	}
+}
+
+func TestBetweenUnknownContainer(t *testing.T) {
+	s, _ := openTemp(t)
+	s.Append(ln("a", "web", t0, "x"))
+	for _, c := range []string{"nothere", "we", "WEB"} {
+		got, _, err := s.Between(bg, "", c, time.Time{}, time.Time{}, Cursor{}, 5)
+		if err != nil || len(got) != 0 {
+			t.Errorf("%s = %v, %v", c, got, err)
+		}
+	}
+}
+
+func TestQueryPlans(t *testing.T) {
+	s, _ := openTemp(t)
+	cases := []struct {
+		name, sql string
+		args      []any
+		must      []string
+	}{
+		{"containerFirst", containerFirstSQL, []any{""}, []string{"(container>?)"}},
+		{"containerNext", containerNextSQL, []any{""}, []string{"(container>?)"}},
+		{"hostFirst", hostFirstSQL, []any{"", ""}, []string{"(container=? AND host>?)"}},
+		{"hostNext", hostNextSQL, []any{"", ""}, []string{"(container=? AND host>?)"}},
+		{"betweenTie", betweenTieSQL, []any{"c", "h", int64(0), int64(0), int64(5), 10}, []string{"container=?", "host=?", "ts=?", "id>?"}},
+		{"betweenRange", betweenRangeSQL, []any{"c", "h", int64(0), int64(5), 10}, []string{"container=?", "host=?", "ts>?", "ts<?"}},
+	}
+	for _, c := range cases {
+		rows, err := s.db.QueryContext(bg, "EXPLAIN QUERY PLAN "+c.sql, c.args...)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		var plan string
+		for rows.Next() {
+			var a, b, d int
+			var detail string
+			if err := rows.Scan(&a, &b, &d, &detail); err != nil {
+				t.Fatal(err)
+			}
+			plan += detail + "\n"
+		}
+		rows.Close()
+		t.Logf("%s: %s", c.name, plan)
+		if !strings.Contains(plan, "SEARCH") || !strings.Contains(plan, "lines_container_host_ts") ||
+			strings.Contains(plan, "SCAN") || strings.Contains(plan, "TEMP B-TREE") || strings.Contains(plan, "(container,host)") {
+			t.Errorf("%s plan bad: %s", c.name, plan)
+		}
+		for _, m := range c.must {
+			if !strings.Contains(plan, m) {
+				t.Errorf("%s plan lacks %q: %s", c.name, m, plan)
+			}
+		}
 	}
 }
