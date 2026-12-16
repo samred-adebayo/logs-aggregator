@@ -44,13 +44,13 @@ Big or hard-to-undo choices get an ADR in `docs/adr/`, drafted in the plan of th
 7. A line is identified by its host and container name, and also carries container ID, image and compose project and service. See [ADR 0018](adr/0018-identify-lines-by-host-and-container-name.md).
 8. Storage: one SQLite file, through the pure-Go modernc.org/sqlite driver. See [ADR 0008](adr/0008-store-lines-in-sqlite.md).
 9. Deployment: the hub and the agent as two containers on the same VPS, the agent dialling the hub. See [ADR 0017](adr/0017-deploy-agent-and-hub.md).
-10. The hub serves stored lines to the page as a JSON API over `net/http`, on a second loopback listener. See [ADR 0030](adr/0030-serve-json-api-over-http.md).
+10. Retention: the hub deletes lines by age only, 30 days unless `-retention` says otherwise (`0` switches it off), in small batches once at start and then every hour, and reuses the freed space. See [ADR 0033](adr/0033-delete-lines-by-age.md).
+11. The hub serves stored lines to the page as a JSON API over `net/http`, on a second loopback listener. See [ADR 0030](adr/0030-serve-json-api-over-http.md).
 
 **Still open (each one an ADR):**
 - **Delivery guarantee:** when the link drops, are lines lost, or resent (and possibly duplicated)? Where does the agent buffer, and how much? Settled in Phase 7.
 - **Agent auth and encryption:** TLS plus a token, or mutual TLS? Settled in Phase 8.
 - **Live tail to the browser:** SSE or WebSocket? Settled in Phase 6.
-- **Retention:** by age, by size, or both? Settled in Phase 10.
 - **Licence** before going public (MIT, Apache-2.0, AGPL, …). Settled in Phase 11.
 
 ## Roadmap
@@ -98,7 +98,7 @@ Each phase becomes one or more issues. The factory builds each from a plan I app
 - Deployment is decided in [ADR 0017](adr/0017-deploy-agent-and-hub.md).
 
 **Phase 10: retention.** Old lines are deleted on schedule and the store stops growing.
-- ADR: retention.
+- Retention is decided in [ADR 0033](adr/0033-delete-lines-by-age.md).
 
 **Phase 11: ready for others.** A README written for strangers, configuration without my defaults, a sample compose file, release binaries or an image, a security section, a licence.
 
