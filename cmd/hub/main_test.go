@@ -39,27 +39,63 @@ func (s *safeBuf) String() string {
 }
 
 func TestParseFlags(t *testing.T) {
-	addr, web, db, err := parseFlags(nil, io.Discard)
-	if err != nil || addr != "127.0.0.1:7070" || web != "127.0.0.1:7071" || db != "logs.db" {
-		t.Errorf("default = %q, %q, %q, %v", addr, web, db, err)
+	addr, web, db, ret, err := parseFlags(nil, io.Discard)
+	if err != nil || addr != "127.0.0.1:7070" || web != "127.0.0.1:7071" || db != "logs.db" || ret != 720*time.Hour {
+		t.Errorf("default = %q, %q, %q, %v, %v", addr, web, db, ret, err)
 	}
-	addr, web, db, err = parseFlags([]string{"-addr", "127.0.0.1:9000", "-web", "127.0.0.1:9001", "-db", "/x/y.db"}, io.Discard)
-	if err != nil || addr != "127.0.0.1:9000" || web != "127.0.0.1:9001" || db != "/x/y.db" {
-		t.Errorf("flags = %q, %q, %q, %v", addr, web, db, err)
+	addr, web, db, ret, err = parseFlags([]string{"-addr", "127.0.0.1:9000", "-web", "127.0.0.1:9001", "-db", "/x/y.db", "-retention", "14d"}, io.Discard)
+	if err != nil || addr != "127.0.0.1:9000" || web != "127.0.0.1:9001" || db != "/x/y.db" || ret != 14*24*time.Hour {
+		t.Errorf("flags = %q, %q, %q, %v, %v", addr, web, db, ret, err)
 	}
-	if _, _, _, err = parseFlags([]string{"extra"}, io.Discard); err == nil {
+	if _, _, _, _, err = parseFlags([]string{"extra"}, io.Discard); err == nil {
 		t.Error("extra arg: no error")
+	}
+	var errb safeBuf
+	if _, _, _, _, err = parseFlags([]string{"-retention", "59m"}, &errb); err == nil || !strings.Contains(errb.String(), "-retention") || !strings.Contains(errb.String(), "usage:") {
+		t.Errorf("bad retention: err = %v, stderr = %q", err, errb.String())
+	}
+}
+
+func TestParseRetention(t *testing.T) {
+	good := map[string]time.Duration{
+		"30d": 720 * time.Hour, "36h": 36 * time.Hour, "1h": time.Hour, "0": 0, "0d": 0, "36500d": 36500 * 24 * time.Hour,
+	}
+	for in, want := range good {
+		if got, err := parseRetention(in); err != nil || got != want {
+			t.Errorf("%q = %v, %v; want %v", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"", "d", "-1d", "-5h", "30", "59m", "1.5d", "36501d", "99999999999999999999d", "3000000000d"} {
+		if got, err := parseRetention(in); err == nil {
+			t.Errorf("%q = %v, want an error", in, got)
+		}
+	}
+}
+
+func TestRunBadRetention(t *testing.T) {
+	db := tempDB(t)
+	var out, errb safeBuf
+	if code := run(context.Background(), []string{"-addr", "127.0.0.1:0", "-db", db, "-retention", "14m"}, &out, &errb); code != 2 {
+		t.Errorf("code = %d", code)
+	}
+	if _, err := os.Stat(db); !os.IsNotExist(err) {
+		t.Errorf("store file made: %v", err)
+	}
+	if !strings.Contains(errb.String(), "-retention") {
+		t.Errorf("stderr = %q", errb.String())
 	}
 }
 
 // startHub runs the hub on a free port and returns its address.
-func startHub(t *testing.T, db string, out, errb *safeBuf) (addr string, cancel context.CancelFunc, codes chan int) {
+// It passes -retention 0 before extra, so the start-up clean-up does not delete
+// the fixed-date lines of the tests; a repeated flag takes its last value.
+func startHub(t *testing.T, db string, out, errb *safeBuf, extra ...string) (addr string, cancel context.CancelFunc, codes chan int) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	codes = make(chan int, 1)
 	go func() {
-		codes <- run(ctx, []string{"-addr", "127.0.0.1:0", "-web", "127.0.0.1:0", "-db", db}, out, errb)
+		codes <- run(ctx, append([]string{"-addr", "127.0.0.1:0", "-web", "127.0.0.1:0", "-db", db, "-retention", "0"}, extra...), out, errb)
 	}()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
@@ -492,5 +528,167 @@ func TestWebQuiet(t *testing.T) {
 	s := errb.String()
 	if out.String() != "" || strings.Count(s, "\n") != 2 || !strings.HasPrefix(s, "hub: listening on ") || !strings.Contains(s, "\nhub: web API on http://") {
 		t.Errorf("stdout = %q, stderr = %q", out.String(), s)
+	}
+}
+
+// ---- retention ----
+
+func old(text string) logline.Line {
+	return logline.Line{Time: time.Date(2001, 2, 3, 4, 5, 6, 7, time.UTC), Container: "web", Stream: logstream.Stdout, Text: text}
+}
+
+func TestCleanUsesClock(t *testing.T) {
+	db := tempDB(t)
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	mid := logline.Line{Time: base.Add(-12 * time.Hour), Container: "web", Stream: logstream.Stdout, Text: "mid"}
+	newer := logline.Line{Time: base.Add(48 * time.Hour), Container: "web", Stream: logstream.Stdout, Text: "newer"}
+	if err := st.Append(mid, newer); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	clock := base
+	now := func() time.Time { mu.Lock(); defer mu.Unlock(); return clock }
+	tick := make(chan time.Time)
+	var errb safeBuf
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); clean(ctx, st, 24*time.Hour, tick, now, &errb) }()
+	waitText := func(want ...string) {
+		t.Helper()
+		var got []string
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			ls, err := st.Last(context.Background(), "", "web", time.Time{}, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = got[:0]
+			for _, l := range ls {
+				got = append(got, l.Text)
+			}
+			if strings.Join(got, ",") == strings.Join(want, ",") {
+				return
+			}
+		}
+		t.Fatalf("lines = %v, want %v", got, want)
+	}
+	// the first clean-up (cutoff base-24h) keeps "mid"
+	tick <- time.Time{} // returns only once the first clean-up is over
+	waitText("mid", "newer")
+	mu.Lock()
+	clock = base.Add(24 * time.Hour) // cutoff is now base: "mid" is older
+	mu.Unlock()
+	tick <- time.Time{}
+	waitText("newer")
+	cancel()
+	<-done
+	code, out, _ := queryOut(t, "-db", db, "-container", "web")
+	if code != 0 || out != string(logline.Format(newer)) {
+		t.Errorf("query = %d %q", code, out)
+	}
+}
+
+func TestCleanMessages(t *testing.T) {
+	fixed := func() time.Time { return time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC) }
+	// run1 makes two clean-ups: the first, and one when the tick arrives. It
+	// waits until errb holds wantLines lines before it cancels, because a cancel
+	// during the second clean-up would silence its message.
+	run1 := func(st *store.Store, ctx context.Context, wantLines int) string {
+		var errb safeBuf
+		tick := make(chan time.Time)
+		c, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() { defer close(done); clean(c, st, 24*time.Hour, tick, fixed, &errb) }()
+		tick <- time.Time{} // the first clean-up is over once the loop takes this
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline) && strings.Count(errb.String(), "\n") < wantLines; time.Sleep(time.Millisecond) {
+		}
+		cancel()
+		<-done
+		return errb.String()
+	}
+	open := func() *store.Store {
+		st, err := store.Open(tempDB(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	// many lines go: exactly one message (the second clean-up deletes nothing)
+	st := open()
+	var many []logline.Line
+	for i := 0; i < 2500; i++ {
+		l := old("x")
+		l.Time = l.Time.Add(time.Duration(i))
+		many = append(many, l)
+	}
+	if err := st.Append(many...); err != nil {
+		t.Fatal(err)
+	}
+	if s := run1(st, context.Background(), 1); s != "hub: deleted 2500 lines from before 2026-12-15T00:00:00Z\n" {
+		t.Errorf("many: %q", s)
+	}
+	// nothing goes: nothing written
+	if s := run1(st, context.Background(), 0); s != "" {
+		t.Errorf("nothing: %q", s)
+	}
+	// a store error: run1 makes two clean-ups (the first, then one for the tick),
+	// each writing one clean-up line and no "deleted" line
+	st.Close()
+	s := run1(st, context.Background(), 2)
+	if !strings.HasPrefix(s, "hub: clean-up: ") || strings.Count(s, "\n") != 2 || strings.Contains(s, "deleted") {
+		t.Errorf("error: %q", s)
+	}
+	// a cancelled context: nothing
+	st2 := open()
+	defer st2.Close()
+	st2.Append(old("y"))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var errb safeBuf
+	clean(ctx, st2, 24*time.Hour, make(chan time.Time), fixed, &errb)
+	if errb.String() != "" {
+		t.Errorf("cancel: %q", errb.String())
+	}
+}
+
+func TestRetentionOff(t *testing.T) {
+	db := seed(t, old("ancient"))
+	var out, errb safeBuf
+	_, cancel, codes := startHub(t, db, &out, &errb, "-retention", "0")
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	if code := <-codes; code != 0 {
+		t.Fatalf("code = %d", code)
+	}
+	code, got, _ := queryOut(t, "-db", db, "-container", "web")
+	if code != 0 || got != string(logline.Format(old("ancient"))) {
+		t.Errorf("query = %d %q", code, got)
+	}
+	if strings.Contains(errb.String(), "deleted") {
+		t.Errorf("stderr = %q", errb.String())
+	}
+}
+
+func TestRetentionOn(t *testing.T) {
+	cur := logline.Line{Time: time.Now(), Container: "web", Stream: logstream.Stdout, Text: "current"}
+	db := seed(t, old("ancient"), cur)
+	var out, errb safeBuf
+	_, cancel, codes := startHub(t, db, &out, &errb, "-retention", "24h")
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline) && !strings.Contains(errb.String(), "deleted 1 lines"); time.Sleep(5 * time.Millisecond) {
+	}
+	cancel()
+	if code := <-codes; code != 0 {
+		t.Fatalf("code = %d, stderr = %q", code, errb.String())
+	}
+	code, got, _ := queryOut(t, "-db", db, "-container", "web")
+	if code != 0 || got != string(logline.Format(cur)) {
+		t.Errorf("query = %d %q", code, got)
+	}
+	if !strings.Contains(errb.String(), "hub: deleted 1 lines from before ") {
+		t.Errorf("stderr = %q", errb.String())
 	}
 }

@@ -7,10 +7,13 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"modernc.org/sqlite"
 
 	"github.com/samred-adebayo/logs-aggregator/internal/logline"
 	"github.com/samred-adebayo/logs-aggregator/internal/logstream"
@@ -636,6 +639,7 @@ func TestQueryPlans(t *testing.T) {
 		{"hostNext", hostNextSQL, []any{"", ""}, []string{"(container=? AND host>?)"}},
 		{"betweenTie", betweenTieSQL, []any{"c", "h", int64(0), int64(0), int64(5), 10}, []string{"container=?", "host=?", "ts=?", "id>?"}},
 		{"betweenRange", betweenRangeSQL, []any{"c", "h", int64(0), int64(5), 10}, []string{"container=?", "host=?", "ts>?", "ts<?"}},
+		{"delete", deleteSQL, []any{"c", "h", int64(5), 10}, []string{"container=?", "host=?", "ts<?", "SEARCH lines USING INTEGER PRIMARY KEY"}},
 	}
 	for _, c := range cases {
 		rows, err := s.db.QueryContext(bg, "EXPLAIN QUERY PLAN "+c.sql, c.args...)
@@ -662,5 +666,299 @@ func TestQueryPlans(t *testing.T) {
 				t.Errorf("%s plan lacks %q: %s", c.name, m, plan)
 			}
 		}
+	}
+}
+
+// ---- DeleteBefore ----
+
+func TestDeleteBefore(t *testing.T) {
+	s, _ := openTemp(t)
+	cut := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	if n, err := s.DeleteBefore(bg, cut); err != nil || n != 0 {
+		t.Fatalf("empty store = %d, %v", n, err)
+	}
+	var all, want []logline.Line
+	add := func(l logline.Line, keep bool) {
+		all = append(all, l)
+		if keep {
+			want = append(want, l)
+		}
+	}
+	// a pair with more than one batch of old lines, and one new line
+	for i := 0; i < 2*deleteBatch+37; i++ {
+		add(ln("h1", "big", cut.Add(-time.Duration(i+2)*time.Second), fmt.Sprintf("old%d", i)), false)
+	}
+	add(ln("h1", "big", cut.Add(time.Second), "bignew"), true)
+	// edges: 1 ns before, exactly at, 1 ns after
+	add(ln("h1", "edge", cut.Add(-time.Nanosecond), "before"), false)
+	add(ln("h1", "edge", cut, "at"), true)
+	add(ln("h1", "edge", cut.Add(time.Nanosecond), "after"), true)
+	// only old, only new, empty container, empty host, other host
+	add(ln("h1", "oldonly", cut.Add(-time.Hour), "o1"), false)
+	add(ln("h2", "oldonly", cut.Add(-time.Hour), "o2"), false)
+	add(ln("h1", "newonly", cut.Add(time.Hour), "n1"), true)
+	add(ln("h1", "", cut.Add(-time.Hour), "emptyc-old"), false)
+	add(ln("h1", "", cut.Add(time.Hour), "emptyc-new"), true)
+	add(ln("", "web", cut.Add(-time.Hour), "emptyh-old"), false)
+	add(ln("", "web", cut.Add(time.Hour), "emptyh-new"), true)
+	add(ln("h2", "web", cut.Add(-time.Hour), "otherh-old"), false)
+	add(ln("h2", "web", cut.Add(time.Hour), "otherh-new"), true)
+	for i := 0; i < len(all); i += 500 {
+		if err := s.Append(all[i:min(i+500, len(all))]...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantN := int64(len(all) - len(want))
+	n, err := s.DeleteBefore(bg, cut)
+	if err != nil || n != wantN {
+		t.Fatalf("deleted %d, %v; want %d", n, err, wantN)
+	}
+	var left []string
+	pairs, err := s.Containers(bg, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range pairs {
+		got, err := s.Last(bg, p.Host, p.Name, time.Time{}, 100000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Host == "" {
+			// Last treats an empty host as every host; keep only this pair's lines
+			var only []logline.Line
+			for _, l := range got {
+				if l.Host == "" {
+					only = append(only, l)
+				}
+			}
+			got = only
+		}
+		left = append(left, texts(got)...)
+	}
+	var wantTexts []string
+	for _, l := range want {
+		wantTexts = append(wantTexts, l.Text)
+	}
+	sort.Strings(left)
+	sort.Strings(wantTexts)
+	if !reflect.DeepEqual(left, wantTexts) {
+		t.Errorf("left = %v\nwant %v", left, wantTexts)
+	}
+	if n, err := s.DeleteBefore(bg, cut); err != nil || n != 0 {
+		t.Errorf("second run = %d, %v", n, err)
+	}
+	for _, bad := range []time.Time{minTime.Add(-time.Nanosecond), maxTime, maxTime.Add(time.Hour)} {
+		if _, err := s.DeleteBefore(bg, bad); err == nil {
+			t.Errorf("cutoff %s: no error", bad)
+		}
+	}
+}
+
+func TestDeleteBeforeCancelled(t *testing.T) {
+	s, _ := openTemp(t)
+	s.Append(ln("h", "web", t0, "x"))
+	ctx, cancel := context.WithCancel(bg)
+	cancel()
+	if _, err := s.DeleteBefore(ctx, t0.Add(time.Hour)); err == nil {
+		t.Error("no error for a cancelled context")
+	}
+	if err := s.Send(ln("h", "web", t0.Add(time.Second), "y")); err != nil {
+		t.Errorf("Send after cancelled delete: %v", err)
+	}
+}
+
+// oldSchema is a literal copy of the schema of today's files.
+const oldSchema = `
+CREATE TABLE lines (
+	id INTEGER PRIMARY KEY,
+	host TEXT NOT NULL,
+	container TEXT NOT NULL,
+	ts INTEGER NOT NULL,
+	stream INTEGER NOT NULL,
+	text BLOB NOT NULL,
+	container_id TEXT NOT NULL,
+	image TEXT NOT NULL,
+	compose_project TEXT NOT NULL,
+	compose_service TEXT NOT NULL
+);
+CREATE INDEX lines_container_host_ts ON lines(container, host, ts, id);
+PRAGMA user_version = 1;`
+
+func TestDeleteBeforeExistingFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(oldSchema); err != nil {
+		t.Fatal(err)
+	}
+	cut := t0
+	for i, ts := range []time.Time{cut.Add(-time.Hour), cut.Add(time.Hour)} {
+		if _, err := db.Exec(insertSQL, "h", "web", ts.UnixNano(), int(logstream.Stdout), []byte(fmt.Sprint("l", i)), "", "", "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := s.DeleteBefore(bg, cut)
+	if err != nil || n != 1 {
+		t.Fatalf("deleted %d, %v", n, err)
+	}
+	got, err := s.Last(bg, "h", "web", time.Time{}, 10)
+	if err != nil || !reflect.DeepEqual(texts(got), []string{"l1"}) {
+		t.Errorf("left = %v, %v", texts(got), err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if v := userVersion(t, path); v != 1 {
+		t.Errorf("user_version = %d", v)
+	}
+}
+
+// pagesRead returns the page-cache hits plus misses of the store's connection so far.
+func pagesRead(t *testing.T, s *Store) int {
+	t.Helper()
+	c, err := s.db.Conn(bg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	total := 0
+	err = c.Raw(func(dc any) error {
+		for _, op := range []sqlite.DBStatusOp{sqlite.DBStatusCacheHit, sqlite.DBStatusCacheMiss} {
+			cur, _, err := dc.(sqlite.DBStatus).Status(op, false)
+			if err != nil {
+				return err
+			}
+			total += cur
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return total
+}
+
+// fill stores n lines in two pairs, all at ts, in batches of 500.
+func fill(t *testing.T, s *Store, n int, ts time.Time) {
+	t.Helper()
+	for i := 0; i < n; i += 500 {
+		var b []logline.Line
+		for j := i; j < min(i+500, n); j++ {
+			b = append(b, ln(fmt.Sprint("h", j%2), "web", ts, "x"))
+		}
+		if err := s.Append(b...); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestDeleteReadsFewPages(t *testing.T) {
+	cost := func(n int) int {
+		s, _ := openTemp(t)
+		fill(t, s, n, t0.Add(time.Hour))
+		before := pagesRead(t, s)
+		if d, err := s.DeleteBefore(bg, t0); err != nil || d != 0 {
+			t.Fatalf("deleted %d, %v", d, err)
+		}
+		return pagesRead(t, s) - before
+	}
+	small, large := cost(2000), cost(100000)
+	t.Logf("pages read: 2000 lines = %d, 100000 lines = %d", small, large)
+	if small == 0 || large >= 3*small {
+		t.Errorf("pages read grow with the table: %d then %d", small, large)
+	}
+}
+
+func TestSendDuringLargeDelete(t *testing.T) {
+	s, path := openTemp(t)
+	fill(t, s, 100000, t0)
+	done := make(chan struct{})
+	var delN int64
+	var delErr error
+	go func() {
+		defer close(done)
+		delN, delErr = s.DeleteBefore(bg, t0.Add(time.Hour))
+	}()
+	sent, during := 0, 0
+	for finished := false; !finished; {
+		select {
+		case <-done:
+			finished = true
+		default:
+		}
+		if err := s.Send(ln("hs", "sent", t0.Add(2*time.Hour+time.Duration(sent)), "s")); err != nil {
+			t.Fatal(err)
+		}
+		sent++
+		if !finished {
+			select {
+			case <-done:
+			default:
+				during++
+			}
+		}
+	}
+	if delErr != nil || delN != 100000 {
+		t.Fatalf("deleted %d, %v", delN, delErr)
+	}
+	t.Logf("sends finished during the delete: %d", during)
+	if during < 10 {
+		t.Errorf("only %d sends finished during the delete", during)
+	}
+	got, err := s.Last(bg, "hs", "sent", time.Time{}, sent+1)
+	if err != nil || len(got) != sent {
+		t.Errorf("stored %d of %d sent lines, %v", len(got), sent, err)
+	}
+	if rest, err := s.Last(bg, "", "web", time.Time{}, 10); err != nil || len(rest) != 0 {
+		t.Errorf("old lines left: %d, %v", len(rest), err)
+	}
+	fi, err := os.Stat(path + "-wal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("-wal size: %d bytes", fi.Size())
+	if fi.Size() >= 16<<20 {
+		t.Errorf("-wal is %d bytes", fi.Size())
+	}
+}
+
+func TestFileSizeLevelsOff(t *testing.T) {
+	s, path := openTemp(t)
+	id := strings.Repeat("c", 64)
+	text := strings.Repeat("t", 200)
+	for round := 0; round < 8; round++ {
+		base := t0.Add(time.Duration(round) * time.Hour)
+		for i := 0; i < 20000; i += 500 {
+			var b []logline.Line
+			for j := i; j < i+500; j++ {
+				l := ln("h", "web", base.Add(time.Duration(j)*time.Millisecond), text)
+				l.ContainerID = id
+				b = append(b, l)
+			}
+			if err := s.Append(b...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if n, err := s.DeleteBefore(bg, base.Add(time.Hour)); err != nil || n != 20000 {
+			t.Fatalf("round %d: deleted %d, %v", round, n, err)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("file size: %d bytes", fi.Size())
+	if fi.Size() >= 12<<20 {
+		t.Errorf("file is %d bytes", fi.Size())
 	}
 }

@@ -412,3 +412,48 @@ func (s *Store) Between(ctx context.Context, host, container string, start, end 
 	last := all[len(all)-1]
 	return out, Cursor{TS: last.ts, ID: last.id}, nil
 }
+
+// deleteBatch is the most lines one DELETE statement removes.
+const deleteBatch = 1000
+
+// deleteSQL removes the oldest lines of one pair before a time. The inner
+// SELECT seeks on the index in its order; the outer statement then looks up
+// each row by its id. Both must stay index searches (see TestQueryPlans).
+const deleteSQL = `DELETE FROM lines WHERE id IN (
+SELECT id FROM lines WHERE container = ? AND host = ? AND ts < ? ORDER BY ts, id LIMIT ?)`
+
+// DeleteBefore deletes the lines whose time is before cutoff and returns how
+// many it deleted, counting the ones already gone if it returns an error. It
+// finds each (container, host) pair with Containers, then deletes that
+// pair's old lines at most deleteBatch at a time. Each statement runs on its
+// own and holds nothing afterwards, so Send and Append can run between
+// batches. A line exactly at cutoff stays. The file does not shrink: SQLite
+// reuses the freed pages.
+func (s *Store) DeleteBefore(ctx context.Context, cutoff time.Time) (int64, error) {
+	if cutoff.Before(minTime) || !cutoff.Before(maxTime) {
+		return 0, fmt.Errorf("store %s: cutoff %s is outside 1678..2262", s.path, cutoff.UTC().Format(time.RFC3339Nano))
+	}
+	ts := cutoff.UnixNano()
+	pairs, err := s.Containers(ctx, "")
+	if err != nil {
+		return 0, err
+	}
+	var total int64
+	for _, p := range pairs {
+		for {
+			res, err := s.db.ExecContext(ctx, deleteSQL, p.Name, p.Host, ts, deleteBatch)
+			if err != nil {
+				return total, fmt.Errorf("store %s: %w", s.path, err)
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return total, fmt.Errorf("store %s: %w", s.path, err)
+			}
+			total += n
+			if n < deleteBatch {
+				break
+			}
+		}
+	}
+	return total, nil
+}
