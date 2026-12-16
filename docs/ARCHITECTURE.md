@@ -1,6 +1,6 @@
 # Architecture: what is built today
 
-This file describes what is on `main` today: the agent and the hub, and how one log line gets from an app to the hub's store. The design for v1 (the web UI, an encrypted link) is in the [README](../README.md) and [docs/PLAN.md](PLAN.md); parts that are not built are marked here as such.
+This file describes what is on `main` today: the agent and the hub, and how one log line gets from an app to the hub's store. The design for v1 (the web UI) is in the [README](../README.md) and [docs/PLAN.md](PLAN.md); parts that are not built are marked here as such.
 
 ## The path of a log line
 
@@ -31,7 +31,7 @@ flowchart LR
     webui["Web UI (not built)"]
   end
   browser["Browser (not built)"]
-  tls["Hub on a non-loopback address, with encryption (not built)"]
+  enrollpkg["internal/enroll: join token, agent key, hub certificate"]
 
   apps --> engine
   engine --> dockerlogs
@@ -42,7 +42,7 @@ flowchart LR
   follow --> loglineA
   loglineA -->|"with -hub"| hubclient
   loglineA -->|"without -hub"| agentout
-  hubclient -->|"gRPC Hub.Push stream (proto/logsv1), plaintext, loopback only"| hubserver
+  hubclient -->|"gRPC Hub.Push stream (proto/logsv1): TLS with -tls-file and -key-file, otherwise plaintext and loopback only"| hubserver
   cmdhub --> hubserver
   hubserver --> storage
   hubquery --> storage
@@ -50,10 +50,11 @@ flowchart LR
   cmdhub --> webapi
   webapi -.-> webui
   webui -.-> browser
-  hubclient -.-> tls
+  hubclient --> enrollpkg
+  hubserver --> enrollpkg
 
   classDef notBuilt stroke-dasharray: 5 5
-  class webui,browser,tls notBuilt
+  class webui,browser notBuilt
 ```
 
 ### One line, hop by hop
@@ -62,10 +63,10 @@ flowchart LR
 2. `dockerlogs.Source.Logs` asks the Docker Engine API for that container's logs, with timestamps, following, from a given time. Docker answers with a framed stream: an 8-byte header (which stream, how long) and then the bytes.
 3. `logstream.Split` reads the frames and emits each complete line, without its newline, with its stream (stdout or stderr).
 4. `logstream.CutTimestamp` cuts Docker's timestamp off the front of the line.
-5. `follow.Stream` skips lines it already sent (see `Position` below), then calls `sink.Send` once with a `logline.Line` (its time, stream and text, and the container's name, ID, image and Compose project and service; the agent's sink wrapper adds the host).
+5. `follow.Stream` skips lines it already sent (see `Position` below), then calls `sink.Send` once with a `logline.Line` (its time, stream and text, and the container's name, ID, image and Compose project and service; the agent's sink wrapper adds the host, and on the TLS link the hub overwrites it with the host the agent enrolled as).
 6. The sink is either the local `logline.Printer` (no `-hub`: the line is printed on the agent's stdout and the path ends here) or the `hub.Client`.
 7. `hub.Client.Send` calls `hub.ToProto` and sends the result on the open gRPC stream (`stream.Send`). Text travels as bytes, because it may not be valid UTF-8.
-8. On the hub, `Server.Push` receives it, converts it back with `hub.FromProto`, and hands it to its sink.
+8. On the hub, `Server.Push` (on the TLS link, after checking the agent's key) receives it, converts it back with `hub.FromProto`, and hands it to its sink.
 9. The hub's sink is `store.Store`, which inserts the line into the SQLite file at `-db`. `hub query` reads it back later and prints it with `logline.Format`.
 
 ### When a container restarts
@@ -78,11 +79,11 @@ The agent has no buffer and no reconnect. When the link to the hub fails, `Clien
 
 ## `cmd/agent`: the program on the VPS
 
-- **Does:** parses flags, then follows containers and sends their lines to a sink. `agent [-hub address] [-host name] [container-name-or-id]`. `-host` is the name of this Docker host, sent on every line; without it the agent asks the Docker daemon for its name once, at start (if that fails it exits 1 with `agent: docker system info: ...`). With no argument it runs `watch.Run` (every container, including ones started later). With one argument it runs `follow.Follow` for that container. Without `-hub` the sink is a printer on stdout; with `-hub` it dials the hub. SIGINT and SIGTERM stop it cleanly.
-- **Receives:** command-line flags and arguments, and the `DOCKER_HOST` environment variable (through `dockerlogs`).
+- **Does:** parses flags, then follows containers and sends their lines to a sink. `agent [-hub address [-key-file path [-token-file path]]] [-host name] [container-name-or-id]`. `-host` is the name of this Docker host, sent on every line; without it the agent asks the Docker daemon for its name once, at start (if that fails it exits 1 with `agent: docker system info: ...`). Once enrolled, the host is the one saved in the key file and Docker is not asked; a different `-host` exits 2. With `-key-file` the link is encrypted (TLS 1.3, pinned to the hub's certificate): if the file exists the agent uses its key; if not it needs a join token from `hub token`, read from `-token-file` or `LOGS_AGGREGATOR_TOKEN` (the file wins; never from a command-line value), swaps it for its own key with `hub.Enroll`, and saves the key (mode 0600) before it sends anything. It checks that the key file's folder is writable first, so a bad path does not waste the token. A refused agent exits 1 with one line saying why. With no argument it runs `watch.Run` (every container, including ones started later). With one argument it runs `follow.Follow` for that container. Without `-hub` the sink is a printer on stdout; with `-hub` it dials the hub. SIGINT and SIGTERM stop it cleanly.
+- **Receives:** command-line flags and arguments, the `DOCKER_HOST` environment variable (through `dockerlogs`) and `LOGS_AGGREGATOR_TOKEN`.
 - **Hands on:** a `logline.Sink` and a `dockerlogs.Source` to `watch` or `follow`; its exit code.
 - **Files:** `cmd/agent/main.go`, `cmd/agent/main_test.go`.
-- **Worth knowing:** a `-hub` address that is not loopback is refused with exit code 2 ("is not a loopback address; the link is not encrypted yet"). The agent needs the Docker socket, which amounts to root on the server, and mounting it `:ro` does not change that (ADR 0002).
+- **Worth knowing:** without `-key-file`, a `-hub` address that is not loopback is refused with exit code 2 ("is not a loopback address; pass -key-file to encrypt the link"); with it any address is accepted. Exit 2 also for `-key-file` without `-hub`, a token source with `-hub` but no `-key-file`, and no key file and no token. A damaged key file exits 1 and is never enrolled over. The agent needs the Docker socket, which amounts to root on the server, and mounting it `:ro` does not change that (ADR 0002).
 
 ## `internal/dockerlogs`: the Docker Engine, as the agent sees it
 
@@ -124,27 +125,35 @@ The agent has no buffer and no reconnect. When the link to the hub fails, `Clien
 
 ## `internal/hub`: both ends of the agent-to-hub link
 
-- **Does:** holds the gRPC client the agent uses (`Dial`, `Client.Send`, `Client.Close`), the gRPC server the hub runs (`Serve`, `Server.Push`), the conversion between `logline.Line` and the protobuf `Line` (`ToProto`, `FromProto`), and `IsLoopback`. `Dial` opens one `Push` stream with no transport encryption and gives up after 5 seconds. `Send` is synchronous. `Server.Push` receives lines in a loop, converts each, and hands it to its sink; at the end of the stream it replies `PushReply`. It ends the stream with `InvalidArgument` for a line with no valid time or an unknown stream, and with `Internal` if the sink fails. `Serve` uses no credentials and stops without waiting for open streams when its context ends.
+- **Does:** holds the gRPC client the agent uses (`Dial`, `DialTLS`, `Enroll`, `Client.Send`, `Client.Close`), the gRPC server the hub runs (`Serve`, `ServeTLS`, `Server.Push`, `Server.Enroll`), the conversion between `logline.Line` and the protobuf `Line` (`ToProto`, `FromProto`), and `IsLoopback`. `Dial` opens one `Push` stream in plaintext and gives up after 5 seconds; `DialTLS` does the same over TLS pinned to a fingerprint, sends the agent's key as per-RPC credentials (gRPC refuses to send them without TLS) and returns once the hub has accepted the key, or the reason it refused it (`hub at <addr> refused this agent: <reason>`); `Enroll` swaps a join token's secret for an agent key over the same pinned connection. `Send` is synchronous. `Server.Push` receives lines in a loop, converts each, and hands it to its sink; at the end of the stream it replies `PushReply`. It ends the stream with `InvalidArgument` for a line with no valid time or an unknown stream, and with `Internal` if the sink fails. `Serve` is plaintext, answers `Enroll` with an error (no key is ever given out over plaintext) and stops without waiting for open streams when its context ends. `ServeTLS` serves over TLS 1.3 with the hub's certificate; there `Push` reads the key from the `authorization` metadata, looks the agent up by the hash of its key (a wrong key and an unknown agent are one query and one answer), sends an empty header to say "accepted", and sets the agent's host on every line, whatever the line says. A refusal writes exactly one `hub: refused agent at <peer>: <reason>` line; a store failure tells the agent only `internal error`.
 - **Receives:** on the agent, lines from `follow`; on the hub, lines from the gRPC stream.
 - **Hands on:** on the agent, `Hub.Push` messages; on the hub, `logline.Line` values to a sink.
 - **Files:** `internal/hub/client.go`, `internal/hub/convert.go`, `internal/hub/server.go`, `internal/hub/hub_test.go`.
-- **Worth knowing:** `IsLoopback` accepts only `host:port` with `localhost` or a loopback IP. It lives in `client.go`, but both binaries call it. The link is plaintext, so it is only safe on loopback; do not read the loopback rule as permission to expose it. A hub that closes the stream on a bad line makes the agent exit as on any lost connection.
+- **Worth knowing:** `IsLoopback` accepts only `host:port` with `localhost` or a loopback IP. It lives in `client.go`, but both binaries call it. Without TLS the link is plaintext, so it is only safe on loopback; do not read the loopback rule as permission to expose it. With TLS the gRPC port can face a network, but it is still not meant to be published: strangers can reach the handshake and `Enroll`, each refused try writes one line, and there is no rate limit. A hub that closes the stream on a bad line makes the agent exit as on any lost connection.
+
+## `internal/enroll`: who is who on the link
+
+- **Does:** [ADR 0036](adr/0036-enrol-agents-with-join-token-and-pinned-certificate.md). `NewToken`/`ParseToken` make and read join tokens (`lagg1.<43 base64url characters>.<64 hex characters>`: the secret and the hub certificate's fingerprint). `NewKey` makes an agent key (32 random bytes, base64url). `Hash` is SHA-256 of a secret as sent; the store keeps only hashes. `LoadOrCreateCert`/`LoadCert` handle the hub's one PEM file (ECDSA P-256, self-signed, year 9999, written to a temporary file, synced and renamed, mode 0600). `PinnedConfig` is the agent's TLS config: TLS 1.3, and it accepts only the certificate with the fingerprint it holds. `LoadCredential`/`SaveCredential`/`CheckWritable` handle the agent's key file (JSON: key, hub fingerprint, host). The `Err...` values are the refusals.
+- **Receives:** nothing from the network; it is called by `cmd/hub`, `cmd/agent`, `internal/hub` and `internal/store`.
+- **Hands on:** tokens, keys, hashes, a `tls.Certificate`, a `*tls.Config`.
+- **Files:** `internal/enroll/enroll.go`, `internal/enroll/cert.go`, `internal/enroll/credential.go`, `internal/enroll/enroll_test.go`.
+- **Worth knowing:** `PinnedConfig` is the only place that sets `InsecureSkipVerify`, and it sets `VerifyConnection` beside it: names, dates and authorities are not checked, because the fingerprint names one certificate, and the handshake still proves the hub holds its key. No error here quotes a token or key. The agent's key file, the hub's TLS file and the store are the files to guard.
 
 ## `proto/logsv1`: the contract between agent and hub
 
-- **Does:** defines the wire format in `logs.proto`, package `logsaggregator.v1`: `enum Stream` (`UNSPECIFIED`, `STDOUT`, `STDERR`), `message Line` (`time`, `container`, `stream`, `text` as bytes, and `host`, `container_id`, `image`, `compose_project`, `compose_service`, fields 5 to 9), an empty `PushReply`, and `service Hub` with one call, `Push(stream Line) returns (PushReply)`.
+- **Does:** defines the wire format in `logs.proto`, package `logsaggregator.v1`: `enum Stream` (`UNSPECIFIED`, `STDOUT`, `STDERR`), `message Line` (`time`, `container`, `stream`, `text` as bytes, and `host`, `container_id`, `image`, `compose_project`, `compose_service`, fields 5 to 9), an empty `PushReply`, `EnrollRequest` (`token_secret`, `host`), `EnrollReply` (`agent_key`), and `service Hub` with two calls, `Push(stream Line) returns (PushReply)` and `Enroll(EnrollRequest) returns (EnrollReply)`.
 - **Receives:** nothing at run time; it is a schema.
 - **Hands on:** generated Go types and gRPC stubs, used by `internal/hub`.
 - **Files:** `proto/logsv1/logs.proto`, `proto/logsv1/logs.pb.go`, `proto/logsv1/logs_grpc.pb.go`, `proto/logsv1/doc.go`.
 - **Worth knowing:** the generated files are committed; `protoc` is needed only to regenerate them (the command is in `doc.go`). Field numbers are never reused.
 
-## `internal/store`: lines in one SQLite file
+## `internal/store`: lines, join tokens and agents in one SQLite file
 
-- **Does:** `Open` opens (or creates, mode 0600) the file and its schema. `Append` stores lines in one transaction; `Send` stores one and makes `Store` a `logline.Sink`. `Last` returns the last N lines of a container, oldest first. `Containers(host)` lists each `(host, container)` pair that has lines, ordered by container then host; an empty host means every host. `Between(host, container, start, end, after, n)` returns at most `n` lines with `start <= time < end`, oldest first, ordered by time and then stored order; a zero start or end means no bound. It returns a `Cursor` (`TS` in Unix nanoseconds and the row `ID` of the last line returned); pass it back as `after` for the next page, and the zero `Cursor` for the first. Fewer than `n` lines means no more for now. `DeleteBefore(cutoff)` deletes every line with a time before `cutoff` (a line exactly at it stays) and returns how many went, including the count so far when it returns an error. It lists the pairs with `Containers`, then deletes each pair's old lines through the index, at most 1,000 per statement, each statement on its own, so `Send` runs between batches.
-- **Receives:** lines from `internal/hub` (through `Send`), and read calls from `cmd/hub`.
+- **Does:** `Open` opens (or creates, mode 0600) the file and its schema (version 2: a version 1 file gets the two new tables on first open, lines untouched; an older hub refuses the upgraded file, so keep a copy to go back). `Append` stores lines in one transaction; `Send` stores one and makes `Store` a `logline.Sink`. `Last` returns the last N lines of a container, oldest first. `Containers(host)` lists each `(host, container)` pair that has lines, ordered by container then host; an empty host means every host. `Between(host, container, start, end, after, n)` returns at most `n` lines with `start <= time < end`, oldest first, ordered by time and then stored order; a zero start or end means no bound. It returns a `Cursor` (`TS` in Unix nanoseconds and the row `ID` of the last line returned); pass it back as `after` for the next page, and the zero `Cursor` for the first. Fewer than `n` lines means no more for now. `DeleteBefore(cutoff)` deletes every line with a time before `cutoff` (a line exactly at it stays) and returns how many went, including the count so far when it returns an error. It lists the pairs with `Containers`, then deletes each pair's old lines through the index, at most 1,000 per statement, each statement on its own, so `Send` runs between batches. For agents (ADR 0036), all taking hashes and never secrets: `AddToken` records a join token; `Enroll` spends it and adds the agent in one transaction that starts with the `UPDATE`, so of many callers one wins, and a token refused because the host already has an agent stays usable; `AgentHost` finds an agent by its key hash in one query; `RevokeAgent` shuts out a host's agent.
+- **Receives:** lines from `internal/hub` (through `Send`), the agent calls from `internal/hub` and `cmd/hub`, and read calls from `cmd/hub`.
 - **Hands on:** `logline.Line` values, `Container` pairs and a `Cursor`.
-- **Files:** `internal/store/store.go`, `internal/store/store_test.go`.
-- **Worth knowing:** there is one table and one index, `lines_container_host_ts` on `(container, host, ts, id)`; `TestQueryPlans` checks that every statement `Containers` and `Between` run is a `SEARCH` on it, seeking on `container` and `host` separately. `Containers` jumps from one pair to the next with those seeks instead of reading every line. `Between` with an empty host reads each host's lines in index order and merges them, so up to `n` lines per host are held in memory. The store has one connection, so each result is closed before the next query. A line stored during paging with a time before the cursor is not returned by that run. `internal/webapi` calls `Containers` and `Between`; the hub's clean-up calls `Containers` and `DeleteBefore`. `DeleteBefore` does not shrink the file: SQLite keeps the freed pages and reuses them, so the file levels off near the most it has held at once. To shrink a file that grew large, stop the hub and run SQLite's `VACUUM` on it, which needs free disk for a second copy. Deleted text can stay readable in the file's free pages until new lines overwrite it.
+- **Files:** `internal/store/store.go`, `internal/store/agents.go`, `internal/store/store_test.go`, `internal/store/agents_test.go`.
+- **Worth knowing:** the lines live in one table with one index, `lines_container_host_ts` on `(container, host, ts, id)`, next to the tables `join_tokens` (hash, created, expires, used) and `agents` (key hash, host, enrolled, revoked; one active agent per host); `TestQueryPlans` checks that every statement `Containers` and `Between` run is a `SEARCH` on it, seeking on `container` and `host` separately. `Containers` jumps from one pair to the next with those seeks instead of reading every line. `Between` with an empty host reads each host's lines in index order and merges them, so up to `n` lines per host are held in memory. The store has one connection, so each result is closed before the next query. A line stored during paging with a time before the cursor is not returned by that run. `internal/webapi` calls `Containers` and `Between`; the hub's clean-up calls `Containers` and `DeleteBefore`. `DeleteBefore` does not shrink the file: SQLite keeps the freed pages and reuses them, so the file levels off near the most it has held at once. To shrink a file that grew large, stop the hub and run SQLite's `VACUUM` on it, which needs free disk for a second copy. Deleted text can stay readable in the file's free pages until new lines overwrite it.
 
 ## `internal/webapi`: stored lines as JSON
 
@@ -167,11 +176,11 @@ The agent has no buffer and no reconnect. When the link to the hub fails, `Clien
 
 ## `cmd/hub`: the program that receives
 
-- **Does:** listens for agents on `-addr` (default `127.0.0.1:7070`) and serves the `Hub` service, and serves the JSON API of `internal/webapi` on `-web` (default `127.0.0.1:7071`). When both are bound it writes `hub: listening on <addr>` and `hub: web API on http://<addr>` to stderr in one write. If either server fails, it stops the other and exits 1; it closes the store only after both have returned. It saves every line to a SQLite file at `-db` (default `logs.db`, created with mode 0600), and writes nothing to stdout. It deletes lines older than `-retention` (`30d` by default; `<n>d` or a Go duration such as `36h`; `0` switches deletion off; ages under 1 hour, negative ages, ages over 36500 days and unreadable values exit with code 2) once after the "listening on" message and then every hour, from one goroutine, so two clean-ups never overlap. A clean-up writes at most one line to stderr: `hub: deleted <n> lines from before <time>`, or `hub: clean-up: <error>` (it tries again an hour later), and nothing when it deletes nothing or the hub is stopping. `hub query -container name [-host name] [-since time] [-n count] [-db path]` prints the last N lines (default 100) at or after the time, oldest first.
-- **Receives:** the `-addr`, `-web`, `-db` and `-retention` flags, and lines from agents over gRPC.
+- **Does:** listens for agents on `-addr` (default `127.0.0.1:7070`; any address with `-tls-file`) and serves the `Hub` service (with `-tls-file <path>` over TLS, creating the certificate and key in that one file, mode 0600, on first start and reusing it afterwards; a damaged file exits 1), and serves the JSON API of `internal/webapi` on `-web` (default `127.0.0.1:7071`). When both are bound it writes `hub: listening on <addr>` and `hub: web API on http://<addr>` to stderr in one write. If either server fails, it stops the other and exits 1; it closes the store only after both have returned. It saves every line to a SQLite file at `-db` (default `logs.db`, created with mode 0600), and writes nothing to stdout. It deletes lines older than `-retention` (`30d` by default; `<n>d` or a Go duration such as `36h`; `0` switches deletion off; ages under 1 hour, negative ages, ages over 36500 days and unreadable values exit with code 2) once after the "listening on" message and then every hour, from one goroutine, so two clean-ups never overlap. A clean-up writes at most one line to stderr: `hub: deleted <n> lines from before <time>`, or `hub: clean-up: <error>` (it tries again an hour later), and nothing when it deletes nothing or the hub is stopping. `hub query -container name [-host name] [-since time] [-n count] [-db path]` prints the last N lines (default 100) at or after the time, oldest first. `hub token -tls-file path [-db path]` prints one join token (`lagg1.<secret>.<fingerprint>`) on stdout, works once and for one hour, and says the expiry on stderr; it needs the store and TLS file to exist already and creates neither. `hub revoke [-db path] <host>` shuts that host's agent out from its next connection (an open connection lasts until it ends; restart the hub to end it now).
+- **Receives:** the `-addr`, `-web`, `-db`, `-retention` and `-tls-file` flags, and lines from agents over gRPC.
 - **Hands on:** lines to `internal/store`; `hub query` prints them back through `logline.Format`; the web address serves the JSON API, and the page itself is not built.
 - **Files:** `cmd/hub/main.go`, `cmd/hub/main_test.go`.
-- **Worth knowing:** a non-loopback `-addr` is refused with exit code 2, for the same reason as in the agent. A non-loopback `-web` is refused with exit code 2 too, because the page has no login yet ([ADR 0030](adr/0030-serve-json-api-over-http.md)). **The first start after upgrading deletes every line older than 30 days**, unless `-retention` is longer or `0` ([ADR 0033](adr/0033-delete-lines-by-age.md)). A line can outlive its age by up to about an hour, and an agent that restarts re-sends old lines that stay until the next clean-up.
+- **Worth knowing:** without `-tls-file` a non-loopback `-addr` is refused with exit code 2, for the same reason as in the agent. A non-loopback `-web` is refused with exit code 2 too, because the page has no login yet ([ADR 0030](adr/0030-serve-json-api-over-http.md)). **The first start after upgrading deletes every line older than 30 days**, unless `-retention` is longer or `0` ([ADR 0033](adr/0033-delete-lines-by-age.md)). A line can outlive its age by up to about an hour, and an agent that restarts re-sends old lines that stay until the next clean-up.
 
 ## Dependencies
 
@@ -200,8 +209,7 @@ GOOS=linux go list -deps ./cmd/agent | grep winio
 Each item names the roadmap phase in [docs/PLAN.md](PLAN.md) that is meant to build it. None of them is designed here.
 
 - The web UI and live tail in the browser: not built (Phases 5 and 6). The JSON API the page will use is built (`internal/webapi`).
-- Encryption of the link and agent authentication: not built (Phase 8). Until then both binaries accept loopback addresses only.
-- Any address that is not loopback: refused by both binaries until the link is encrypted (Phase 8). Where the hub runs and how the agent reaches it are decided in [ADR 0017](adr/0017-deploy-agent-and-hub.md): a second container on the same VPS, deployed in Phase 9.
+- Rate limits on the gRPC port, key or certificate rotation, and a command that lists agents: not built. A non-loopback address is accepted only with `-tls-file` and `-key-file`. Where the hub runs and how the agent reaches it are decided in [ADR 0017](adr/0017-deploy-agent-and-hub.md): a second container on the same VPS, deployed in Phase 9.
 - Reconnecting or buffering when the hub is lost: not built (Phase 7).
 - TTY containers: not covered (ADR 0002).
 

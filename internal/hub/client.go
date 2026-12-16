@@ -10,8 +10,12 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
+	"github.com/samred-adebayo/logs-aggregator/internal/enroll"
 	"github.com/samred-adebayo/logs-aggregator/internal/logline"
 	"github.com/samred-adebayo/logs-aggregator/proto/logsv1"
 )
@@ -57,11 +61,45 @@ type Client struct {
 	watcherDone chan struct{}
 }
 
-// Dial connects to the hub at addr and opens the stream. It gives up when
-// ctx is done or after 5 seconds. onFail is called once, from Send, when the
-// connection is lost while ctx is not done.
+// Dial connects to the hub at addr over plaintext and opens the stream. It
+// gives up when ctx is done or after 5 seconds. onFail is called once, from
+// Send, when the connection is lost while ctx is not done.
 func Dial(ctx context.Context, addr string, onFail func()) (*Client, error) {
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	return dial(ctx, addr, insecure.NewCredentials(), nil, onFail)
+}
+
+// keyCreds sends the agent's key with every call. It refuses to do so
+// without TLS.
+type keyCreds struct{ key string }
+
+func (k keyCreds) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
+	return map[string]string{"authorization": "Bearer " + k.key}, nil
+}
+
+func (keyCreds) RequireTransportSecurity() bool { return true }
+
+// DialTLS is Dial over TLS to the hub whose certificate has the given
+// fingerprint, as the agent with the given key. It returns once the hub has
+// accepted the key, or the reason it refused it.
+func DialTLS(ctx context.Context, addr, fingerprint, key string, onFail func()) (*Client, error) {
+	return dial(ctx, addr, credentials.NewTLS(enroll.PinnedConfig(fingerprint)), keyCreds{key}, onFail)
+}
+
+// explain turns an error from the hub into the sentence the agent prints.
+func explain(addr string, err error) error {
+	switch status.Code(err) {
+	case codes.Unauthenticated, codes.AlreadyExists, codes.InvalidArgument, codes.FailedPrecondition:
+		return fmt.Errorf("hub at %s refused this agent: %s", addr, status.Convert(err).Message())
+	}
+	return fmt.Errorf("cannot reach hub at %s: %w", addr, err)
+}
+
+func dial(ctx context.Context, addr string, tc credentials.TransportCredentials, perRPC credentials.PerRPCCredentials, onFail func()) (*Client, error) {
+	opts := []grpc.DialOption{grpc.WithTransportCredentials(tc)}
+	if perRPC != nil {
+		opts = append(opts, grpc.WithPerRPCCredentials(perRPC))
+	}
+	conn, err := grpc.NewClient(addr, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("cannot reach hub at %s: %w", addr, err)
 	}
@@ -74,6 +112,22 @@ func Dial(ctx context.Context, addr string, onFail func()) (*Client, error) {
 	res := make(chan result, 1)
 	go func() {
 		s, err := logsv1.NewHubClient(conn).Push(streamCtx)
+		if err == nil && perRPC != nil {
+			// A TLS hub sends an empty header once it accepts the key; a
+			// refusal ends the stream without one, and its status comes from
+			// the receive.
+			md, herr := s.Header()
+			if herr != nil || md == nil {
+				_, rerr := s.CloseAndRecv()
+				if rerr == nil {
+					rerr = herr
+				}
+				if rerr == nil {
+					rerr = errors.New("hub closed the stream")
+				}
+				err = rerr
+			}
+		}
 		res <- result{s, err}
 	}()
 	timer := time.NewTimer(connectTimeout)
@@ -89,7 +143,7 @@ func Dial(ctx context.Context, addr string, onFail func()) (*Client, error) {
 	if r.err != nil {
 		cancel()
 		conn.Close()
-		return nil, fmt.Errorf("cannot reach hub at %s: %w", addr, r.err)
+		return nil, explain(addr, r.err)
 	}
 
 	c := &Client{
@@ -98,6 +152,27 @@ func Dial(ctx context.Context, addr string, onFail func()) (*Client, error) {
 	}
 	go c.watch()
 	return c, nil
+}
+
+// Enroll swaps the secret of a join token for an agent key, over TLS to the
+// hub whose certificate has the given fingerprint. Nothing is sent before the
+// certificate matched. It gives up after 5 seconds or when ctx is done.
+func Enroll(ctx context.Context, addr, fingerprint, tokenSecret, host string) (string, error) {
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(credentials.NewTLS(enroll.PinnedConfig(fingerprint))))
+	if err != nil {
+		return "", fmt.Errorf("cannot reach hub at %s: %w", addr, err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(ctx, connectTimeout)
+	defer cancel()
+	reply, err := logsv1.NewHubClient(conn).Enroll(ctx, &logsv1.EnrollRequest{TokenSecret: tokenSecret, Host: host})
+	if err != nil {
+		return "", explain(addr, err)
+	}
+	if reply.GetAgentKey() == "" {
+		return "", fmt.Errorf("hub at %s gave no key", addr)
+	}
+	return reply.GetAgentKey(), nil
 }
 
 // watch cancels the stream closeGrace after ctx is done or Close is called,

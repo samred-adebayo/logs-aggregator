@@ -1,5 +1,6 @@
-// Package store keeps log lines in one SQLite file (ADR 0008). It is the only
-// importer of the SQLite driver. Send is safe from several goroutines.
+// Package store keeps log lines, join tokens and enrolled agents in one SQLite
+// file (ADR 0008, ADR 0036). It is the only importer of the SQLite driver. Send
+// is safe from several goroutines.
 package store
 
 import (
@@ -12,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite" // registers the "sqlite" driver
@@ -20,10 +22,10 @@ import (
 	"github.com/samred-adebayo/logs-aggregator/internal/logstream"
 )
 
-const schemaVersion = 1
+const schemaVersion = 2
 
 const createSQL = `
-CREATE TABLE lines (
+CREATE TABLE IF NOT EXISTS lines (
 	id INTEGER PRIMARY KEY,
 	host TEXT NOT NULL,
 	container TEXT NOT NULL,
@@ -35,8 +37,26 @@ CREATE TABLE lines (
 	compose_project TEXT NOT NULL,
 	compose_service TEXT NOT NULL
 );
-CREATE INDEX lines_container_host_ts ON lines(container, host, ts, id);
-PRAGMA user_version = 1;`
+CREATE INDEX IF NOT EXISTS lines_container_host_ts ON lines(container, host, ts, id);`
+
+// agentsSQL is what version 2 adds. It is idempotent, because a hub and
+// `hub token` may upgrade the same file at the same moment. Times are Unix
+// nanoseconds; used_at and revoked_at are NULL until it happens.
+const agentsSQL = `
+CREATE TABLE IF NOT EXISTS join_tokens (
+	hash BLOB PRIMARY KEY,
+	created_at INTEGER NOT NULL,
+	expires_at INTEGER NOT NULL,
+	used_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS agents (
+	id INTEGER PRIMARY KEY,
+	key_hash BLOB NOT NULL UNIQUE,
+	host TEXT NOT NULL,
+	enrolled_at INTEGER NOT NULL,
+	revoked_at INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS agents_active_host ON agents(host) WHERE revoked_at IS NULL;`
 
 const insertSQL = `INSERT INTO lines (host, container, ts, stream, text, container_id, image, compose_project, compose_service)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -52,7 +72,7 @@ var (
 	maxTime = time.Date(2262, 1, 1, 0, 0, 0, 0, time.UTC)
 )
 
-// Store is a set of log lines in one SQLite file.
+// Store is a set of log lines, join tokens and agents in one SQLite file.
 type Store struct {
 	db   *sql.DB
 	path string
@@ -71,9 +91,11 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("store %s: %w", path, err)
 	}
 	q := url.Values{}
+	// The busy timeout comes first, so switching to WAL waits for another
+	// handle that is opening the same file instead of failing at once.
+	q.Add("_pragma", "busy_timeout(5000)")
 	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "synchronous(NORMAL)")
-	q.Add("_pragma", "busy_timeout(5000)")
 	u := url.URL{Scheme: "file", Path: abs, RawQuery: q.Encode()}
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
@@ -81,7 +103,15 @@ func Open(path string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 	s := &Store{db: db, path: path}
-	if err := s.init(); err != nil {
+	// Two handles opening one file at once (a hub and `hub token`) can find it
+	// locked while one of them switches it to WAL, and SQLite's busy timeout
+	// does not cover that step; try again for a few seconds.
+	err = s.init()
+	for i := 0; i < 200 && err != nil && strings.Contains(err.Error(), "database is locked"); i++ {
+		time.Sleep(25 * time.Millisecond)
+		err = s.init()
+	}
+	if err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -105,7 +135,14 @@ func (s *Store) init() error {
 		return fmt.Errorf("store %s: %w", s.path, err)
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, createSQL); err != nil {
+	// The first statement is a write, so the transaction waits for the write
+	// lock instead of failing on a snapshot another upgrade made stale.
+	if v < 1 {
+		if _, err := tx.ExecContext(ctx, createSQL); err != nil {
+			return fmt.Errorf("store %s: %w", s.path, err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, agentsSQL+fmt.Sprintf("\nPRAGMA user_version = %d;", schemaVersion)); err != nil {
 		return fmt.Errorf("store %s: %w", s.path, err)
 	}
 	if err := tx.Commit(); err != nil {

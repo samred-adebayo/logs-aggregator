@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,13 +14,16 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
+	"github.com/samred-adebayo/logs-aggregator/internal/enroll"
 	"github.com/samred-adebayo/logs-aggregator/internal/logline"
 	"github.com/samred-adebayo/logs-aggregator/internal/logstream"
+	"github.com/samred-adebayo/logs-aggregator/internal/store"
 	"github.com/samred-adebayo/logs-aggregator/proto/logsv1"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -40,6 +44,12 @@ func (c *collector) get() []logline.Line {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return append([]logline.Line(nil), c.lines...)
+}
+
+func (s *safeBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }
 
 type blockSink struct{}
@@ -391,4 +401,262 @@ func TestIsLoopback(t *testing.T) {
 			t.Errorf("IsLoopback(%q) = %v", addr, got)
 		}
 	}
+}
+
+// ---- TLS, enrolment and agent keys ----
+
+// countingAgents wraps a real store and counts what the hub asks of it.
+type countingAgents struct {
+	st      *store.Store
+	enrolls atomic.Int32
+	lookups atomic.Int32
+}
+
+func (c *countingAgents) Enroll(ctx context.Context, tokenHash, keyHash []byte, host string, now time.Time) error {
+	c.enrolls.Add(1)
+	return c.st.Enroll(ctx, tokenHash, keyHash, host, now)
+}
+
+func (c *countingAgents) AgentHost(ctx context.Context, keyHash []byte) (string, error) {
+	c.lookups.Add(1)
+	return c.st.AgentHost(ctx, keyHash)
+}
+
+type tlsHub struct {
+	addr   string
+	fp     string
+	agents *countingAgents
+	errs   *safeBuf
+	col    *collector
+}
+
+func startTLS(t *testing.T) *tlsHub {
+	t.Helper()
+	dir := t.TempDir()
+	cert, fp, err := enroll.LoadOrCreateCert(filepath.Join(dir, "hub.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(dir, "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &tlsHub{fp: fp, addr: lis.Addr().String(), agents: &countingAgents{st: st}, errs: &safeBuf{}, col: &collector{}}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- ServeTLS(ctx, lis, cert, h.agents, h.col, h.errs) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+		st.Close()
+	})
+	return h
+}
+
+// token makes a join token and returns its secret.
+func (h *tlsHub) token(t *testing.T) string {
+	t.Helper()
+	_, secret, err := enroll.NewToken(h.fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := h.agents.st.AddToken(context.Background(), enroll.Hash(secret), now, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	return secret
+}
+
+func (h *tlsHub) enrolled(t *testing.T, host string) string {
+	t.Helper()
+	key, err := Enroll(context.Background(), h.addr, h.fp, h.token(t), host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+func lineAt(i int, host string) logline.Line {
+	return logline.Line{Time: time.Date(2026, 12, 16, 10, 0, 0, i, time.UTC), Container: "web", Stream: logstream.Stdout, Text: fmt.Sprint("line ", i), Host: host}
+}
+
+func TestTLSLines(t *testing.T) {
+	h := startTLS(t)
+	key := h.enrolled(t, "vps-1")
+	c, err := DialTLS(context.Background(), h.addr, h.fp, key, func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		if err := c.Send(lineAt(i, "someone-else")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got := h.col.get()
+	if len(got) != 5 {
+		t.Fatalf("got %d lines", len(got))
+	}
+	for i, l := range got {
+		if l.Text != fmt.Sprint("line ", i) || l.Host != "vps-1" {
+			t.Errorf("line %d = %+v", i, l)
+		}
+	}
+	if s := h.errs.String(); s != "hub: enrolled agent for host \"vps-1\"\n" {
+		t.Errorf("hub output = %q", s)
+	}
+	if strings.Contains(h.errs.String(), key) {
+		t.Error("hub output holds the key")
+	}
+}
+
+func TestTLSRefusesPlaintext(t *testing.T) {
+	h := startTLS(t)
+	c, err := Dial(context.Background(), h.addr, func() {})
+	if err == nil {
+		err = c.Send(lineAt(0, "x"))
+		if cerr := c.Close(); err == nil {
+			err = cerr
+		}
+	}
+	if err == nil {
+		t.Error("a plaintext client was not refused")
+	}
+	if n := len(h.col.get()); n != 0 {
+		t.Errorf("%d lines stored", n)
+	}
+	if h.agents.lookups.Load() != 0 || h.agents.enrolls.Load() != 0 {
+		t.Error("the hub looked at a plaintext client's request")
+	}
+}
+
+func TestTLSWrongCertificate(t *testing.T) {
+	h := startTLS(t)
+	wrong := strings.Repeat("ab", 32)
+	if _, err := DialTLS(context.Background(), h.addr, wrong, "somekey", func() {}); err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Errorf("DialTLS err = %v", err)
+	}
+	if _, err := Enroll(context.Background(), h.addr, wrong, "sometoken", "vps-1"); err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Errorf("Enroll err = %v", err)
+	}
+	if h.agents.lookups.Load() != 0 || h.agents.enrolls.Load() != 0 {
+		t.Errorf("the hub saw %d key lookups and %d enrolments", h.agents.lookups.Load(), h.agents.enrolls.Load())
+	}
+}
+
+func TestTLSNoKey(t *testing.T) {
+	h := startTLS(t)
+	conn, err := grpc.NewClient(h.addr, grpc.WithTransportCredentials(credsFor(h.fp)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s, err := logsv1.NewHubClient(conn).Push(ctx)
+	if err == nil {
+		_, err = s.Header()
+		if err == nil {
+			_, err = s.CloseAndRecv()
+		}
+	}
+	if status.Code(err) != codes.Unauthenticated {
+		t.Errorf("err = %v", err)
+	}
+	if n := len(h.col.get()); n != 0 {
+		t.Errorf("%d lines stored", n)
+	}
+}
+
+func TestUnknownKeySameAnswer(t *testing.T) {
+	h := startTLS(t)
+	h.enrolled(t, "vps-1")
+	var msgs, logs []string
+	for _, key := range []string{"", "not-the-key", strings.Repeat("A", 43)} {
+		before := h.errs.String()
+		_, err := DialTLS(context.Background(), h.addr, h.fp, key, func() {})
+		if err == nil {
+			t.Fatalf("key %q accepted", key)
+		}
+		msgs = append(msgs, err.Error())
+		line := strings.TrimPrefix(h.errs.String(), before)
+		if strings.Count(line, "\n") != 1 || !strings.HasPrefix(line, "hub: refused agent at ") {
+			t.Errorf("hub output for %q = %q", key, line)
+		}
+		logs = append(logs, line[strings.Index(line, ": agent")+2:])
+	}
+	for i := 1; i < len(msgs); i++ {
+		if msgs[i] != msgs[0] || logs[i] != logs[0] {
+			t.Errorf("answers differ: %q / %q and %q / %q", msgs[0], logs[0], msgs[i], logs[i])
+		}
+	}
+	if !strings.Contains(msgs[0], "refused this agent") || !strings.Contains(msgs[0], "agent key not recognised") {
+		t.Errorf("message = %q", msgs[0])
+	}
+}
+
+func TestTLSRevoked(t *testing.T) {
+	h := startTLS(t)
+	key := h.enrolled(t, "vps-1")
+	if err := h.agents.st.RevokeAgent(context.Background(), "vps-1", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	_, err := DialTLS(context.Background(), h.addr, h.fp, key, func() {})
+	if err == nil || !strings.Contains(err.Error(), "agent revoked") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestEnrollRefusals(t *testing.T) {
+	h := startTLS(t)
+	ctx := context.Background()
+	secret := h.token(t)
+	if _, err := Enroll(ctx, h.addr, h.fp, secret, "vps-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Enroll(ctx, h.addr, h.fp, secret, "vps-2"); err == nil || !strings.Contains(err.Error(), "already used") {
+		t.Errorf("used token: %v", err)
+	}
+	if _, err := Enroll(ctx, h.addr, h.fp, "unknown", "vps-2"); err == nil || !strings.Contains(err.Error(), "not recognised") {
+		t.Errorf("unknown token: %v", err)
+	}
+	if _, err := Enroll(ctx, h.addr, h.fp, h.token(t), "vps-1"); err == nil || !strings.Contains(err.Error(), "already has an enrolled agent") {
+		t.Errorf("taken host: %v", err)
+	}
+	if _, err := Enroll(ctx, h.addr, h.fp, h.token(t), ""); err == nil {
+		t.Error("empty host accepted")
+	}
+	for _, s := range []string{"unknown", secret} {
+		if strings.Contains(h.errs.String(), s) {
+			t.Errorf("hub output holds %q", s)
+		}
+	}
+	if n := strings.Count(h.errs.String(), "\n"); n != 5 {
+		t.Errorf("hub wrote %d lines: %q", n, h.errs.String())
+	}
+}
+
+func TestEnrollNeedsTLS(t *testing.T) {
+	addr, _ := startServer(t, &collector{})
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	reply, err := logsv1.NewHubClient(conn).Enroll(ctx, &logsv1.EnrollRequest{TokenSecret: "x", Host: "h"})
+	if err == nil || reply.GetAgentKey() != "" {
+		t.Errorf("reply = %v, err = %v", reply, err)
+	}
+}
+
+func credsFor(fp string) credentials.TransportCredentials {
+	return credentials.NewTLS(enroll.PinnedConfig(fp))
 }

@@ -46,10 +46,10 @@ Big or hard-to-undo choices get an ADR in `docs/adr/`, drafted in the plan of th
 9. Deployment: the hub and the agent as two containers on the same VPS, the agent dialling the hub. See [ADR 0017](adr/0017-deploy-agent-and-hub.md).
 10. Retention: the hub deletes lines by age only, 30 days unless `-retention` says otherwise (`0` switches it off), in small batches once at start and then every hour, and reuses the freed space. See [ADR 0033](adr/0033-delete-lines-by-age.md).
 11. The hub serves stored lines to the page as a JSON API over `net/http`, on a second loopback listener. See [ADR 0030](adr/0030-serve-json-api-over-http.md).
+12. Agent auth and encryption: the hub makes its own TLS certificate, an agent joins with a one-time token that carries that certificate's fingerprint and swaps it for its own key, and the host name comes from the agent's credential. See [ADR 0036](adr/0036-enrol-agents-with-join-token-and-pinned-certificate.md).
 
 **Still open (each one an ADR):**
 - **Delivery guarantee:** when the link drops, are lines lost, or resent (and possibly duplicated)? Where does the agent buffer, and how much? Settled in Phase 7.
-- **Agent auth and encryption:** TLS plus a token, or mutual TLS? Settled in Phase 8.
 - **Live tail to the browser:** SSE or WebSocket? Settled in Phase 6.
 - **Licence** before going public (MIT, Apache-2.0, AGPL, …). Settled in Phase 11.
 
@@ -91,7 +91,7 @@ Each phase becomes one or more issues. The factory builds each from a plan I app
 
 **Phase 8: secure it.** Encrypted link, only my agent accepted, UI behind a login.
 - Learn: TLS in Go and gRPC, token or mTLS auth.
-- ADR: agent auth; UI auth (built-in or in front, such as Cloudflare Access).
+- ADR: UI auth (built-in or in front, such as Cloudflare Access). Agent auth is settled, with the encrypted link: [ADR 0036](adr/0036-enrol-agents-with-join-token-and-pinned-certificate.md).
 
 **Phase 9: deploy for real.** The agent as a container on my VPS, the hub as a second container on the same VPS ([ADR 0017](adr/0017-deploy-agent-and-hub.md)), its UI reachable through my setup.
 - Done when: I read my real apps' logs from my laptop without SSH.

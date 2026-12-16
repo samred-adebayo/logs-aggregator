@@ -10,11 +10,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/samred-adebayo/logs-aggregator/internal/enroll"
 	"github.com/samred-adebayo/logs-aggregator/internal/hub"
 	"github.com/samred-adebayo/logs-aggregator/internal/logline"
 	"github.com/samred-adebayo/logs-aggregator/internal/logstream"
@@ -39,19 +41,19 @@ func (s *safeBuf) String() string {
 }
 
 func TestParseFlags(t *testing.T) {
-	addr, web, db, ret, err := parseFlags(nil, io.Discard)
-	if err != nil || addr != "127.0.0.1:7070" || web != "127.0.0.1:7071" || db != "logs.db" || ret != 720*time.Hour {
-		t.Errorf("default = %q, %q, %q, %v, %v", addr, web, db, ret, err)
+	c, err := parseFlags(nil, io.Discard)
+	if err != nil || c.addr != "127.0.0.1:7070" || c.web != "127.0.0.1:7071" || c.db != "logs.db" || c.retention != 720*time.Hour || c.tlsFile != "" {
+		t.Errorf("default = %+v, %v", c, err)
 	}
-	addr, web, db, ret, err = parseFlags([]string{"-addr", "127.0.0.1:9000", "-web", "127.0.0.1:9001", "-db", "/x/y.db", "-retention", "14d"}, io.Discard)
-	if err != nil || addr != "127.0.0.1:9000" || web != "127.0.0.1:9001" || db != "/x/y.db" || ret != 14*24*time.Hour {
-		t.Errorf("flags = %q, %q, %q, %v, %v", addr, web, db, ret, err)
+	c, err = parseFlags([]string{"-addr", "127.0.0.1:9000", "-web", "127.0.0.1:9001", "-db", "/x/y.db", "-retention", "14d", "-tls-file", "/x/hub.pem"}, io.Discard)
+	if err != nil || c.addr != "127.0.0.1:9000" || c.web != "127.0.0.1:9001" || c.db != "/x/y.db" || c.retention != 14*24*time.Hour || c.tlsFile != "/x/hub.pem" {
+		t.Errorf("flags = %+v, %v", c, err)
 	}
-	if _, _, _, _, err = parseFlags([]string{"extra"}, io.Discard); err == nil {
+	if _, err = parseFlags([]string{"extra"}, io.Discard); err == nil {
 		t.Error("extra arg: no error")
 	}
 	var errb safeBuf
-	if _, _, _, _, err = parseFlags([]string{"-retention", "59m"}, &errb); err == nil || !strings.Contains(errb.String(), "-retention") || !strings.Contains(errb.String(), "usage:") {
+	if _, err = parseFlags([]string{"-retention", "59m"}, &errb); err == nil || !strings.Contains(errb.String(), "-retention") || !strings.Contains(errb.String(), "usage:") {
 		t.Errorf("bad retention: err = %v, stderr = %q", err, errb.String())
 	}
 }
@@ -691,4 +693,180 @@ func TestRetentionOn(t *testing.T) {
 	if !strings.Contains(errb.String(), "hub: deleted 1 lines from before ") {
 		t.Errorf("stderr = %q", errb.String())
 	}
+}
+
+// ---- TLS, tokens and revoking ----
+
+// tlsFiles returns a TLS file path and a store path in one fresh folder.
+func tlsFiles(t *testing.T) (pem, db string) {
+	dir := t.TempDir()
+	return filepath.Join(dir, "hub.pem"), filepath.Join(dir, "t.db")
+}
+
+func stopHub(t *testing.T, cancel context.CancelFunc, codes chan int) {
+	t.Helper()
+	cancel()
+	select {
+	case code := <-codes:
+		if code != 0 {
+			t.Errorf("code = %d", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not return within 5s")
+	}
+}
+
+// makeToken runs `hub token` and returns the printed token.
+func makeToken(t *testing.T, pem, db string) string {
+	t.Helper()
+	var out, errb safeBuf
+	if code := run(context.Background(), []string{"token", "-tls-file", pem, "-db", db}, &out, &errb); code != 0 {
+		t.Fatalf("hub token: code = %d, stderr = %q", code, errb.String())
+	}
+	return strings.TrimSpace(out.String())
+}
+
+func TestTLSRestart(t *testing.T) {
+	pem, db := tlsFiles(t)
+	var out, errb safeBuf
+	_, cancel, codes := startHub(t, db, &out, &errb, "-tls-file", pem)
+	fi, err := os.Stat(pem)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("stat = %v, %v", fi, err)
+	}
+	first, _ := os.ReadFile(pem)
+	token := makeToken(t, pem, db)
+	stopHub(t, cancel, codes)
+
+	var out2, errb2 safeBuf
+	addr, cancel2, codes2 := startHub(t, db, &out2, &errb2, "-tls-file", pem)
+	again, _ := os.ReadFile(pem)
+	if string(first) != string(again) {
+		t.Error("the TLS file changed on restart")
+	}
+	secret, fp, err := enroll.ParseToken(token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hub.Enroll(context.Background(), addr, fp, secret, "vps-1"); err != nil {
+		t.Errorf("enrolling with a token from before the restart: %v", err)
+	}
+	stopHub(t, cancel2, codes2)
+}
+
+func TestNonLoopbackTLS(t *testing.T) {
+	pem, db := tlsFiles(t)
+	var out, errb safeBuf
+	addr, cancel, codes := startHub(t, db, &out, &errb, "-addr", "0.0.0.0:0", "-tls-file", pem)
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := makeToken(t, pem, db)
+	secret, fp, _ := enroll.ParseToken(token)
+	if _, err := hub.Enroll(context.Background(), "127.0.0.1:"+port, fp, secret, "vps-1"); err != nil {
+		t.Errorf("enrol on a non-loopback hub: %v", err)
+	}
+	stopHub(t, cancel, codes)
+
+	// -web stays loopback-only even with TLS.
+	var o, e safeBuf
+	if code := run(context.Background(), []string{"-web", "0.0.0.0:0", "-tls-file", pem, "-db", db}, &o, &e); code != 2 || strings.Count(e.String(), "\n") != 1 {
+		t.Errorf("non-loopback -web: code = %d, stderr = %q", code, e.String())
+	}
+}
+
+func TestTLSFileDamaged(t *testing.T) {
+	pem, db := tlsFiles(t)
+	os.WriteFile(pem, []byte("junk"), 0o600)
+	var out, errb safeBuf
+	if code := run(context.Background(), []string{"-addr", "127.0.0.1:0", "-web", "127.0.0.1:0", "-db", db, "-tls-file", pem}, &out, &errb); code != 1 || strings.Count(errb.String(), "\n") != 1 {
+		t.Errorf("code = %d, stderr = %q", code, errb.String())
+	}
+	if b, _ := os.ReadFile(pem); string(b) != "junk" {
+		t.Error("damaged TLS file was replaced")
+	}
+}
+
+var oneToken = regexp.MustCompile(`^lagg1\.[A-Za-z0-9_-]{43}\.[0-9a-f]{64}\n$`)
+
+func TestTokenCommand(t *testing.T) {
+	pem, db := tlsFiles(t)
+	var o, e safeBuf
+	_, cancel, codes := startHub(t, db, &o, &e, "-tls-file", pem)
+	stopHub(t, cancel, codes)
+
+	var out, errb safeBuf
+	if code := run(context.Background(), []string{"token", "-tls-file", pem, "-db", db}, &out, &errb); code != 0 {
+		t.Fatalf("code = %d, stderr = %q", code, errb.String())
+	}
+	if !oneToken.MatchString(out.String()) {
+		t.Errorf("stdout = %q", out.String())
+	}
+	secret, _, _ := enroll.ParseToken(strings.TrimSpace(out.String()))
+	if strings.Contains(errb.String(), secret) || !strings.Contains(errb.String(), "expires") || strings.Count(errb.String(), "\n") != 1 {
+		t.Errorf("stderr = %q", errb.String())
+	}
+	var out2, errb2 safeBuf
+	run(context.Background(), []string{"token", "-tls-file", pem, "-db", db}, &out2, &errb2)
+	if out2.String() == out.String() {
+		t.Error("two tokens are equal")
+	}
+
+	// A missing store or TLS file exits 1 and creates nothing.
+	dir := t.TempDir()
+	for name, args := range map[string][]string{
+		"no store":    {"token", "-tls-file", pem, "-db", filepath.Join(dir, "none.db")},
+		"no TLS file": {"token", "-tls-file", filepath.Join(dir, "none.pem"), "-db", db},
+	} {
+		var o, e safeBuf
+		if code := run(context.Background(), args, &o, &e); code != 1 || o.String() != "" || !strings.Contains(e.String(), "start the hub first") {
+			t.Errorf("%s: code = %d, stdout = %q, stderr = %q", name, code, o.String(), e.String())
+		}
+		if ents, _ := os.ReadDir(dir); len(ents) != 0 {
+			t.Errorf("%s: created %v", name, ents)
+		}
+	}
+	var o3, e3 safeBuf
+	if code := run(context.Background(), []string{"token", "-db", db}, &o3, &e3); code != 2 {
+		t.Errorf("no -tls-file: code = %d", code)
+	}
+}
+
+func TestRevokeCommand(t *testing.T) {
+	pem, db := tlsFiles(t)
+	var out, errb safeBuf
+	addr, cancel, codes := startHub(t, db, &out, &errb, "-tls-file", pem)
+	secret, fp, _ := enroll.ParseToken(makeToken(t, pem, db))
+	key, err := hub.Enroll(context.Background(), addr, fp, secret, "vps-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := hub.DialTLS(context.Background(), addr, fp, key, func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+
+	var o, e safeBuf
+	if code := run(context.Background(), []string{"revoke", "-db", db, "vps-1"}, &o, &e); code != 0 {
+		t.Fatalf("revoke: code = %d, stderr = %q", code, e.String())
+	}
+	if !strings.Contains(e.String(), "restart") {
+		t.Errorf("stderr = %q", e.String())
+	}
+	if _, err := hub.DialTLS(context.Background(), addr, fp, key, func() {}); err == nil || !strings.Contains(err.Error(), "revoked") {
+		t.Errorf("after revoke: %v", err)
+	}
+	var o2, e2 safeBuf
+	if code := run(context.Background(), []string{"revoke", "-db", db, "vps-1"}, &o2, &e2); code != 1 || !strings.Contains(e2.String(), "enrolled hosts") {
+		t.Errorf("second revoke: code = %d, stderr = %q", code, e2.String())
+	}
+	if code := run(context.Background(), []string{"revoke", "-db", db}, &o2, &e2); code != 2 {
+		t.Errorf("no host: code = %d", code)
+	}
+	if code := run(context.Background(), []string{"revoke", "-db", filepath.Join(t.TempDir(), "none.db"), "x"}, &o2, &e2); code != 1 {
+		t.Errorf("no store: code = %d", code)
+	}
+	stopHub(t, cancel, codes)
 }
