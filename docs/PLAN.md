@@ -48,6 +48,7 @@ Big or hard-to-undo choices get an ADR in `docs/adr/`, drafted in the plan of th
 11. The hub serves stored lines to the page as a JSON API over `net/http`, on a second loopback listener. See [ADR 0030](adr/0030-serve-json-api-over-http.md).
 12. Agent auth and encryption: the hub makes its own TLS certificate, an agent joins with a one-time token that carries that certificate's fingerprint and swaps it for its own key, and the host name comes from the agent's credential. See [ADR 0036](adr/0036-enrol-agents-with-join-token-and-pinned-certificate.md).
 13. The agent keeps unsent lines in memory (up to 16 MiB), reconnects with a growing wait and resends them, and the hub stores a repeated line once. See [ADR 0035](adr/0035-deliver-lines-at-least-once-store-them-once.md).
+14. The agent asks the hub for each container's newest stored time and resumes reading one second before it. See [ADR 0046](adr/0046-ask-the-hub-where-to-resume.md).
 
 **Still open (each one an ADR):**
 - **Live tail to the browser:** SSE or WebSocket? Settled in Phase 6.

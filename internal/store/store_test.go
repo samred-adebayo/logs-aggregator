@@ -643,6 +643,7 @@ func TestQueryPlans(t *testing.T) {
 		{"newestTie", newestTieSQL, []any{"c", "h", int64(5), int64(10), int64(0), 10}, []string{"container=?", "host=?", "ts=?", "id<?"}},
 		{"newestRange", newestRangeSQL, []any{"c", "h", int64(0), int64(5), 10}, []string{"container=?", "host=?", "ts>?", "ts<?"}},
 		{"insertRepeat", insertSQL, []any{"h", "c", int64(5), 1, []byte("x"), "id", "", "", "", 1}, []string{"container=?", "host=?", "ts=?"}},
+		{"latest", latestSQL, []any{"c", "h"}, []string{"container=? AND host=?"}},
 		{"delete", deleteSQL, []any{"c", "h", int64(5), 10}, []string{"container=?", "host=?", "ts<?", "SEARCH lines USING INTEGER PRIMARY KEY"}},
 	}
 	for _, c := range cases {
@@ -1404,5 +1405,82 @@ func TestRepeatReadsFewPages(t *testing.T) {
 	t.Logf("pages read: 2000 lines = %d, 100000 lines = %d", small, large)
 	if small <= 0 || large >= 3*small {
 		t.Errorf("pages read grow with the store: %d then %d", small, large)
+	}
+}
+
+// ---- Latest ----
+
+func lnID(host, c, id string, ts time.Time, text string) logline.Line {
+	l := ln(host, c, ts, text)
+	l.ContainerID = id
+	return l
+}
+
+func TestLatest(t *testing.T) {
+	exact := t0.Add(1234567891 * time.Nanosecond)
+	type want struct {
+		ok bool
+		ts time.Time
+	}
+	cases := []struct {
+		name  string
+		lines []logline.Line
+		host  string
+		id    string
+		want  want
+	}{
+		{"empty store", nil, "h", "id1", want{}},
+		{"newest has the ID", []logline.Line{lnID("h", "web", "id1", t0, "a"), lnID("h", "web", "id1", exact, "b")}, "h", "id1", want{true, exact}},
+		{"newest has another ID", []logline.Line{lnID("h", "web", "id1", t0, "a"), lnID("h", "web", "id2", exact, "b")}, "h", "id1", want{}},
+		{"other host", []logline.Line{lnID("other", "web", "id1", exact, "a")}, "h", "id1", want{}},
+		{"same ts, higher row decides (match)", []logline.Line{lnID("h", "web", "id2", exact, "a"), lnID("h", "web", "id1", exact, "b")}, "h", "id1", want{true, exact}},
+		{"same ts, higher row decides (no match)", []logline.Line{lnID("h", "web", "id1", exact, "a"), lnID("h", "web", "id2", exact, "b")}, "h", "id1", want{}},
+		{"empty ID", []logline.Line{lnID("h", "web", "", exact, "a")}, "h", "", want{}},
+		{"case sensitive", []logline.Line{lnID("h", "web", "ABC", exact, "a")}, "h", "abc", want{}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s, _ := openTemp(t)
+			if len(c.lines) > 0 {
+				if err := s.Append(c.lines...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, ok, err := s.Latest(bg, c.host, "web", c.id)
+			if err != nil || ok != c.want.ok || (ok && !got.Equal(c.want.ts)) {
+				t.Errorf("Latest = %v, %v, %v; want %v, %v", got, ok, err, c.want.ts, c.want.ok)
+			}
+			if ok && got.Location() != time.UTC {
+				t.Errorf("location = %v", got.Location())
+			}
+		})
+	}
+}
+
+func latestCost(t *testing.T, n int, id string) int {
+	s, _ := openTemp(t)
+	for i := 0; i < n; i += 500 {
+		var b []logline.Line
+		for j := i; j < min(i+500, n); j++ {
+			b = append(b, lnID(fmt.Sprint("h", j%2), "web", "id1", t0.Add(time.Duration(j)*time.Second), "x"))
+		}
+		if err := s.Append(b...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := pagesRead(t, s)
+	if _, _, err := s.Latest(bg, "h0", "web", id); err != nil {
+		t.Fatal(err)
+	}
+	return pagesRead(t, s) - before
+}
+
+func TestLatestReadsFewPages(t *testing.T) {
+	for _, id := range []string{"id1", "nope"} {
+		small, large := latestCost(t, 2000, id), latestCost(t, 100000, id)
+		t.Logf("id %s: pages read: 2000 lines = %d, 100000 lines = %d", id, small, large)
+		if small <= 0 || large >= 3*small {
+			t.Errorf("id %s: pages read grow with the store: %d then %d", id, small, large)
+		}
 	}
 }

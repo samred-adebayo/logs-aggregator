@@ -981,3 +981,237 @@ func TestRunRetryStartDuringRunningCheck(t *testing.T) {
 	_ = p2
 	r.stop(t)
 }
+
+// ---- RunFrom (ADR 0046) ----
+
+// t0 is more than a second before t1 and t2.
+const t0 = "2001-02-03T04:05:00.000000000Z"
+
+// fakeResumer answers from a list and records what it was asked. With gate
+// set, each call waits for it, or for its context.
+type fakeResumer struct {
+	mu      sync.Mutex
+	answers []time.Time // the nth call returns answers[n]; the last one repeats
+	errs    []error     // the nth call returns errs[n] when it is not nil
+	gate    chan struct{}
+	entered chan struct{}
+	asked   []logline.ContainerInfo
+}
+
+func (r *fakeResumer) ResumeFrom(ctx context.Context, info logline.ContainerInfo) (time.Time, error) {
+	r.mu.Lock()
+	n := len(r.asked)
+	r.asked = append(r.asked, info)
+	gate, entered := r.gate, r.entered
+	var ans time.Time
+	if len(r.answers) > 0 {
+		ans = r.answers[min(n, len(r.answers)-1)]
+	}
+	var err error
+	if n < len(r.errs) {
+		err = r.errs[n]
+	}
+	r.mu.Unlock()
+	if entered != nil {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+	}
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return time.Time{}, ctx.Err()
+		}
+	}
+	return ans, err
+}
+
+func (r *fakeResumer) calls() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.asked)
+}
+
+func startFrom(t *testing.T, f Source, res Resumer, wait func(int) time.Duration) *runner {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &runner{cancel: cancel, done: make(chan error, 1), out: &safeBuf{}, errOut: &safeBuf{}}
+	go func() { r.done <- runFrom(ctx, f, logline.NewPrinter(r.out), res, r.out, r.errOut, wait) }()
+	t.Cleanup(cancel)
+	return r
+}
+
+func TestRunFromResumes(t *testing.T) {
+	f := newFake()
+	f.running = []string{"a"}
+	pa := f.pipe("a")
+	res := &fakeResumer{answers: []time.Time{mustParse(t, t2)}}
+	r := startFrom(t, f, res, fixedWait(time.Millisecond))
+	go func() {
+		pa.Write(stamped(t0, "old"))
+		pa.Write(stamped(t1, "margin"))
+		pa.Write(stamped(t2, "answer"))
+		pa.Write(stamped(t3, "new"))
+	}()
+	waitFor(t, r.out, line(t3, "name-a", "new"))
+	if got := f.sinceOf("a", 0); !got.Equal(mustParse(t, t2).Add(-time.Second)) {
+		t.Errorf("since = %v, want the answer minus 1 s", got)
+	}
+	out := r.out.String()
+	if strings.Contains(out, "old") {
+		t.Errorf("a line more than a second before the answer was sent: %q", out)
+	}
+	for _, l := range []string{line(t1, "name-a", "margin"), line(t2, "name-a", "answer"), line(t3, "name-a", "new")} {
+		if n := strings.Count(out, l); n != 1 {
+			t.Errorf("%q printed %d times in %q", l, n, out)
+		}
+	}
+	if len(res.asked) != 1 || res.asked[0].Name != "name-a" {
+		t.Errorf("asked = %+v", res.asked)
+	}
+	r.stop(t)
+}
+
+func TestRunFromResumeZero(t *testing.T) {
+	f := newFake()
+	f.running = []string{"a"}
+	pa := f.pipe("a")
+	res := &fakeResumer{}
+	r := startFrom(t, f, res, fixedWait(time.Millisecond))
+	go func() {
+		pa.Write(stamped(t0, "old"))
+		pa.Write(stamped(t1, "one"))
+	}()
+	waitFor(t, r.out, line(t1, "name-a", "one"))
+	if got := f.sinceOf("a", 0); !got.IsZero() {
+		t.Errorf("since = %v, want zero", got)
+	}
+	if !strings.Contains(r.out.String(), line(t0, "name-a", "old")) {
+		t.Errorf("out = %q", r.out.String())
+	}
+	r.stop(t)
+}
+
+func TestRunFromResumeOnce(t *testing.T) {
+	f := newFake()
+	f.running = []string{"a"}
+	p1, p2 := f.pipe("a"), f.pipe("a")
+	res := &fakeResumer{answers: []time.Time{mustParse(t, t2)}}
+	r := startFrom(t, f, res, fixedWait(time.Millisecond))
+	go func() {
+		p1.Write(stamped(t2, "two"))
+		p1.Write(stamped(t3, "three"))
+		p1.Close()
+	}()
+	waitFor(t, r.out, "container \"name-a\" stopped\n")
+	f.starts <- "a"
+	waitUntil(t, func() bool { return f.calls("a") == 2 }, "second Logs call")
+	if got := f.sinceOf("a", 1); !got.Equal(mustParse(t, t3)) {
+		t.Errorf("second since = %v, want the saved position %s", got, t3)
+	}
+	_ = p2
+	if n := res.calls(); n != 1 {
+		t.Errorf("the resumer was asked %d times, want 1", n)
+	}
+	r.stop(t)
+}
+
+func TestRunFromStartDuringResume(t *testing.T) {
+	f := newFake()
+	f.running = []string{"a"}
+	p1, p2 := f.pipe("a"), f.pipe("a")
+	res := &fakeResumer{answers: []time.Time{mustParse(t, t2)}, gate: make(chan struct{}), entered: make(chan struct{}, 1)}
+	r := startFrom(t, f, res, fixedWait(time.Millisecond))
+	select {
+	case <-res.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the resumer was never asked")
+	}
+	f.starts <- "a" // arrives while the question is pending
+	close(res.gate)
+	go func() {
+		p1.Write(stamped(t2, "two"))
+		p1.Close()
+	}()
+	waitUntil(t, func() bool { return f.calls("a") == 2 }, "the container to be reopened")
+	if got := f.sinceOf("a", 1); !got.Equal(mustParse(t, t2)) {
+		t.Errorf("second since = %v, want the saved position %s", got, t2)
+	}
+	go func() {
+		p2.Write(stamped(t3, "three"))
+		p2.Close()
+	}()
+	waitUntil(t, func() bool { return strings.Count(r.out.String(), "stopped") == 2 }, "second stopped")
+	if n := res.calls(); n != 1 {
+		t.Errorf("the resumer was asked %d times, want 1", n)
+	}
+	r.stop(t)
+}
+
+func TestRunFromShutdownDuringResume(t *testing.T) {
+	f := newFake()
+	f.running = []string{"a"}
+	f.pipe("a")
+	res := &fakeResumer{gate: make(chan struct{}), entered: make(chan struct{}, 1)}
+	r := startFrom(t, f, res, fixedWait(time.Millisecond))
+	select {
+	case <-res.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the resumer was never asked")
+	}
+	if err := r.stop(t); err != nil { // fails if it takes over 1 s
+		t.Fatal(err)
+	}
+	if s := r.out.String() + r.errOut.String(); s != "" {
+		t.Errorf("shutdown wrote %q", s)
+	}
+	if n := f.calls("a"); n != 0 {
+		t.Errorf("Logs called %d times", n)
+	}
+}
+
+func TestRunFromResumeError(t *testing.T) {
+	f := newFake()
+	f.running = []string{"a"}
+	pa := f.pipe("a")
+	res := &fakeResumer{answers: []time.Time{{}, mustParse(t, t2)}, errs: []error{errors.New("hub on fire")}}
+	r := startFrom(t, f, res, fixedWait(time.Millisecond))
+	waitFor(t, r.errOut, "trying again")
+	go func() {
+		pa.Write(stamped(t0, "old"))
+		pa.Write(stamped(t2, "two"))
+	}()
+	waitFor(t, r.out, line(t2, "name-a", "two"))
+	if n := res.calls(); n != 2 {
+		t.Errorf("the resumer was asked %d times, want 2", n)
+	}
+	if got := f.sinceOf("a", 0); !got.Equal(mustParse(t, t2).Add(-time.Second)) {
+		t.Errorf("since = %v, want the second answer minus 1 s", got)
+	}
+	if n := f.calls("a"); n != 1 {
+		t.Errorf("Logs called %d times, want 1", n)
+	}
+	msg := r.errOut.String()
+	if strings.Count(msg, "trying again") != 1 || !strings.Contains(msg, "asking the hub where to resume: hub on fire") {
+		t.Errorf("errOut = %q", msg)
+	}
+	if strings.Contains(r.out.String(), "old") {
+		t.Errorf("out = %q", r.out.String())
+	}
+	r.stop(t)
+}
+
+func TestRunFromNilResumer(t *testing.T) {
+	f := newFake()
+	f.running = []string{"a"}
+	pa := f.pipe("a")
+	r := startFrom(t, f, nil, fixedWait(time.Millisecond))
+	go pa.Write(stamped(t1, "one"))
+	waitFor(t, r.out, line(t1, "name-a", "one"))
+	if got := f.sinceOf("a", 0); !got.IsZero() {
+		t.Errorf("since = %v, want zero", got)
+	}
+	r.stop(t)
+}

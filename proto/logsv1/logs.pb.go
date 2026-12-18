@@ -388,6 +388,118 @@ func (x *EnrollReply) GetAgentKey() string {
 	return ""
 }
 
+// ResumeRequest asks where the hub holds the newest line of one container.
+type ResumeRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// container is the container's name.
+	Container string `protobuf:"bytes,1,opt,name=container,proto3" json:"container,omitempty"`
+	// container_id is the container's full ID. The answer only counts lines of this ID.
+	ContainerId string `protobuf:"bytes,2,opt,name=container_id,json=containerId,proto3" json:"container_id,omitempty"`
+	// host is the name of the machine the container runs on. Over TLS the hub
+	// ignores it and uses the enrolled host.
+	Host          string `protobuf:"bytes,3,opt,name=host,proto3" json:"host,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResumeRequest) Reset() {
+	*x = ResumeRequest{}
+	mi := &file_logs_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResumeRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResumeRequest) ProtoMessage() {}
+
+func (x *ResumeRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_logs_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResumeRequest.ProtoReflect.Descriptor instead.
+func (*ResumeRequest) Descriptor() ([]byte, []int) {
+	return file_logs_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *ResumeRequest) GetContainer() string {
+	if x != nil {
+		return x.Container
+	}
+	return ""
+}
+
+func (x *ResumeRequest) GetContainerId() string {
+	if x != nil {
+		return x.ContainerId
+	}
+	return ""
+}
+
+func (x *ResumeRequest) GetHost() string {
+	if x != nil {
+		return x.Host
+	}
+	return ""
+}
+
+// ResumeReply carries the time of the newest line the hub holds.
+type ResumeReply struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// time is the newest stored time of the container. Unset means the hub has no
+	// answer, and the agent reads from the start.
+	Time          *timestamppb.Timestamp `protobuf:"bytes,1,opt,name=time,proto3" json:"time,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResumeReply) Reset() {
+	*x = ResumeReply{}
+	mi := &file_logs_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResumeReply) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResumeReply) ProtoMessage() {}
+
+func (x *ResumeReply) ProtoReflect() protoreflect.Message {
+	mi := &file_logs_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResumeReply.ProtoReflect.Descriptor instead.
+func (*ResumeReply) Descriptor() ([]byte, []int) {
+	return file_logs_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *ResumeReply) GetTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.Time
+	}
+	return nil
+}
+
 var File_logs_proto protoreflect.FileDescriptor
 
 const file_logs_proto_rawDesc = "" +
@@ -415,15 +527,22 @@ const file_logs_proto_rawDesc = "" +
 	"\ftoken_secret\x18\x01 \x01(\tR\vtokenSecret\x12\x12\n" +
 	"\x04host\x18\x02 \x01(\tR\x04host\"*\n" +
 	"\vEnrollReply\x12\x1b\n" +
-	"\tagent_key\x18\x01 \x01(\tR\bagentKey*F\n" +
+	"\tagent_key\x18\x01 \x01(\tR\bagentKey\"d\n" +
+	"\rResumeRequest\x12\x1c\n" +
+	"\tcontainer\x18\x01 \x01(\tR\tcontainer\x12!\n" +
+	"\fcontainer_id\x18\x02 \x01(\tR\vcontainerId\x12\x12\n" +
+	"\x04host\x18\x03 \x01(\tR\x04host\"=\n" +
+	"\vResumeReply\x12.\n" +
+	"\x04time\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\x04time*F\n" +
 	"\x06Stream\x12\x16\n" +
 	"\x12STREAM_UNSPECIFIED\x10\x00\x12\x11\n" +
 	"\rSTREAM_STDOUT\x10\x01\x12\x11\n" +
-	"\rSTREAM_STDERR\x10\x022\xd2\x01\n" +
+	"\rSTREAM_STDERR\x10\x022\x9e\x02\n" +
 	"\x03Hub\x12?\n" +
 	"\x04Push\x12\x17.logsaggregator.v1.Line\x1a\x1c.logsaggregator.v1.PushReply(\x01\x12>\n" +
 	"\aDeliver\x12\x17.logsaggregator.v1.Line\x1a\x16.logsaggregator.v1.Ack(\x010\x01\x12J\n" +
-	"\x06Enroll\x12 .logsaggregator.v1.EnrollRequest\x1a\x1e.logsaggregator.v1.EnrollReplyB?Z=github.com/samred-adebayo/logs-aggregator/proto/logsv1;logsv1b\x06proto3"
+	"\x06Enroll\x12 .logsaggregator.v1.EnrollRequest\x1a\x1e.logsaggregator.v1.EnrollReply\x12J\n" +
+	"\x06Resume\x12 .logsaggregator.v1.ResumeRequest\x1a\x1e.logsaggregator.v1.ResumeReplyB?Z=github.com/samred-adebayo/logs-aggregator/proto/logsv1;logsv1b\x06proto3"
 
 var (
 	file_logs_proto_rawDescOnce sync.Once
@@ -438,7 +557,7 @@ func file_logs_proto_rawDescGZIP() []byte {
 }
 
 var file_logs_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_logs_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
+var file_logs_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
 var file_logs_proto_goTypes = []any{
 	(Stream)(0),                   // 0: logsaggregator.v1.Stream
 	(*Line)(nil),                  // 1: logsaggregator.v1.Line
@@ -446,22 +565,27 @@ var file_logs_proto_goTypes = []any{
 	(*PushReply)(nil),             // 3: logsaggregator.v1.PushReply
 	(*EnrollRequest)(nil),         // 4: logsaggregator.v1.EnrollRequest
 	(*EnrollReply)(nil),           // 5: logsaggregator.v1.EnrollReply
-	(*timestamppb.Timestamp)(nil), // 6: google.protobuf.Timestamp
+	(*ResumeRequest)(nil),         // 6: logsaggregator.v1.ResumeRequest
+	(*ResumeReply)(nil),           // 7: logsaggregator.v1.ResumeReply
+	(*timestamppb.Timestamp)(nil), // 8: google.protobuf.Timestamp
 }
 var file_logs_proto_depIdxs = []int32{
-	6, // 0: logsaggregator.v1.Line.time:type_name -> google.protobuf.Timestamp
+	8, // 0: logsaggregator.v1.Line.time:type_name -> google.protobuf.Timestamp
 	0, // 1: logsaggregator.v1.Line.stream:type_name -> logsaggregator.v1.Stream
-	1, // 2: logsaggregator.v1.Hub.Push:input_type -> logsaggregator.v1.Line
-	1, // 3: logsaggregator.v1.Hub.Deliver:input_type -> logsaggregator.v1.Line
-	4, // 4: logsaggregator.v1.Hub.Enroll:input_type -> logsaggregator.v1.EnrollRequest
-	3, // 5: logsaggregator.v1.Hub.Push:output_type -> logsaggregator.v1.PushReply
-	2, // 6: logsaggregator.v1.Hub.Deliver:output_type -> logsaggregator.v1.Ack
-	5, // 7: logsaggregator.v1.Hub.Enroll:output_type -> logsaggregator.v1.EnrollReply
-	5, // [5:8] is the sub-list for method output_type
-	2, // [2:5] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	8, // 2: logsaggregator.v1.ResumeReply.time:type_name -> google.protobuf.Timestamp
+	1, // 3: logsaggregator.v1.Hub.Push:input_type -> logsaggregator.v1.Line
+	1, // 4: logsaggregator.v1.Hub.Deliver:input_type -> logsaggregator.v1.Line
+	4, // 5: logsaggregator.v1.Hub.Enroll:input_type -> logsaggregator.v1.EnrollRequest
+	6, // 6: logsaggregator.v1.Hub.Resume:input_type -> logsaggregator.v1.ResumeRequest
+	3, // 7: logsaggregator.v1.Hub.Push:output_type -> logsaggregator.v1.PushReply
+	2, // 8: logsaggregator.v1.Hub.Deliver:output_type -> logsaggregator.v1.Ack
+	5, // 9: logsaggregator.v1.Hub.Enroll:output_type -> logsaggregator.v1.EnrollReply
+	7, // 10: logsaggregator.v1.Hub.Resume:output_type -> logsaggregator.v1.ResumeReply
+	7, // [7:11] is the sub-list for method output_type
+	3, // [3:7] is the sub-list for method input_type
+	3, // [3:3] is the sub-list for extension type_name
+	3, // [3:3] is the sub-list for extension extendee
+	0, // [0:3] is the sub-list for field type_name
 }
 
 func init() { file_logs_proto_init() }
@@ -475,7 +599,7 @@ func file_logs_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_logs_proto_rawDesc), len(file_logs_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   5,
+			NumMessages:   7,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

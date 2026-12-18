@@ -1,6 +1,7 @@
 // Package store keeps log lines, join tokens and enrolled agents in one SQLite
 // file (ADR 0008, ADR 0036). It is the only importer of the SQLite driver. Send
-// is safe from several goroutines.
+// is safe from several goroutines. Latest says where an agent can resume
+// reading a container (ADR 0046).
 package store
 
 import (
@@ -71,6 +72,10 @@ FROM lines WHERE container = ? AND ts >= ? ORDER BY ts DESC, id DESC LIMIT ?`
 
 const lastOneHostSQL = `SELECT host, container, ts, stream, text, container_id, image, compose_project, compose_service
 FROM lines WHERE container = ? AND ts >= ? AND host = ? ORDER BY ts DESC, id DESC LIMIT ?`
+
+// latestSQL finds the newest line of one container on one host with one seek
+// on the index on (container, host, ts, id).
+const latestSQL = `SELECT ts, container_id FROM lines WHERE container = ? AND host = ? ORDER BY ts DESC, id DESC LIMIT 1`
 
 var (
 	minTime = time.Date(1678, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -242,6 +247,29 @@ func (s *Store) Last(ctx context.Context, host, container string, since time.Tim
 		out[i], out[j] = out[j], out[i]
 	}
 	return out, nil
+}
+
+// Latest returns the time of the newest line of container on host, but only
+// when that line has containerID (ADR 0046). With no lines, a newest line of
+// another ID, or an empty containerID, it returns false. It is one seek on
+// the index, so it reads few pages however large the store is.
+func (s *Store) Latest(ctx context.Context, host, container, containerID string) (time.Time, bool, error) {
+	if containerID == "" {
+		return time.Time{}, false, nil
+	}
+	var ts int64
+	var id string
+	err := s.db.QueryRowContext(ctx, latestSQL, container, host).Scan(&ts, &id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("store %s: %w", s.path, err)
+	}
+	if id != containerID {
+		return time.Time{}, false, nil
+	}
+	return time.Unix(0, ts).UTC(), true, nil
 }
 
 // Close closes the store.

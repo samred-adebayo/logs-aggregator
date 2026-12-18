@@ -84,7 +84,33 @@ func Run(ctx context.Context, src Source, sink logline.Sink, out, errOut io.Writ
 	return run(ctx, src, sink, out, errOut, retryWait)
 }
 
+// Resumer says where to start reading a container that this run has not read
+// yet (ADR 0046).
+type Resumer interface {
+	// ResumeFrom returns the Docker time of the newest line already stored for
+	// the container, or the zero time when there is none. It may wait. An error
+	// goes through the same retry as a failed Inspect.
+	ResumeFrom(ctx context.Context, info logline.ContainerInfo) (time.Time, error)
+}
+
+// resumeMargin is how long before the answer a container is read from, so that
+// lines stamped exactly at it, and lines slightly out of time order, are read
+// again. The hub skips them as repeats (ADR 0035).
+const resumeMargin = time.Second
+
+// RunFrom is Run, except that a container this run has not read yet is opened
+// at the time res answers minus one second, and from the start when it answers
+// the zero time. Reopens use the saved position and do not ask again. A start
+// event that arrives while res is answering is honoured when the follower ends.
+func RunFrom(ctx context.Context, src Source, sink logline.Sink, res Resumer, out, errOut io.Writer) error {
+	return runFrom(ctx, src, sink, res, out, errOut, retryWait)
+}
+
 func run(ctx context.Context, src Source, sink logline.Sink, out, errOut io.Writer, wait func(failed int) time.Duration) error {
+	return runFrom(ctx, src, sink, nil, out, errOut, wait)
+}
+
+func runFrom(ctx context.Context, src Source, sink logline.Sink, res Resumer, out, errOut io.Writer, wait func(failed int) time.Duration) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -140,6 +166,17 @@ func run(ctx context.Context, src Source, sink logline.Sink, out, errOut io.Writ
 				f.err = fmt.Errorf("container %q: %w", id, err)
 			} else {
 				f.name = info.Name
+				if res != nil && pos.Time.IsZero() && pos.Seen == 0 {
+					t, err := res.ResumeFrom(runCtx, info)
+					if err != nil {
+						f.err = fmt.Errorf("container %q: asking the hub where to resume: %w", id, err)
+						fin <- f
+						return
+					}
+					if !t.IsZero() {
+						pos = follow.Position{Time: t.Add(-resumeMargin)}
+					}
+				}
 				f.pos, f.err = follow.Stream(runCtx, src, id, info, pos, sink)
 			}
 			fin <- f

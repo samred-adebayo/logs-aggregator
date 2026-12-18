@@ -1165,3 +1165,476 @@ func TestClientCloseOnCancel(t *testing.T) {
 		t.Fatal("Close took over 2s")
 	}
 }
+
+// ---- Resume (ADR 0046) ----
+
+var resumeT = time.Date(2026, 12, 18, 9, 30, 0, 123456789, time.UTC)
+
+// storedLine is a line of container "web" with the given host, ID and time.
+func storedLine(host, id string, ts time.Time, text string) logline.Line {
+	return logline.Line{Time: ts, Container: "web", Stream: logstream.Stdout, Text: text, Host: host, ContainerID: id}
+}
+
+func openStore(t *testing.T) *store.Store {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "r.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	return st
+}
+
+// startTLSSink is startTLS with the sink the test picks. mk gets the hub's
+// store, which also holds the agents.
+func startTLSSink(t *testing.T, mk func(st *store.Store) logline.Sink) *tlsHub {
+	t.Helper()
+	dir := t.TempDir()
+	cert, fp, err := enroll.LoadOrCreateCert(filepath.Join(dir, "hub.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(dir, "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &tlsHub{fp: fp, addr: lis.Addr().String(), agents: &countingAgents{st: st}, errs: &safeBuf{}}
+	sink := mk(st)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- ServeTLS(ctx, lis, cert, h.agents, sink, h.errs) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+		st.Close()
+	})
+	return h
+}
+
+func resumeCall(ctx context.Context, conn *grpc.ClientConn, host, id string) (*logsv1.ResumeReply, error) {
+	return logsv1.NewHubClient(conn).Resume(ctx, &logsv1.ResumeRequest{Container: "web", ContainerId: id, Host: host})
+}
+
+func TestResumeAnswers(t *testing.T) {
+	st := openStore(t)
+	if err := st.Append(
+		storedLine("h", "old", resumeT.Add(-time.Hour), "a"),
+		storedLine("h", "old", resumeT.Add(-time.Minute), "b"),
+		storedLine("h", "new", resumeT, "c"),
+		storedLine("other", "old", resumeT.Add(time.Hour), "d"),
+	); err != nil {
+		t.Fatal(err)
+	}
+	addr, _ := startServer(t, st)
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, tc := range []struct {
+		name, host, id string
+		want           *time.Time
+	}{
+		{"known ID", "h", "new", &resumeT},
+		{"unknown ID", "h", "nope", nil},
+		{"same name, newer line has another ID", "h", "old", nil},
+		{"empty ID", "h", "", nil},
+		{"the request's host decides", "other", "old", ptr(resumeT.Add(time.Hour))},
+		{"a host with no lines", "third", "new", nil},
+	} {
+		reply, err := resumeCall(ctx, conn, tc.host, tc.id)
+		if err != nil {
+			t.Errorf("%s: %v", tc.name, err)
+			continue
+		}
+		if tc.want == nil {
+			if reply.GetTime() != nil {
+				t.Errorf("%s: time = %v, want none", tc.name, reply.GetTime().AsTime())
+			}
+		} else if reply.GetTime() == nil || !reply.GetTime().AsTime().Equal(*tc.want) {
+			t.Errorf("%s: time = %v, want %v", tc.name, reply.GetTime(), tc.want)
+		}
+	}
+}
+
+func ptr[T any](v T) *T { return &v }
+
+func TestResumeTLSUsesEnrolledHost(t *testing.T) {
+	h := startTLSSink(t, func(st *store.Store) logline.Sink { return st })
+	key := h.enrolled(t, "vps-1")
+	if err := h.agents.st.Append(
+		storedLine("vps-1", "id1", resumeT, "a"),
+		storedLine("other", "id1", resumeT.Add(time.Hour), "b"),
+	); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := grpc.NewClient(h.addr, grpc.WithTransportCredentials(credsFor(h.fp)), grpc.WithPerRPCCredentials(keyCreds{key}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, host := range []string{"other", "", "vps-1", "nobody"} {
+		reply, err := resumeCall(ctx, conn, host, "id1")
+		if err != nil {
+			t.Fatalf("host %q: %v", host, err)
+		}
+		if reply.GetTime() == nil || !reply.GetTime().AsTime().Equal(resumeT) {
+			t.Errorf("request host %q: time = %v, want %v from the enrolled host", host, reply.GetTime(), resumeT)
+		}
+	}
+	if h.errs.String() != "hub: enrolled agent for host \"vps-1\"\n" {
+		t.Errorf("hub output = %q", h.errs.String())
+	}
+}
+
+func TestResumeTLSNoKey(t *testing.T) {
+	h := startTLSSink(t, func(st *store.Store) logline.Sink { return st })
+	h.enrolled(t, "vps-1")
+	for name, opts := range map[string][]grpc.DialOption{
+		"no key":    {grpc.WithTransportCredentials(credsFor(h.fp))},
+		"wrong key": {grpc.WithTransportCredentials(credsFor(h.fp)), grpc.WithPerRPCCredentials(keyCreds{"not-the-key"})},
+	} {
+		before := h.errs.String()
+		conn, err := grpc.NewClient(h.addr, opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		reply, err := resumeCall(ctx, conn, "vps-1", "id1")
+		cancel()
+		conn.Close()
+		if status.Code(err) != codes.Unauthenticated || reply != nil {
+			t.Errorf("%s: reply %v, err %v", name, reply, err)
+		}
+		line := strings.TrimPrefix(h.errs.String(), before)
+		if strings.Count(line, "\n") != 1 || !strings.HasPrefix(line, "hub: refused agent at ") {
+			t.Errorf("%s: hub output = %q", name, line)
+		}
+	}
+}
+
+func TestResumeNoPositions(t *testing.T) {
+	addr, _ := startServer(t, &collector{})
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := resumeCall(ctx, conn, "h", "id1"); status.Code(err) != codes.Unimplemented {
+		t.Errorf("err = %v, want Unimplemented", err)
+	}
+}
+
+// resumeHub is a hub whose Deliver and Resume are functions.
+type resumeHub struct {
+	logsv1.UnimplementedHubServer
+	deliver func(logsv1.Hub_DeliverServer) error
+	resume  func(context.Context, *logsv1.ResumeRequest) (*logsv1.ResumeReply, error)
+}
+
+func (h *resumeHub) Deliver(s logsv1.Hub_DeliverServer) error { return h.deliver(s) }
+func (h *resumeHub) Resume(ctx context.Context, r *logsv1.ResumeRequest) (*logsv1.ResumeReply, error) {
+	return h.resume(ctx, r)
+}
+
+// holdDeliver accepts the stream and holds it open until the hub stops.
+func holdDeliver(s logsv1.Hub_DeliverServer) error {
+	if err := s.Send(&logsv1.Ack{Lines: 0}); err != nil {
+		return err
+	}
+	<-s.Context().Done()
+	return s.Context().Err()
+}
+
+// startHubAt serves impl on addr, as a restarted hub would, and returns a
+// function that stops it at once.
+func startHubAt(t *testing.T, addr string, impl logsv1.HubServer) func() {
+	t.Helper()
+	var lis net.Listener
+	var err error
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if lis, err = net.Listen("tcp", addr); err == nil {
+			break
+		}
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer()
+	logsv1.RegisterHubServer(srv, impl)
+	go srv.Serve(lis)
+	var once sync.Once
+	stop := func() { once.Do(srv.Stop) }
+	t.Cleanup(stop)
+	return stop
+}
+
+func answers(ts time.Time) *resumeHub {
+	return &resumeHub{deliver: holdDeliver, resume: func(context.Context, *logsv1.ResumeRequest) (*logsv1.ResumeReply, error) {
+		return &logsv1.ResumeReply{Time: timestamppb.New(ts)}, nil
+	}}
+}
+
+func resumeAsync(c *Client, ctx context.Context) <-chan resumeResult {
+	ch := make(chan resumeResult, 1)
+	go func() {
+		got, err := c.Resume(ctx, "h", "web", "id1")
+		ch <- resumeResult{got, err}
+	}()
+	return ch
+}
+
+type resumeResult struct {
+	t   time.Time
+	err error
+}
+
+func TestClientResumeWaitsForHub(t *testing.T) {
+	addr := closedAddr(t)
+	var tries atomic.Int32
+	var msgs safeBuf
+	c := newClient(context.Background(), addr, &msgs, options{wait: fastWait(&tries)})
+	defer c.Close()
+	res := resumeAsync(c, context.Background())
+	waitFor(t, func() bool { return tries.Load() >= 3 }, "three failed tries")
+	select {
+	case r := <-res:
+		t.Fatalf("Resume returned %v, %v while the hub was away", r.t, r.err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	startHubAt(t, addr, answers(resumeT))
+	select {
+	case r := <-res:
+		if r.err != nil || !r.t.Equal(resumeT) {
+			t.Errorf("Resume = %v, %v; want %v", r.t, r.err, resumeT)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Resume never returned after the hub came back")
+	}
+	if strings.Contains(msgs.String(), "where to resume") {
+		t.Errorf("messages = %q", msgs.String())
+	}
+}
+
+func TestClientResumeRetriesOnDrop(t *testing.T) {
+	addr := closedAddr(t)
+	entered := make(chan struct{}, 10)
+	failDeliver := make(chan struct{})
+	var delivers atomic.Int32
+	first := &resumeHub{
+		deliver: func(s logsv1.Hub_DeliverServer) error {
+			if err := s.Send(&logsv1.Ack{Lines: 0}); err != nil {
+				return err
+			}
+			if delivers.Add(1) == 1 {
+				// The first connection's stream ends with an error while the
+				// Resume call is still open: the client drops that connection
+				// under the call, which then ends as Canceled.
+				select {
+				case <-failDeliver:
+					return status.Error(codes.Unavailable, "cut")
+				case <-s.Context().Done():
+					return nil
+				}
+			}
+			<-s.Context().Done()
+			return nil
+		},
+		resume: func(ctx context.Context, _ *logsv1.ResumeRequest) (*logsv1.ResumeReply, error) {
+			entered <- struct{}{}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+	stopFirst := startHubAt(t, addr, first)
+	var tries atomic.Int32
+	var msgs safeBuf
+	c := newClient(context.Background(), addr, &msgs, options{wait: fastWait(&tries)})
+	defer c.Close()
+	res := resumeAsync(c, context.Background())
+	waitEntered := func(what string) {
+		select {
+		case <-entered:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("Resume never reached the hub (%s)", what)
+		}
+	}
+	waitEntered("first connection")
+	close(failDeliver) // the first connection is dropped under the open call
+	select {
+	case <-entered: // the call is asked again on the next connection
+	case r := <-res:
+		t.Fatalf("Resume returned %v, %v when its connection dropped", r.t, r.err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Resume was never asked again")
+	}
+	stopFirst() // the hub restarts: the second call is cut too
+	startHubAt(t, addr, answers(resumeT))
+	select {
+	case r := <-res:
+		if r.err != nil || !r.t.Equal(resumeT) {
+			t.Errorf("Resume = %v, %v; want %v", r.t, r.err, resumeT)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Resume never returned")
+	}
+	if strings.Contains(msgs.String(), "where to resume") {
+		t.Errorf("fallback message written: %q", msgs.String())
+	}
+}
+
+func TestClientResumeFallback(t *testing.T) {
+	for _, code := range []codes.Code{codes.Unimplemented, codes.Internal, codes.InvalidArgument} {
+		t.Run(code.String(), func(t *testing.T) {
+			impl := &resumeHub{deliver: holdDeliver, resume: func(context.Context, *logsv1.ResumeRequest) (*logsv1.ResumeReply, error) {
+				return nil, status.Error(code, "secret detail the hub wrote")
+			}}
+			addr := closedAddr(t)
+			startHubAt(t, addr, impl)
+			var msgs safeBuf
+			c := Dial(context.Background(), addr, &msgs)
+			defer c.Close()
+			for i := 0; i < 3; i++ {
+				got, err := c.Resume(context.Background(), "h", "web", "id1")
+				if err != nil || !got.IsZero() {
+					t.Errorf("call %d = %v, %v; want the zero time", i, got, err)
+				}
+			}
+			want := "agent: hub at " + addr + " cannot say where to resume (" + code.String() + "); reading containers from the start\n"
+			if msgs.String() != want {
+				t.Errorf("messages = %q, want %q", msgs.String(), want)
+			}
+		})
+	}
+}
+
+func TestClientResumeCancel(t *testing.T) {
+	c := Dial(context.Background(), closedAddr(t), &safeBuf{})
+	defer c.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	res := resumeAsync(c, ctx)
+	select {
+	case r := <-res:
+		t.Fatalf("Resume returned %v, %v before the cancel", r.t, r.err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case r := <-res:
+		if !errors.Is(r.err, context.Canceled) || !r.t.IsZero() {
+			t.Errorf("Resume = %v, %v", r.t, r.err)
+		}
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("Resume did not return within 100 ms of the cancel")
+	}
+}
+
+func TestClientResumeRefused(t *testing.T) {
+	h := startTLSSink(t, func(st *store.Store) logline.Sink { return st })
+	var msgs safeBuf
+	r := newRefusal()
+	c := DialTLS(context.Background(), h.addr, h.fp, "not-a-key", &msgs, r.fn)
+	defer c.Close()
+	res := resumeAsync(c, context.Background())
+	err := r.waitRefused(t, c)
+	select {
+	case got := <-res:
+		if got.err == nil || got.err.Error() != err.Error() || !got.t.IsZero() {
+			t.Errorf("Resume = %v, %v; want the refusal %v", got.t, got.err, err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Resume never returned after the refusal")
+	}
+	if r.calls.Load() != 1 {
+		t.Errorf("onRefused ran %d times", r.calls.Load())
+	}
+	// A call made after the refusal returns it too.
+	if _, err2 := c.Resume(context.Background(), "h", "web", "id1"); err2 == nil || err2.Error() != err.Error() {
+		t.Errorf("Resume after the refusal = %v", err2)
+	}
+	if strings.Contains(msgs.String(), "where to resume") {
+		t.Errorf("fallback message written: %q", msgs.String())
+	}
+}
+
+// failingPositions is a sink whose Latest fails, with a text a leak would show.
+type failingPositions struct{ collector }
+
+func (*failingPositions) Latest(context.Context, string, string, string) (time.Time, bool, error) {
+	return time.Time{}, false, errors.New("disk on fire")
+}
+
+func TestResumeNoSecrets(t *testing.T) {
+	check := func(t *testing.T, what string, secrets []string, outs ...string) {
+		t.Helper()
+		for _, o := range outs {
+			for _, s := range secrets {
+				if s != "" && strings.Contains(o, s) {
+					t.Errorf("%s: output %q holds a secret", what, o)
+				}
+			}
+		}
+	}
+	t.Run("fallback", func(t *testing.T) {
+		h := startTLS(t) // its sink has no Latest
+		secret := h.token(t)
+		key, err := Enroll(context.Background(), h.addr, h.fp, secret, "vps-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var msgs safeBuf
+		c := DialTLS(context.Background(), h.addr, h.fp, key, &msgs, func() {})
+		defer c.Close()
+		if got, err := c.Resume(context.Background(), "vps-1", "web", "id1"); err != nil || !got.IsZero() {
+			t.Fatalf("Resume = %v, %v", got, err)
+		}
+		if !strings.Contains(msgs.String(), "cannot say where to resume (Unimplemented)") {
+			t.Fatalf("no fallback message: %q", msgs.String())
+		}
+		check(t, "fallback", []string{key, secret}, msgs.String(), h.errs.String())
+	})
+	t.Run("hub internal error", func(t *testing.T) {
+		h := startTLSSink(t, func(*store.Store) logline.Sink { return &failingPositions{} })
+		secret := h.token(t)
+		key, err := Enroll(context.Background(), h.addr, h.fp, secret, "vps-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var msgs safeBuf
+		c := DialTLS(context.Background(), h.addr, h.fp, key, &msgs, func() {})
+		defer c.Close()
+		if got, err := c.Resume(context.Background(), "vps-1", "web", "id1"); err != nil || !got.IsZero() {
+			t.Fatalf("Resume = %v, %v", got, err)
+		}
+		if !strings.Contains(msgs.String(), "(Internal)") || !strings.Contains(h.errs.String(), "hub: resume: ") {
+			t.Fatalf("messages = %q, hub = %q", msgs.String(), h.errs.String())
+		}
+		if strings.Contains(msgs.String(), "disk on fire") {
+			t.Errorf("the hub's error text reached the agent: %q", msgs.String())
+		}
+		check(t, "internal", []string{key, secret}, msgs.String(), h.errs.String())
+	})
+	t.Run("refusal", func(t *testing.T) {
+		h := startTLSSink(t, func(st *store.Store) logline.Sink { return st })
+		const badKey = "a-wrong-key-with-a-recognisable-text"
+		var msgs safeBuf
+		r := newRefusal()
+		c := DialTLS(context.Background(), h.addr, h.fp, badKey, &msgs, r.fn)
+		defer c.Close()
+		_, err := c.Resume(context.Background(), "vps-1", "web", "id1")
+		if err == nil {
+			t.Fatal("no refusal")
+		}
+		check(t, "refusal", []string{badKey}, msgs.String(), h.errs.String(), err.Error())
+	})
+}
