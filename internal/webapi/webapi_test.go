@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -250,12 +251,85 @@ func TestLinesBadRequest(t *testing.T) {
 		"?container=web&cursor=x", "?container=web&cursor=1", "?container=web&cursor=1.0", "?container=web&cursor=1.2.3",
 		"?container=web&cursor=1.-2", "?container=web&cursor=a.1", "?container=web&cursor=1.2x",
 		"?container=%zz",
+		"?container=web&order=desc", "?container=web&order=NEWEST", "?container=web&order=x", "?container=web&order=1",
 	} {
 		rec := get(t, h, "/api/lines"+q)
 		var e struct{ Error string }
 		if err := json.Unmarshal(rec.Body.Bytes(), &e); rec.Code != 400 || err != nil || e.Error == "" ||
 			rec.Header().Get("Content-Type") != "application/json" {
 			t.Errorf("%q: %d %s", q, rec.Code, rec.Body)
+		}
+		if strings.Contains(q, "order=") && !strings.Contains(e.Error, "order") {
+			t.Errorf("%q: error %q does not name order", q, e.Error)
+		}
+	}
+}
+
+func TestLinesNewestPages(t *testing.T) {
+	var ls []logline.Line
+	for i := 1; i <= 5; i++ {
+		ls = append(ls, mk("a", "web", time.Duration(i)*time.Second, fmt.Sprint(i)))
+	}
+	h := NewHandler(newStore(t, ls...), &safeBuf{})
+	target := "/api/lines?container=web&order=newest&limit=2"
+	var got [][]string
+	var nexts []*string
+	for i := 0; i < 5; i++ {
+		r := getLines(t, h, target)
+		var tx []string
+		for _, l := range r.Lines {
+			tx = append(tx, l.Text)
+		}
+		got = append(got, tx)
+		nexts = append(nexts, r.Next)
+		if r.Next == nil {
+			break
+		}
+		target = "/api/lines?container=web&order=newest&limit=2&cursor=" + *r.Next
+	}
+	want := [][]string{{"5", "4"}, {"3", "2"}, {"1"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("pages = %v, want %v", got, want)
+	}
+	if nexts[0] == nil || nexts[1] == nil || nexts[2] != nil {
+		t.Errorf("nexts = %v", nexts)
+	}
+
+	// Seven lines in groups of three sharing a time, on two hosts.
+	var gs []logline.Line
+	for i := 0; i < 7; i++ {
+		host := "a"
+		if i%2 == 1 {
+			host = "b"
+		}
+		gs = append(gs, mk(host, "web", time.Duration(i/3)*time.Second, fmt.Sprint(i)))
+	}
+	h = NewHandler(newStore(t, gs...), &safeBuf{})
+	target = "/api/lines?container=web&order=newest&limit=2"
+	var all []string
+	for i := 0; i < 10; i++ {
+		r := getLines(t, h, target)
+		for _, l := range r.Lines {
+			all = append(all, l.Text)
+		}
+		if r.Next == nil {
+			break
+		}
+		target = "/api/lines?container=web&order=newest&limit=2&cursor=" + *r.Next
+	}
+	if want := []string{"6", "5", "4", "3", "2", "1", "0"}; !reflect.DeepEqual(all, want) {
+		t.Errorf("groups = %v, want %v", all, want)
+	}
+}
+
+func TestLinesOrderDefault(t *testing.T) {
+	l := logline.Line{Time: base.Add(1), Host: "vps-1", Container: "web", Stream: logstream.Stderr, Text: "hi",
+		ContainerID: "abc", Image: "myapp:1.4", ComposeProject: "shop", ComposeService: "web"}
+	h := NewHandler(newStore(t, l, mk("vps-1", "web", time.Hour, "whole")), &safeBuf{})
+	a := get(t, h, "/api/lines?container=web").Body.String()
+	for _, q := range []string{"&order=oldest", "&order="} {
+		if b := get(t, h, "/api/lines?container=web"+q).Body.String(); a != b {
+			t.Errorf("%q: %q != %q", q, b, a)
 		}
 	}
 }
@@ -325,17 +399,21 @@ func (failing) Between(context.Context, string, string, time.Time, time.Time, st
 	return nil, store.Cursor{}, errors.New("store /secret/path.db: boom")
 }
 
+func (failing) BetweenNewest(context.Context, string, string, time.Time, time.Time, store.Cursor, int) ([]logline.Line, store.Cursor, error) {
+	return nil, store.Cursor{}, errors.New("store /secret/path.db: boom")
+}
+
 func TestStoreError(t *testing.T) {
 	var errb safeBuf
 	h := NewHandler(failing{}, &errb)
-	for _, p := range []string{"/api/containers", "/api/lines?container=web"} {
+	for _, p := range []string{"/api/containers", "/api/lines?container=web", "/api/lines?container=web&order=newest"} {
 		rec := get(t, h, p)
 		if rec.Code != 500 || strings.Contains(rec.Body.String(), "secret") || !strings.Contains(rec.Body.String(), "internal error") {
 			t.Errorf("%s: %d %s", p, rec.Code, rec.Body)
 		}
 	}
 	s := errb.String()
-	if strings.Count(s, "\n") != 2 || !strings.HasPrefix(s, "hub: ") {
+	if strings.Count(s, "\n") != 3 || !strings.HasPrefix(s, "hub: ") {
 		t.Errorf("errOut = %q", s)
 	}
 }
