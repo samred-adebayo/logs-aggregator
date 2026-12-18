@@ -277,12 +277,20 @@ const betweenTieSQL = betweenCols + `ts = ? AND id > ? AND ts < ? ORDER BY id LI
 
 const betweenRangeSQL = betweenCols + `ts >= ? AND ts < ? ORDER BY ts, id LIMIT ?`
 
+// newestTieSQL reads the lines of one timestamp before a row id, newest first,
+// for one host of one container; newestRangeSQL reads the lines from a time on
+// and before an end time, newest first. They walk the index backwards, and
+// mirror betweenTieSQL and betweenRangeSQL.
+const newestTieSQL = betweenCols + `ts = ? AND id < ? AND ts >= ? ORDER BY id DESC LIMIT ?`
+
+const newestRangeSQL = betweenCols + `ts >= ? AND ts < ? ORDER BY ts DESC, id DESC LIMIT ?`
+
 // Container names one container on one host.
 type Container struct{ Host, Name string }
 
 // Cursor is a position in a container's lines: the time in Unix nanoseconds
 // and the row id of the last line returned. The zero value means "from the
-// start". The fields are exported so a later web page can put them in a link.
+// start" for Between, and from the end for BetweenNewest. The fields are exported so a later web page can put them in a link.
 type Cursor struct{ TS, ID int64 }
 
 // pair runs one of the pair statements and reports whether a row was found.
@@ -362,6 +370,30 @@ func (s *Store) betweenHost(ctx context.Context, host, container string, lo Curs
 		return out, nil
 	}
 	rest, err := s.readLines(ctx, betweenRangeSQL, container, host, from, hi, n-len(out))
+	if err != nil {
+		return nil, err
+	}
+	return append(out, rest...), nil
+}
+
+// newestHost reads up to n lines of one host before hi, newest first: first
+// the lines of hi's timestamp with a lower id, then earlier times, none before
+// lo. A hi with ID 0 means every line before its timestamp.
+func (s *Store) newestHost(ctx context.Context, host, container string, lo int64, hi Cursor, n int) ([]rowLine, error) {
+	var out []rowLine
+	if hi.ID != 0 {
+		var err error
+		if out, err = s.readLines(ctx, newestTieSQL, container, host, hi.TS, hi.ID, lo, n); err != nil {
+			return nil, err
+		}
+		if hi.TS == math.MinInt64 {
+			return out, nil
+		}
+	}
+	if len(out) >= n {
+		return out, nil
+	}
+	rest, err := s.readLines(ctx, newestRangeSQL, container, host, lo, hi.TS, n-len(out))
 	if err != nil {
 		return nil, err
 	}
@@ -449,6 +481,71 @@ func (s *Store) Between(ctx context.Context, host, container string, start, end 
 	}
 	if len(all) == 0 {
 		return nil, after, nil
+	}
+	out := make([]logline.Line, len(all))
+	for i, r := range all {
+		out[i] = r.l
+	}
+	last := all[len(all)-1]
+	return out, Cursor{TS: last.ts, ID: last.id}, nil
+}
+
+// BetweenNewest is Between the other way round: up to n lines of container
+// with start <= time < end, newest first, ordered by time and then by stored
+// order, both descending. An empty host means every host; a zero start or end
+// means no bound. Pass the zero Cursor for the first page, then the Cursor each
+// call returns for the next: the position of the last (oldest) line returned,
+// or before unchanged when there is none. Fewer than n lines means there are
+// no more for now; a line stored later that sorts after the cursor, including
+// one with the cursor's exact time, is not returned by that paging run. A
+// cursor at or after end is ignored; one before start gives no lines.
+func (s *Store) BetweenNewest(ctx context.Context, host, container string, start, end time.Time, before Cursor, n int) ([]logline.Line, Cursor, error) {
+	if n <= 0 {
+		return nil, before, fmt.Errorf("store %s: n must be at least 1, got %d", s.path, n)
+	}
+	lo := nanos(start, math.MinInt64)
+	hi := Cursor{TS: nanos(end, math.MaxInt64)}
+	if before.ID != 0 && before.TS < hi.TS {
+		hi = before
+	}
+	var all []rowLine
+	if host != "" {
+		var err error
+		if all, err = s.newestHost(ctx, host, container, lo, hi, n); err != nil {
+			return nil, before, err
+		}
+	} else {
+		var hosts []string
+		c, ok, err := s.pair(ctx, hostFirstSQL, container, "")
+		for {
+			if err != nil {
+				return nil, before, err
+			}
+			if !ok {
+				break
+			}
+			hosts = append(hosts, c.Host)
+			c, ok, err = s.pair(ctx, hostNextSQL, container, c.Host)
+		}
+		for _, h := range hosts {
+			rs, err := s.newestHost(ctx, h, container, lo, hi, n)
+			if err != nil {
+				return nil, before, err
+			}
+			all = append(all, rs...)
+		}
+		sort.Slice(all, func(i, j int) bool {
+			if all[i].ts != all[j].ts {
+				return all[i].ts > all[j].ts
+			}
+			return all[i].id > all[j].id
+		})
+		if len(all) > n {
+			all = all[:n]
+		}
+	}
+	if len(all) == 0 {
+		return nil, before, nil
 	}
 	out := make([]logline.Line, len(all))
 	for i, r := range all {

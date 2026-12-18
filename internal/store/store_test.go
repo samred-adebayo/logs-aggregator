@@ -640,6 +640,8 @@ func TestQueryPlans(t *testing.T) {
 		{"hostNext", hostNextSQL, []any{"", ""}, []string{"(container=? AND host>?)"}},
 		{"betweenTie", betweenTieSQL, []any{"c", "h", int64(0), int64(0), int64(5), 10}, []string{"container=?", "host=?", "ts=?", "id>?"}},
 		{"betweenRange", betweenRangeSQL, []any{"c", "h", int64(0), int64(5), 10}, []string{"container=?", "host=?", "ts>?", "ts<?"}},
+		{"newestTie", newestTieSQL, []any{"c", "h", int64(5), int64(10), int64(0), 10}, []string{"container=?", "host=?", "ts=?", "id<?"}},
+		{"newestRange", newestRangeSQL, []any{"c", "h", int64(0), int64(5), 10}, []string{"container=?", "host=?", "ts>?", "ts<?"}},
 		{"insertRepeat", insertSQL, []any{"h", "c", int64(5), 1, []byte("x"), "id", "", "", "", 1}, []string{"container=?", "host=?", "ts=?"}},
 		{"delete", deleteSQL, []any{"c", "h", int64(5), 10}, []string{"container=?", "host=?", "ts<?", "SEARCH lines USING INTEGER PRIMARY KEY"}},
 	}
@@ -668,6 +670,259 @@ func TestQueryPlans(t *testing.T) {
 			if !strings.Contains(plan, m) {
 				t.Errorf("%s plan lacks %q: %s", c.name, m, plan)
 			}
+		}
+	}
+}
+
+// ---- BetweenNewest ----
+
+func pageAllNewest(t *testing.T, s *Store, host, c string, start, end time.Time, n int) ([][]logline.Line, Cursor) {
+	t.Helper()
+	var pages [][]logline.Line
+	var cur Cursor
+	for i := 0; i < 100; i++ {
+		got, next, err := s.BetweenNewest(bg, host, c, start, end, cur, n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cur = next
+		if len(got) == 0 {
+			return pages, cur
+		}
+		pages = append(pages, got)
+	}
+	t.Fatal("too many pages")
+	return nil, cur
+}
+
+func TestBetweenNewestPages(t *testing.T) {
+	for _, spread := range []bool{false, true} {
+		s, _ := openTemp(t)
+		var want, all []logline.Line
+		for i := 0; i < 2500; i++ {
+			h := "a"
+			if spread && i%3 == 0 {
+				h = "b"
+			}
+			l := ln(h, "web", t0.Add(time.Duration(i)*time.Second), fmt.Sprint(i))
+			want = append(want, l)
+			all = append(all, l, ln(h, "other", t0.Add(time.Duration(i)*time.Second), "o"))
+		}
+		if err := s.Append(all...); err != nil {
+			t.Fatal(err)
+		}
+		host := "a"
+		if spread {
+			host = ""
+		}
+		pages, cur := pageAllNewest(t, s, host, "web", time.Time{}, time.Time{}, 1000)
+		if len(pages) != 3 || len(pages[0]) != 1000 || len(pages[1]) != 1000 || len(pages[2]) != 500 {
+			t.Fatalf("spread=%v: %d pages", spread, len(pages))
+		}
+		var joined []logline.Line
+		for _, p := range pages {
+			joined = append(joined, p...)
+		}
+		if len(joined) != 2500 {
+			t.Fatalf("joined = %d", len(joined))
+		}
+		for i := range joined {
+			w := want[len(want)-1-i]
+			if joined[i].Text != w.Text || joined[i].Host != w.Host {
+				t.Fatalf("line %d = %+v, want %+v", i, joined[i], w)
+			}
+		}
+		got, next, err := s.BetweenNewest(bg, host, "web", time.Time{}, time.Time{}, cur, 1000)
+		if err != nil || len(got) != 0 || next != cur {
+			t.Fatalf("after end = %v, %v, %v", got, next, err)
+		}
+	}
+}
+
+func TestBetweenNewestEqualTimestamps(t *testing.T) {
+	for _, host := range []string{"", "a"} {
+		s, _ := openTemp(t)
+		var ls []logline.Line
+		for i := 0; i < 9; i++ {
+			h := "a"
+			if i%2 == 1 && host == "" {
+				h = "b"
+			}
+			ls = append(ls, ln(h, "web", t0, fmt.Sprint(i)))
+		}
+		s.Append(ls...)
+		pages, _ := pageAllNewest(t, s, host, "web", time.Time{}, time.Time{}, 2)
+		var got []string
+		for _, p := range pages {
+			got = append(got, texts(p)...)
+		}
+		want := []string{"8", "7", "6", "5", "4", "3", "2", "1", "0"}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("host %q = %v", host, got)
+		}
+	}
+}
+
+func TestBetweenNewestBounds(t *testing.T) {
+	s, _ := openTemp(t)
+	var ls []logline.Line
+	for i := 0; i < 5; i++ {
+		ls = append(ls, ln("a", "web", t0.Add(time.Duration(i)*time.Hour), fmt.Sprint(i)))
+	}
+	s.Append(ls...)
+	get := func(start, end time.Time, cur Cursor) []string {
+		t.Helper()
+		got, _, err := s.BetweenNewest(bg, "", "web", start, end, cur, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return texts(got)
+	}
+	eq := func(name string, got []string, want ...string) {
+		t.Helper()
+		if len(got) == 0 && len(want) == 0 {
+			return
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s = %v, want %v", name, got, want)
+		}
+	}
+	z := Cursor{}
+	eq("start incl end excl", get(t0.Add(1*time.Hour), t0.Add(3*time.Hour), z), "2", "1")
+	eq("zero start", get(time.Time{}, t0.Add(2*time.Hour), z), "1", "0")
+	eq("zero end", get(t0.Add(3*time.Hour), time.Time{}, z), "4", "3")
+	eq("both zero", get(time.Time{}, time.Time{}, z), "4", "3", "2", "1", "0")
+	eq("start==end", get(t0.Add(time.Hour), t0.Add(time.Hour), z))
+	eq("start>end", get(t0.Add(3*time.Hour), t0.Add(time.Hour), z))
+	eq("1500..2500", get(time.Date(1500, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2500, 1, 1, 0, 0, 0, 0, time.UTC), z), "4", "3", "2", "1", "0")
+	eq("year 2500 start", get(time.Date(2500, 1, 1, 0, 0, 0, 0, time.UTC), time.Time{}, z))
+	eq("year 1500 end", get(time.Time{}, time.Date(1500, 1, 1, 0, 0, 0, 0, time.UTC), z))
+	plus5 := time.FixedZone("p", 5*3600)
+	eq("zone", get(t0.Add(2*time.Hour).In(plus5), time.Time{}, z), "4", "3", "2")
+	// Cursors: take the cursor of line 3 (the last of a page of 2 from the end).
+	_, cur3, _ := s.BetweenNewest(bg, "", "web", time.Time{}, time.Time{}, z, 2)
+	eq("cursor in range", get(time.Time{}, time.Time{}, cur3), "2", "1", "0")
+	eq("cursor at or after end ignored", get(time.Time{}, t0.Add(3*time.Hour), cur3), "2", "1", "0")
+	// A cursor strictly after end: line 4 is at t0+4h, end is t0+2h. Using the
+	// cursor would return 3 and 2, which are at or after end.
+	_, cur4, _ := s.BetweenNewest(bg, "", "web", time.Time{}, time.Time{}, z, 1)
+	eq("cursor strictly after end ignored", get(time.Time{}, t0.Add(2*time.Hour), cur4), "1", "0")
+	eq("cursor before start", get(t0.Add(4*time.Hour), time.Time{}, cur3))
+}
+
+func TestBetweenNewestHost(t *testing.T) {
+	s, _ := openTemp(t)
+	s.Append(ln("a", "web", t0, "1"), ln("b", "web", t0.Add(1), "2"), ln("a", "web", t0.Add(2), "3"), ln("", "web", t0.Add(3), "4"))
+	got, _, _ := s.BetweenNewest(bg, "a", "web", time.Time{}, time.Time{}, Cursor{}, 10)
+	if g := texts(got); !reflect.DeepEqual(g, []string{"3", "1"}) {
+		t.Errorf("a = %v", g)
+	}
+	got, _, _ = s.BetweenNewest(bg, "", "web", time.Time{}, time.Time{}, Cursor{}, 10)
+	if g := texts(got); !reflect.DeepEqual(g, []string{"4", "3", "2", "1"}) {
+		t.Errorf("all = %v", g)
+	}
+}
+
+func TestBetweenNewestLineAddedBetweenPages(t *testing.T) {
+	s, _ := openTemp(t)
+	tie := t0.Add(2 * time.Second)
+	if err := s.Append(
+		ln("a", "web", t0, "o0"),
+		ln("b", "web", t0.Add(time.Second), "o1"),
+		ln("a", "web", tie, "o2"),
+		ln("b", "web", tie, "o3"),
+		ln("a", "web", tie, "o4"),
+		ln("b", "web", t0.Add(3*time.Second), "o5"),
+	); err != nil {
+		t.Fatal(err)
+	}
+	p1, cur, err := s.BetweenNewest(bg, "", "web", time.Time{}, time.Time{}, Cursor{}, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g := texts(p1); !reflect.DeepEqual(g, []string{"o5", "o4", "o3"}) {
+		t.Fatalf("page 1 = %v", g)
+	}
+	// Stored in plain sequence, between the two reads.
+	if err := s.Append(
+		ln("a", "web", t0.Add(10*time.Second), "new"),
+		ln("a", "web", tie, "sameTS"),
+		ln("b", "web", t0.Add(500*time.Millisecond), "late"),
+	); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	got = append(got, texts(p1)...)
+	for i := 0; i < 20; i++ {
+		ls, next, err := s.BetweenNewest(bg, "", "web", time.Time{}, time.Time{}, cur, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(ls) == 0 {
+			break
+		}
+		got = append(got, texts(ls)...)
+		cur = next
+	}
+	want := []string{"o5", "o4", "o3", "o2", "o1", "late", "o0"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestBetweenNewestRejectsBadN(t *testing.T) {
+	s, _ := openTemp(t)
+	for _, n := range []int{0, -1} {
+		if _, _, err := s.BetweenNewest(bg, "", "web", time.Time{}, time.Time{}, Cursor{}, n); err == nil {
+			t.Errorf("n=%d: no error", n)
+		}
+	}
+}
+
+func TestBetweenNewestUnknownContainer(t *testing.T) {
+	s, _ := openTemp(t)
+	s.Append(ln("a", "web", t0, "x"))
+	for _, c := range []string{"nothere", "we", "WEB"} {
+		got, _, err := s.BetweenNewest(bg, "", c, time.Time{}, time.Time{}, Cursor{}, 5)
+		if err != nil || len(got) != 0 {
+			t.Errorf("%s = %v, %v", c, got, err)
+		}
+	}
+}
+
+func TestBetweenNewestReadsFewPages(t *testing.T) {
+	read := func(s *Store, cur Cursor) (Cursor, int) {
+		before := pagesRead(t, s)
+		_, next, err := s.BetweenNewest(bg, "", "web", time.Time{}, time.Time{}, cur, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return next, pagesRead(t, s) - before
+	}
+	cost := func(n int) (a, b, c int) {
+		s, _ := openTemp(t)
+		fill(t, s, n, t0)
+		cur, a := read(s, Cursor{})
+		_, b = read(s, cur)
+		s2, _ := openTemp(t)
+		for i := 0; i < n; i += 500 {
+			var batch []logline.Line
+			for j := i; j < min(i+500, n); j++ {
+				batch = append(batch, ln(fmt.Sprint("h", j%2), "web", t0.Add(time.Duration(j)*time.Second), "x"))
+			}
+			if err := s2.Append(batch...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, c = read(s2, Cursor{})
+		return
+	}
+	sa, sb, sc := cost(2000)
+	la, lb, lc := cost(100000)
+	t.Logf("pages read, 2000 vs 100000 lines: first page tie %d vs %d, mid-tie page %d vs %d, distinct first page %d vs %d", sa, la, sb, lb, sc, lc)
+	for name, p := range map[string][2]int{"first page (one ts)": {sa, la}, "mid-tie page": {sb, lb}, "first page (distinct)": {sc, lc}} {
+		if p[0] == 0 || p[1] >= 3*p[0] {
+			t.Errorf("%s: pages read grow with the table: %d then %d", name, p[0], p[1])
 		}
 	}
 }

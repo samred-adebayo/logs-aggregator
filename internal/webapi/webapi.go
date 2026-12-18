@@ -34,6 +34,7 @@ const (
 type Reader interface {
 	Containers(ctx context.Context, host string) ([]store.Container, error)
 	Between(ctx context.Context, host, container string, start, end time.Time, after store.Cursor, n int) ([]logline.Line, store.Cursor, error)
+	BetweenNewest(ctx context.Context, host, container string, start, end time.Time, before store.Cursor, n int) ([]logline.Line, store.Cursor, error)
 }
 
 type containerJSON struct {
@@ -229,7 +230,16 @@ func (h *handler) lines(w http.ResponseWriter, r *http.Request, q url.Values) {
 			return
 		}
 	}
-	lines, cur, err := h.r.Between(r.Context(), q.Get("host"), container, start, end, after, limit)
+	read := h.r.Between
+	switch q.Get("order") {
+	case "", "oldest":
+	case "newest":
+		read = h.r.BetweenNewest
+	default:
+		h.fail(w, http.StatusBadRequest, "order must be oldest or newest")
+		return
+	}
+	lines, cur, err := read(r.Context(), q.Get("host"), container, start, end, after, limit)
 	if err != nil {
 		h.storeError(w, r, err)
 		return
