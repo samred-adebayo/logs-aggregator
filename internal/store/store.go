@@ -58,8 +58,13 @@ CREATE TABLE IF NOT EXISTS agents (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS agents_active_host ON agents(host) WHERE revoked_at IS NULL;`
 
+// insertSQL stores a line unless it is a repeat (ADR 0035): occurrence (?10)
+// is 0, or fewer identical lines than that are stored. The count uses the
+// index on (container, host, ts).
 const insertSQL = `INSERT INTO lines (host, container, ts, stream, text, container_id, image, compose_project, compose_service)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
+WHERE ?10 = 0 OR (SELECT COUNT(*) FROM lines
+	WHERE container = ?2 AND host = ?1 AND ts = ?3 AND container_id = ?6 AND stream = ?4 AND text = ?5) < ?10`
 
 const lastAnyHostSQL = `SELECT host, container, ts, stream, text, container_id, image, compose_project, compose_service
 FROM lines WHERE container = ? AND ts >= ? ORDER BY ts DESC, id DESC LIMIT ?`
@@ -151,14 +156,17 @@ func (s *Store) init() error {
 	return nil
 }
 
-// Append stores the lines in one transaction. If any line is invalid, none is stored.
+// Append stores the lines in one transaction. If any line is invalid, none is
+// stored, and the error wraps logline.ErrRefused. A line with an Occurrence
+// above 0 is skipped when the store already holds that many lines with the
+// same host, container, container ID, time, stream and text (ADR 0035).
 func (s *Store) Append(lines ...logline.Line) error {
 	for _, l := range lines {
 		if l.Time.Before(minTime) || !l.Time.Before(maxTime) {
-			return fmt.Errorf("store %s: time %s is outside 1678..2262", s.path, l.Time.UTC().Format(time.RFC3339Nano))
+			return fmt.Errorf("store %s: time %s is outside 1678..2262: %w", s.path, l.Time.UTC().Format(time.RFC3339Nano), logline.ErrRefused)
 		}
 		if l.Stream != logstream.Stdout && l.Stream != logstream.Stderr {
-			return fmt.Errorf("store %s: unknown stream %d", s.path, l.Stream)
+			return fmt.Errorf("store %s: unknown stream %d: %w", s.path, l.Stream, logline.ErrRefused)
 		}
 	}
 	ctx := context.Background()
@@ -178,7 +186,7 @@ func (s *Store) Append(lines ...logline.Line) error {
 			text = []byte{}
 		}
 		if _, err := stmt.ExecContext(ctx, l.Host, l.Container, l.Time.UnixNano(), int64(l.Stream), text,
-			l.ContainerID, l.Image, l.ComposeProject, l.ComposeService); err != nil {
+			l.ContainerID, l.Image, l.ComposeProject, l.ComposeService, int64(l.Occurrence)); err != nil {
 			return fmt.Errorf("store %s: %w", s.path, err)
 		}
 	}
@@ -188,7 +196,7 @@ func (s *Store) Append(lines ...logline.Line) error {
 	return nil
 }
 
-// Send stores one line. It makes Store a logline.Sink.
+// Send stores one line, unless it is a repeat (see Append). It makes Store a logline.Sink.
 func (s *Store) Send(l logline.Line) error { return s.Append(l) }
 
 var _ logline.Sink = (*Store)(nil)

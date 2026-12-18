@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
@@ -118,9 +119,10 @@ func (s *Server) authenticate(ctx context.Context) (string, error) {
 	return "", s.internal(ctx, err)
 }
 
-// Push receives one agent's lines until it ends its stream. With TLS it first
-// checks the agent's key, sends an empty header to say "accepted", and sets
-// the agent's host on every line.
+// Push receives one agent's lines until it ends its stream. It is for agents
+// that do not ask for acknowledgements; it never says what was stored. With
+// TLS it first checks the agent's key, sends an empty header to say
+// "accepted", and sets the agent's host on every line.
 func (s *Server) Push(stream logsv1.Hub_PushServer) error {
 	host := ""
 	if s.agents != nil {
@@ -157,6 +159,94 @@ func (s *Server) Push(stream logsv1.Hub_PushServer) error {
 	}
 }
 
+// Deliver receives one agent's lines and acknowledges them (ADR 0035). With
+// TLS it first checks the agent's key, as Push does, and sets the agent's host
+// on every line; a refused agent gets its status and no ack. It then sends
+// Ack{0}, which says the stream is accepted. After each line is stored, or is
+// recognised as a repeat by the sink, the count of handled lines goes up, and
+// one goroutine sends the latest count, so a busy stream gets fewer acks than
+// lines. Before the handler returns, that goroutine is stopped and waited
+// for, and the final count is sent if it is higher than the last one that went
+// out, so the agent knows which line a failure is about. Only that goroutine
+// and then the handler call Send on the stream.
+//
+// A line that does not convert, or that the sink refuses with
+// logline.ErrRefused, ends the stream with InvalidArgument; any other sink
+// failure ends it with Internal.
+func (s *Server) Deliver(stream logsv1.Hub_DeliverServer) error {
+	host := ""
+	if s.agents != nil {
+		h, err := s.authenticate(stream.Context())
+		if err != nil {
+			return err
+		}
+		host = h
+	}
+	if err := stream.Send(&logsv1.Ack{Lines: 0}); err != nil {
+		return err
+	}
+	var handled atomic.Uint64
+	notify := make(chan struct{}, 1)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	var sent uint64 // written by the ack goroutine, then read by finish after <-done
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-notify:
+			case <-stop:
+				return
+			}
+			if n := handled.Load(); n > sent {
+				if err := stream.Send(&logsv1.Ack{Lines: n}); err != nil {
+					return
+				}
+				sent = n
+			}
+		}
+	}()
+	finish := func(err error) error {
+		close(stop)
+		<-done
+		if n := handled.Load(); n > sent {
+			stream.Send(&logsv1.Ack{Lines: n}) // best effort: the stream may be gone
+		}
+		return err
+	}
+	for {
+		p, err := stream.Recv()
+		if err == io.EOF {
+			return finish(nil)
+		}
+		if err != nil {
+			if !s.stopping.Load() {
+				fmt.Fprintf(s.errOut, "hub: agent stream ended: %v\n", err)
+			}
+			return finish(err)
+		}
+		l, err := FromProto(p)
+		if err != nil {
+			return finish(status.Errorf(codes.InvalidArgument, "%v", err))
+		}
+		if s.agents != nil {
+			l.Host = host
+		}
+		if err := s.sink.Send(l); err != nil {
+			code := codes.Internal
+			if errors.Is(err, logline.ErrRefused) {
+				code = codes.InvalidArgument
+			}
+			return finish(status.Errorf(code, "%v", err))
+		}
+		handled.Add(1)
+		select {
+		case notify <- struct{}{}:
+		default:
+		}
+	}
+}
+
 // Serve serves lis until ctx is cancelled, handing every received line to
 // sink and writing stream problems to errOut. It stops open agent streams
 // at once instead of waiting for them. It returns nil after a cancel.
@@ -164,14 +254,21 @@ func Serve(ctx context.Context, lis net.Listener, sink logline.Sink, errOut io.W
 	return serve(ctx, lis, &Server{sink: sink, errOut: errOut})
 }
 
-// ServeTLS is Serve over TLS 1.3 with the hub's certificate. Every Push needs
-// the key of an agent that agents knows, and Enroll gives keys out.
+// ServeTLS is Serve over TLS 1.3 with the hub's certificate. Every Push and
+// Deliver needs the key of an agent that agents knows, and Enroll gives keys out.
 func ServeTLS(ctx context.Context, lis net.Listener, cert tls.Certificate, agents Agents, sink logline.Sink, errOut io.Writer) error {
 	creds := credentials.NewTLS(&tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13})
 	return serve(ctx, lis, &Server{sink: sink, errOut: errOut, agents: agents}, grpc.Creds(creds))
 }
 
 func serve(ctx context.Context, lis net.Listener, s *Server, opts ...grpc.ServerOption) error {
+	// Agents ping every 30 s (see the client); the default policy would
+	// disconnect any client that pings more often than every 5 minutes. The
+	// message limit stays at gRPC's 4 MiB, because Enroll needs no key.
+	opts = append(opts, grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+		MinTime:             10 * time.Second,
+		PermitWithoutStream: true,
+	}))
 	srv := grpc.NewServer(opts...)
 	logsv1.RegisterHubServer(srv, s)
 

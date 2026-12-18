@@ -189,22 +189,15 @@ func run(ctx context.Context, args []string, src source, stdout, stderr io.Write
 		var cancel context.CancelFunc
 		runCtx, cancel = context.WithCancel(ctx)
 		defer cancel()
-		var c *hub.Client
-		var err error
+		// The client connects in the background and keeps lines while the
+		// hub is away (ADR 0035). Only a refusal ends the agent: cancel stops
+		// the followers, and the reason is printed below.
 		if secure {
-			c, err = hub.DialTLS(ctx, *hubAddr, cred.Fingerprint, cred.Key, cancel)
+			client = hub.DialTLS(ctx, *hubAddr, cred.Fingerprint, cred.Key, stderr, cancel)
 		} else {
-			c, err = hub.Dial(ctx, *hubAddr, cancel)
+			client = hub.Dial(ctx, *hubAddr, stderr)
 		}
-		if err != nil {
-			if ctx.Err() != nil {
-				return 0
-			}
-			fmt.Fprintf(stderr, "agent: %v\n", err)
-			return 1
-		}
-		client = c
-		sink = c
+		sink = client
 	} else {
 		sink = logline.NewPrinter(stdout)
 	}
@@ -218,18 +211,30 @@ func run(ctx context.Context, args []string, src source, stdout, stderr io.Write
 	}
 
 	if client != nil {
-		if ctx.Err() != nil {
+		switch {
+		case ctx.Err() != nil:
 			client.Close()
 			return 0
-		}
-		if lost := client.Err(); lost != nil {
+		case runCtx.Err() != nil:
+			// onRefused cancelled the run. Close waits for the client to
+			// publish the reason.
 			client.Close()
-			fmt.Fprintf(stderr, "agent: %v\n", lost)
-			return 1
+			if rerr := client.Err(); rerr != nil {
+				fmt.Fprintf(stderr, "agent: %v\n", rerr)
+				return 1
+			}
+		case err == nil:
+			// A normal end: wait until the hub has confirmed every line.
+			if derr := client.Drain(ctx); derr != nil {
+				client.Close()
+				if ctx.Err() != nil {
+					return 0
+				}
+				fmt.Fprintf(stderr, "agent: %v\n", derr)
+				return 1
+			}
 		}
-		if cerr := client.Close(); err == nil {
-			err = cerr
-		}
+		client.Close()
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "agent: %v\n", err)

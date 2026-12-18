@@ -3,6 +3,7 @@
 package logline
 
 import (
+	"errors"
 	"io"
 	"sync"
 	"time"
@@ -12,6 +13,10 @@ import (
 
 // timeLayout is the time layout of printed lines: always 9 fractional digits, in UTC.
 const timeLayout = "2006-01-02T15:04:05.000000000Z07:00"
+
+// ErrRefused marks an error that says a line can never be stored, however
+// often it is sent again: its time or its stream is invalid.
+var ErrRefused = errors.New("line refused")
 
 // Line is one log line of one container.
 type Line struct {
@@ -30,6 +35,11 @@ type Line struct {
 	ComposeProject string
 	// ComposeService is an attribute (ADR 0018): the Compose service. Empty means unknown.
 	ComposeService string
+	// Occurrence says which of several identical lines this is (ADR 0035): 1
+	// for the first line of its stream with this time and text in the
+	// container's log, 2 for the second, and so on. 0 means unknown; the store
+	// then keeps the line without looking for a repeat. It is not stored.
+	Occurrence uint32
 }
 
 // ContainerInfo is what the agent knows about one container: its name and
