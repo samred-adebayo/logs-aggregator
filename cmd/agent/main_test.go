@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,6 +30,8 @@ type fakeSource struct {
 	err    error
 	ids    []string
 	runErr error
+	// stopped is what Stopped returns.
+	stopped []string
 
 	// readers and names, when set, give each container id its own stream and name.
 	readers map[string]io.ReadCloser
@@ -43,6 +46,8 @@ type fakeSource struct {
 }
 
 func (f *fakeSource) Running(ctx context.Context) ([]string, error) { return f.ids, f.runErr }
+
+func (f *fakeSource) Stopped(ctx context.Context) ([]string, error) { return f.stopped, nil }
 
 func (f *fakeSource) Starts(ctx context.Context) (<-chan string, <-chan error) {
 	return make(chan string), make(chan error, 1)
@@ -1108,11 +1113,12 @@ func (r *dreader) Close() error {
 // histSource is a Docker that remembers each container's log, so a restarted
 // agent reads everything again, as it does from the real one.
 type histSource struct {
-	mu     sync.Mutex
-	logs   map[string]*dlog
-	names  map[string]string // container id -> name; default "web"
-	ids    []string          // running at start
-	starts chan string
+	mu      sync.Mutex
+	logs    map[string]*dlog
+	names   map[string]string // container id -> name; default "web"
+	ids     []string          // running at start
+	stopped []string          // stopped at start
+	starts  chan string
 	// sinces records the since time of each Logs call, per container. With
 	// honourSince set, a call with a non-zero since starts at the first line
 	// stamped at or after it, as Docker does.
@@ -1145,6 +1151,8 @@ func (h *histSource) start(id string) *dlog {
 }
 
 func (h *histSource) Running(context.Context) ([]string, error) { return h.ids, nil }
+
+func (h *histSource) Stopped(context.Context) ([]string, error) { return h.stopped, nil }
 
 func (h *histSource) Starts(context.Context) (<-chan string, <-chan error) {
 	return h.starts, make(chan error, 1)
@@ -1736,4 +1744,45 @@ func TestAgentRestartRecreated(t *testing.T) {
 	if per := countsPerID(got); len(got) != 8 || per["id-old"] != 5 || per["id-fresh"] != 3 {
 		t.Errorf("stored %d lines, per container ID %v; want 5 and 3", len(got), per)
 	}
+}
+
+func TestStoppedWhileAgentDown(t *testing.T) {
+	h := newPlainHub(t)
+	src := newHist("c1")
+	log := src.log("c1")
+	for i := 0; i < 5; i++ {
+		log.write(hline(i))
+	}
+	r := startRun(t, src, "-hub", h.addr, "-host", "vps-1")
+	waitLong(t, "the first lines to be stored", func() bool { return len(h.all(t)) == 5 })
+	if c := r.stop(t); c != 0 {
+		t.Fatalf("run 1 exit code = %d", c)
+	}
+
+	// The container writes more and stops while the agent is down.
+	for i := 5; i < 10; i++ {
+		log.write(hline(i))
+	}
+	log.end()
+	src.ids = nil
+	src.stopped = []string{"c1"}
+
+	r = startRun(t, src, "-hub", h.addr, "-host", "vps-1")
+	waitLong(t, "every line to be stored", func() bool { return len(h.all(t)) >= 10 })
+	time.Sleep(300 * time.Millisecond)
+	if got := textsOf(h.all(t)); !slices.Equal(got, texts(0, 10)) {
+		t.Fatalf("after run 2 the store has %q", got)
+	}
+	if _, done := r.returned(); done {
+		t.Fatal("run 2 returned by itself")
+	}
+	r.stop(t)
+
+	r = startRun(t, src, "-hub", h.addr, "-host", "vps-1")
+	waitLong(t, "run 3 to read the container", func() bool { return len(src.sincesOf("c1")) >= 3 })
+	time.Sleep(300 * time.Millisecond)
+	if got := textsOf(h.all(t)); !slices.Equal(got, texts(0, 10)) {
+		t.Errorf("after run 3 the store has %q", got)
+	}
+	r.stop(t)
 }

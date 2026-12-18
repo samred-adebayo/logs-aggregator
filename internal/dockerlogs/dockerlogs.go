@@ -107,6 +107,28 @@ func (s *Source) Running(ctx context.Context) ([]string, error) {
 	return ids, nil
 }
 
+// stoppedOptions lists every container, whatever its state, narrowed to the
+// ones that have exited or are dead.
+func stoppedOptions() client.ContainerListOptions {
+	return client.ContainerListOptions{
+		All:     true,
+		Filters: make(client.Filters).Add("status", "exited", "dead"),
+	}
+}
+
+// Stopped returns the full IDs of the containers that have exited or are dead.
+func (s *Source) Stopped(ctx context.Context) ([]string, error) {
+	res, err := s.c.ContainerList(ctx, stoppedOptions())
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(res.Items))
+	for _, it := range res.Items {
+		ids = append(ids, it.ID)
+	}
+	return ids, nil
+}
+
 // Starts sends the ID of every container that starts, until ctx is done or
 // the event stream fails. The stream's error is sent on the second channel
 // and then the ID channel is closed. Only the container ID is read from each

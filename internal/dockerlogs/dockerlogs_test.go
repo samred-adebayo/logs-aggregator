@@ -108,3 +108,27 @@ func TestContainerName(t *testing.T) {
 		}
 	}
 }
+
+func TestStoppedOptions(t *testing.T) {
+	o := stoppedOptions()
+	if !o.All {
+		t.Error("All is not set")
+	}
+	if o.Size || o.Limit != 0 {
+		t.Errorf("Size = %v, Limit = %d", o.Size, o.Limit)
+	}
+	if len(o.Filters) != 1 {
+		t.Fatalf("filters = %v, want only status", o.Filters)
+	}
+	st := o.Filters["status"]
+	if len(st) != 2 || !st["exited"] || !st["dead"] {
+		t.Errorf("status filter = %v, want exited and dead", st)
+	}
+}
+
+func TestDockerStopped(t *testing.T) {
+	s := daemon(t)
+	if _, err := s.Stopped(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}

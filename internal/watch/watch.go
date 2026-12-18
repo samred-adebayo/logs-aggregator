@@ -1,5 +1,6 @@
 // Package watch follows every container: the ones running now, the ones
-// that start later, and the ones that restart.
+// that start later, and the ones that restart. It also reads each stopped
+// container once at start.
 package watch
 
 import (
@@ -14,12 +15,14 @@ import (
 	"github.com/samred-adebayo/logs-aggregator/internal/logline"
 )
 
-// Source reads logs and also says which containers are running and when
-// containers start.
+// Source reads logs and also says which containers are running, which have
+// stopped, and when containers start.
 type Source interface {
 	follow.LogSource
 	// Running returns the IDs of the running containers.
 	Running(ctx context.Context) ([]string, error)
+	// Stopped returns the IDs of the containers that have exited or are dead.
+	Stopped(ctx context.Context) ([]string, error)
 	// Starts sends the ID of each container that starts. It sends a failure
 	// of the underlying stream on the error channel, and closes the ID
 	// channel when it ends.
@@ -71,12 +74,13 @@ type finished struct {
 	gone bool
 }
 
-// Run follows every running container and every container that starts
-// later, sending log lines to sink and writing stopped messages to out and
+// Run follows each running container and each container that starts
+// later, and reads each stopped container once at start (a read error on one
+// is not retried, because it is not running), sending log lines to sink and writing stopped messages to out and
 // per-container errors to errOut.
 // A container that restarts is reopened from the last line sent, so no
 // line is handed to the sink twice. Run returns nil when ctx is cancelled, after every
-// follower has returned, and an error if listing containers or the event
+// follower has returned, and an error if listing running or stopped containers or the event
 // stream fails.
 // A follower that ends with an error is opened again from its saved
 // position while the container is still running.
@@ -127,6 +131,11 @@ func runFrom(ctx context.Context, src Source, sink logline.Sink, res Resumer, ou
 	ids, err := src.Running(runCtx)
 	if err != nil {
 		return fmt.Errorf("listing containers: %w", err)
+	}
+
+	stopped, err := src.Stopped(runCtx)
+	if err != nil {
+		return fmt.Errorf("listing stopped containers: %w", err)
 	}
 
 	states := map[string]*state{}
@@ -184,6 +193,13 @@ func runFrom(ctx context.Context, src Source, sink logline.Sink, res Resumer, ou
 	}
 
 	for _, id := range ids {
+		if st := states[id]; st == nil || !st.active {
+			launch(id, false)
+		}
+	}
+
+	// A container in both lists, or listed twice, is opened once.
+	for _, id := range stopped {
 		if st := states[id]; st == nil || !st.active {
 			launch(id, false)
 		}
