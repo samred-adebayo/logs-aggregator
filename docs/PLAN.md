@@ -48,7 +48,7 @@ Big or hard-to-undo choices get an ADR in `docs/adr/`, drafted in the plan of th
 11. The hub serves stored lines to the page as a JSON API over `net/http`, on a second loopback listener. See [ADR 0030](adr/0030-serve-json-api-over-http.md).
 12. Agent auth and encryption: the hub makes its own TLS certificate, an agent joins with a one-time token that carries that certificate's fingerprint and swaps it for its own key, and the host name comes from the agent's credential. See [ADR 0036](adr/0036-enrol-agents-with-join-token-and-pinned-certificate.md).
 13. The agent keeps unsent lines in memory (up to 16 MiB), reconnects with a growing wait and resends them, and the hub stores a repeated line once. See [ADR 0035](adr/0035-deliver-lines-at-least-once-store-them-once.md).
-14. The agent asks the hub for each container's newest stored time and resumes reading one second before it. See [ADR 0046](adr/0046-ask-the-hub-where-to-resume.md).
+14. The agent, in watch mode and in single-container mode with a hub, asks the hub for each container's newest stored time and resumes reading one second before it. See [ADR 0053](adr/0053-ask-the-hub-where-to-resume-in-both-modes.md).
 15. Size limit: with `-max-size` (`512MiB`, `5GiB`; off by default; at least 64MiB) the hub deletes the lines stored first, across all containers, when the store's used size passes the limit. It checks at start and every minute. See [ADR 0043](adr/0043-limit-the-store-by-size.md).
 
 **Still open (each one an ADR):**

@@ -226,8 +226,8 @@ func TestRun(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatal("run did not return within 1s")
 		}
-		if errb.String() != "" {
-			t.Errorf("stderr = %q", errb.String())
+		if want := noResumeLine(addr); errb.String() != want {
+			t.Errorf("stderr = %q, want %q", errb.String(), want)
 		}
 	})
 	t.Run("hub not loopback", func(t *testing.T) {
@@ -614,7 +614,7 @@ func TestEnrollAndRestart(t *testing.T) {
 	kf := filepath.Join(dir, "agent.key")
 	tf := writeFile(t, dir, "token", h.token(t)+"\n")
 	code, _, errs := runAgent(t, "-hub", h.addr, "-key-file", kf, "-token-file", tf, "-host", "vps-1", "c1")
-	if code != 0 || errs != "" {
+	if code != 0 || errs != noResumeLine(h.addr) {
 		t.Fatalf("first run: code = %d, stderr = %q", code, errs)
 	}
 	fi, err := os.Stat(kf)
@@ -630,7 +630,7 @@ func TestEnrollAndRestart(t *testing.T) {
 	os.Remove(tf)
 	h.start(t)
 	code, _, errs = runAgent(t, "-hub", h.addr, "-key-file", kf, "c1")
-	if code != 0 || errs != "" {
+	if code != 0 || errs != noResumeLine(h.addr) {
 		t.Fatalf("second run: code = %d, stderr = %q", code, errs)
 	}
 	got := h.col.get()
@@ -757,7 +757,7 @@ func TestNonLoopback(t *testing.T) {
 	kf := filepath.Join(dir, "agent.key")
 	tf := writeFile(t, dir, "token", h.token(t))
 	code, _, errs := runAgent(t, "-hub", "0.0.0.0:"+port, "-key-file", kf, "-token-file", tf, "-host", "vps-1", "c1")
-	if code != 0 || errs != "" {
+	if code != 0 || errs != noResumeLine("0.0.0.0:"+port) {
 		t.Fatalf("code = %d, stderr = %q", code, errs)
 	}
 	if got := h.col.get(); len(got) != 1 {
@@ -1785,4 +1785,83 @@ func TestStoppedWhileAgentDown(t *testing.T) {
 		t.Errorf("after run 3 the store has %q", got)
 	}
 	r.stop(t)
+}
+
+// ---- Resuming in single-container mode (ADR 0053) ----
+
+// noResumeLine is what an agent writes once when the hub it was given cannot
+// say where to resume, as the test hubs without a store cannot.
+func noResumeLine(addr string) string {
+	return "agent: hub at " + addr + " cannot say where to resume (Unimplemented); reading containers from the start\n"
+}
+
+func TestSingleRestartResumes(t *testing.T) {
+	h := newPlainHub(t)
+	src := newSecHist("c1", 0, 10)
+	sinces := restartTwice(t, src, func() int { return len(h.all(t)) }, "-hub", h.addr, "-host", "vps-1", "c1")
+	if len(sinces) != 2 || !sinces[0].IsZero() || !sinces[1].Equal(secStamp(9).Add(-time.Second)) {
+		t.Errorf("since times = %v, want zero then %v", sinces, secStamp(9).Add(-time.Second))
+	}
+	if got := textsOf(h.all(t)); !reflect.DeepEqual(got, texts(0, 15)) {
+		t.Errorf("stored %q, want msg 0..14 once each, in order", got)
+	}
+}
+
+func TestSingleRestartResumesTLS(t *testing.T) {
+	h := startTLSStoreHub(t, t.TempDir())
+	kf := enrolledAgent(t, h, "vps-1")
+	src := newSecHist("c1", 0, 10)
+	sinces := restartTwice(t, src, func() int { return len(h.all(t)) }, "-hub", h.addr, "-key-file", kf, "c1")
+	if len(sinces) != 2 || !sinces[0].IsZero() || !sinces[1].Equal(secStamp(9).Add(-time.Second)) {
+		t.Errorf("since times = %v, want zero then %v", sinces, secStamp(9).Add(-time.Second))
+	}
+	got := h.all(t)
+	if !reflect.DeepEqual(textsOf(got), texts(0, 15)) {
+		t.Errorf("stored %q, want msg 0..14 once each, in order", textsOf(got))
+	}
+	for _, l := range got {
+		if l.Host != "vps-1" {
+			t.Errorf("line %q has host %q, want the enrolled vps-1", l.Text, l.Host)
+		}
+	}
+}
+
+func TestSingleRestartRecreated(t *testing.T) {
+	h := newPlainHub(t)
+	old := newSecHist("old", 0, 5)
+	r := startRun(t, old, "-hub", h.addr, "-host", "vps-1", "old")
+	waitLong(t, "the old lines to be stored", func() bool { return len(h.all(t)) == 5 })
+	if code := r.stop(t); code != 0 {
+		t.Fatalf("first run: code = %d", code)
+	}
+	// The container was re-created under the same name. Its first line has the
+	// time and text of the old container's last.
+	fresh := newSecHist("fresh", 4, 7)
+	r2 := startRun(t, fresh, "-hub", h.addr, "-host", "vps-1", "fresh")
+	waitLong(t, "all lines of both containers to be stored", func() bool { return len(h.all(t)) >= 8 })
+	if code := r2.stop(t); code != 0 {
+		t.Fatalf("second run: code = %d, stderr = %q", code, r2.errb.String())
+	}
+	if s := fresh.sincesOf("fresh"); len(s) != 1 || !s[0].IsZero() {
+		t.Errorf("since times of the new container = %v, want one zero", s)
+	}
+	got := h.all(t)
+	if per := countsPerID(got); len(got) != 8 || per["id-old"] != 5 || per["id-fresh"] != 3 {
+		t.Errorf("stored %d lines, per container ID %v; want 5 and 3", len(got), per)
+	}
+}
+
+func TestSingleWithoutHubFromStart(t *testing.T) {
+	src := newSecHist("c1", 0, 3)
+	src.log("c1").end()
+	var out, errb safeBuf
+	if code := run(context.Background(), []string{"c1"}, src, &out, &errb); code != 0 {
+		t.Fatalf("code = %d, stderr = %q", code, errb.String())
+	}
+	if s := src.sincesOf("c1"); len(s) != 1 || !s[0].IsZero() {
+		t.Errorf("since times = %v, want one zero", s)
+	}
+	if errb.String() != "" {
+		t.Errorf("stderr = %q", errb.String())
+	}
 }
