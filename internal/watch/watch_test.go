@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -63,6 +64,8 @@ type fakeSource struct {
 	scripts   map[string]*script
 	running   []string
 	runErr    error
+	stopped   []string
+	stopErr   error
 	startsCtx context.Context
 	order     []string
 	sinces    map[string][]time.Time
@@ -148,6 +151,13 @@ func (f *fakeSource) Running(ctx context.Context) ([]string, error) {
 	defer f.mu.Unlock()
 	f.order = append(f.order, "Running")
 	return f.running, f.runErr
+}
+
+func (f *fakeSource) Stopped(ctx context.Context) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.order = append(f.order, "Stopped")
+	return f.stopped, f.stopErr
 }
 
 func (f *fakeSource) Starts(ctx context.Context) (<-chan string, <-chan error) {
@@ -248,8 +258,8 @@ func TestRunFollowsRunning(t *testing.T) {
 			t.Errorf("Logs(%s) calls = %v", id, f.sinces[id])
 		}
 	}
-	if len(f.order) != 2 || f.order[0] != "Starts" || f.order[1] != "Running" {
-		t.Errorf("call order = %v, want Starts then Running", f.order)
+	if want := []string{"Starts", "Running", "Stopped"}; !slices.Equal(f.order, want) {
+		t.Errorf("call order = %v, want %v", f.order, want)
 	}
 }
 
@@ -1213,5 +1223,153 @@ func TestRunFromNilResumer(t *testing.T) {
 	if got := f.sinceOf("a", 0); !got.IsZero() {
 		t.Errorf("since = %v, want zero", got)
 	}
+	r.stop(t)
+}
+
+// ---- stopped containers (issue 47) ----
+
+func TestRunReadsStopped(t *testing.T) {
+	f := newFake()
+	f.running = []string{"a"}
+	f.stopped = []string{"s"}
+	f.pipe("a")
+	ps := f.pipe("s")
+	r := start(t, f)
+	ps.Write(stamped(t1, "old"))
+	ps.Close()
+	waitFor(t, r.out, line(t1, "name-s", "old"))
+	waitFor(t, r.out, "container \"name-s\" stopped\n")
+	time.Sleep(100 * time.Millisecond)
+	if f.calls("s") != 1 || !f.sinceOf("s", 0).IsZero() {
+		t.Errorf("Logs(s) calls = %v", f.sinces["s"])
+	}
+	if f.calls("a") != 1 {
+		t.Errorf("Logs(a) calls = %d", f.calls("a"))
+	}
+	f.mu.Lock()
+	order := slices.Clone(f.order)
+	f.mu.Unlock()
+	if want := []string{"Starts", "Running", "Stopped"}; !slices.Equal(order, want) {
+		t.Errorf("call order = %v, want %v", order, want)
+	}
+	r.stop(t)
+}
+
+func TestRunStoppedAlsoRunning(t *testing.T) {
+	f := newFake()
+	f.running = []string{"a"}
+	f.stopped = []string{"a"}
+	f.pipe("a")
+	r := start(t, f)
+	time.Sleep(50 * time.Millisecond)
+	if n := f.calls("a"); n != 1 {
+		t.Errorf("Logs(a) calls = %d, want 1", n)
+	}
+	if m := f.maxOpen.Load(); m != 1 {
+		t.Errorf("maxOpen = %d, want 1", m)
+	}
+	r.stop(t)
+}
+
+func TestRunStoppedStartsDuringRead(t *testing.T) {
+	f := newFake()
+	f.stopped = []string{"s"}
+	p1, p2 := f.pipe("s"), f.pipe("s")
+	r := start(t, f)
+	p1.Write(stamped(t1, "one"))
+	p1.Write(stamped(t2, "two"))
+	waitUntil(t, func() bool { return f.calls("s") == 1 }, "first Logs call")
+	waitFor(t, r.out, "two\n")
+	f.starts <- "s"
+	p1.Close()
+	waitUntil(t, func() bool { return f.calls("s") == 2 }, "second Logs call")
+	if got := f.sinceOf("s", 1); !got.Equal(mustParse(t, t2)) {
+		t.Errorf("second since = %v, want %s", got, t2)
+	}
+	go func() {
+		p2.Write(stamped(t1, "one"))
+		p2.Write(stamped(t2, "two"))
+		p2.Write(stamped(t3, "three"))
+		p2.Close()
+	}()
+	waitFor(t, r.out, line(t3, "name-s", "three"))
+	out := r.out.String()
+	for _, w := range []string{"one\n", "two\n", "three\n"} {
+		if n := strings.Count(out, w); n != 1 {
+			t.Errorf("%q printed %d times in %q", w, n, out)
+		}
+	}
+	r.stop(t)
+}
+
+func TestRunStoppedStartsLater(t *testing.T) {
+	f := newFake()
+	f.stopped = []string{"s"}
+	p1, p2 := f.pipe("s"), f.pipe("s")
+	r := start(t, f)
+	p1.Write(stamped(t1, "one"))
+	p1.Write(stamped(t2, "two"))
+	p1.Close()
+	waitFor(t, r.out, "container \"name-s\" stopped\n")
+	f.starts <- "s"
+	waitUntil(t, func() bool { return f.calls("s") == 2 }, "second Logs call")
+	if got := f.sinceOf("s", 1); !got.Equal(mustParse(t, t2)) {
+		t.Errorf("second since = %v, want %s", got, t2)
+	}
+	go func() {
+		p2.Write(stamped(t1, "one"))
+		p2.Write(stamped(t2, "two"))
+		p2.Write(stamped(t3, "three"))
+	}()
+	waitFor(t, r.out, line(t3, "name-s", "three"))
+	out := r.out.String()
+	for _, w := range []string{"one\n", "two\n", "three\n"} {
+		if n := strings.Count(out, w); n != 1 {
+			t.Errorf("%q printed %d times in %q", w, n, out)
+		}
+	}
+	r.stop(t)
+}
+
+func TestRunStoppedListError(t *testing.T) {
+	f := newFake()
+	f.running = []string{"a"}
+	f.stopErr = errors.New("boom")
+	f.pipe("a")
+	r := start(t, f)
+	select {
+	case err := <-r.done:
+		if err == nil || !strings.Contains(err.Error(), "listing stopped containers") {
+			t.Fatalf("Run error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Run did not return")
+	}
+	f.mu.Lock()
+	ctx := f.startsCtx
+	f.mu.Unlock()
+	if ctx.Err() == nil {
+		t.Error("the events context was not cancelled")
+	}
+	if n := f.calls("a"); n != 0 {
+		t.Errorf("Logs(a) calls = %d, want 0", n)
+	}
+}
+
+func TestRunStoppedReadError(t *testing.T) {
+	f := newFake()
+	f.stopped = []string{"s"}
+	p := f.pipe("s")
+	r := startWith(t, f, fixedWait(time.Millisecond))
+	p.CloseWithError(errors.New("read failed"))
+	waitUntil(t, func() bool { return strings.Contains(r.errOut.String(), "(trying again)") }, "error line")
+	time.Sleep(100 * time.Millisecond)
+	if n := strings.Count(r.errOut.String(), `agent: container "s": `); n != 1 {
+		t.Errorf("%d error lines in %q", n, r.errOut.String())
+	}
+	if n := f.calls("s"); n != 1 {
+		t.Errorf("Logs(s) calls = %d, want 1", n)
+	}
+	r.notReturned(t)
 	r.stop(t)
 }
