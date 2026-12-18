@@ -97,11 +97,6 @@ type Resumer interface {
 	ResumeFrom(ctx context.Context, info logline.ContainerInfo) (time.Time, error)
 }
 
-// resumeMargin is how long before the answer a container is read from, so that
-// lines stamped exactly at it, and lines slightly out of time order, are read
-// again. The hub skips them as repeats (ADR 0035).
-const resumeMargin = time.Second
-
 // RunFrom is Run, except that a container this run has not read yet is opened
 // at the time res answers minus one second, and from the start when it answers
 // the zero time. Reopens use the saved position and do not ask again. A start
@@ -182,9 +177,7 @@ func runFrom(ctx context.Context, src Source, sink logline.Sink, res Resumer, ou
 						fin <- f
 						return
 					}
-					if !t.IsZero() {
-						pos = follow.Position{Time: t.Add(-resumeMargin)}
-					}
+					pos = follow.ResumePosition(t)
 				}
 				f.pos, f.err = follow.Stream(runCtx, src, id, info, pos, sink)
 			}

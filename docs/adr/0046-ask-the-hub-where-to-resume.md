@@ -1,6 +1,6 @@
 # 0046. Ask the hub for a container's newest stored time, and resume reading one second before it
 
-- Status: accepted
+- Status: superseded by 0053
 - Date: 2026-12-18
 
 ## Context

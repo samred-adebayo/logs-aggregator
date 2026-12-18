@@ -58,7 +58,7 @@ func (h hostSink) Send(l logline.Line) error {
 	return h.next.Send(l)
 }
 
-// hubResumer asks the hub where to resume reading a container (ADR 0046).
+// hubResumer asks the hub where to resume reading a container (ADR 0053).
 type hubResumer struct {
 	c    *hub.Client
 	host string
@@ -220,7 +220,13 @@ func run(ctx context.Context, args []string, src source, stdout, stderr io.Write
 	} else if fs.NArg() == 0 {
 		err = watch.Run(runCtx, src, sink, stdout, stderr)
 	} else {
-		err = follow.Follow(runCtx, src, fs.Arg(0), sink, stdout)
+		// An untyped nil without a hub: a nil hubResumer inside the interface
+		// would not compare equal to nil.
+		var res follow.Resumer
+		if client != nil {
+			res = hubResumer{client, host}
+		}
+		err = follow.FollowFrom(runCtx, src, fs.Arg(0), res, sink, stdout)
 	}
 
 	if client != nil {

@@ -34,11 +34,52 @@ type Position struct {
 // and service. It returns nil when the stream ends (after writing a stopped
 // message to out) or when ctx is cancelled (writing nothing more).
 func Follow(ctx context.Context, src LogSource, container string, sink logline.Sink, out io.Writer) error {
+	return FollowFrom(ctx, src, container, nil, sink, out)
+}
+
+// Resumer says where to start reading a container (ADR 0053).
+type Resumer interface {
+	// ResumeFrom returns the Docker time of the newest line already stored for
+	// the container, or the zero time when there is none. It may wait.
+	ResumeFrom(ctx context.Context, info logline.ContainerInfo) (time.Time, error)
+}
+
+// ResumeMargin is how long before the answer a container is read from, so that
+// lines stamped exactly at it, and lines slightly out of time order, are read
+// again. The hub skips them as repeats (ADR 0035).
+const ResumeMargin = time.Second
+
+// ResumePosition is where to start reading a container whose newest stored
+// line has the time answer: ResumeMargin before it, or the start when answer
+// is the zero time.
+func ResumePosition(answer time.Time) Position {
+	if answer.IsZero() {
+		return Position{}
+	}
+	return Position{Time: answer.Add(-ResumeMargin)}
+}
+
+// FollowFrom is Follow, except that after inspecting the container it asks res
+// once where to resume, and reads from ResumePosition of the answer. A nil res
+// reads from the start. If the question fails it returns the error without
+// reading, or nil when ctx is done.
+func FollowFrom(ctx context.Context, src LogSource, container string, res Resumer, sink logline.Sink, out io.Writer) error {
 	info, err := src.Inspect(ctx, container)
 	if err != nil {
 		return fmt.Errorf("container %q: %w", container, err)
 	}
-	if _, err := Stream(ctx, src, container, info, Position{}, sink); err != nil {
+	var from Position
+	if res != nil {
+		t, err := res.ResumeFrom(ctx, info)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return fmt.Errorf("container %q: asking the hub where to resume: %w", container, err)
+		}
+		from = ResumePosition(t)
+	}
+	if _, err := Stream(ctx, src, container, info, from, sink); err != nil {
 		return err
 	}
 	if ctx.Err() != nil {
