@@ -1,7 +1,8 @@
 // Package store keeps log lines, join tokens and enrolled agents in one SQLite
 // file (ADR 0008, ADR 0036). It is the only importer of the SQLite driver. Send
 // is safe from several goroutines. Latest says where an agent can resume
-// reading a container (ADR 0046).
+// reading a container (ADR 0046). Used and DeleteOldest keep the file under a
+// size by deleting the lines stored first (ADR 0043).
 package store
 
 import (
@@ -626,4 +627,56 @@ func (s *Store) DeleteBefore(ctx context.Context, cutoff time.Time) (int64, erro
 		}
 	}
 	return total, nil
+}
+
+// trimSQL removes the lines stored first, whatever their container or time.
+// NOT INDEXED keeps the planner off the covering index, so the inner SELECT
+// reads the table in rowid order and stops at the limit (see TestTrimPlan).
+const trimSQL = `DELETE FROM lines WHERE id IN (
+SELECT id FROM lines NOT INDEXED ORDER BY id LIMIT ?)`
+
+// Used returns the bytes of the store file that hold data: SQLite's pages
+// minus its free pages, times the page size (ADR 0043). The -wal file is not
+// counted, and the file itself never shrinks below what it once reached.
+func (s *Store) Used(ctx context.Context) (int64, error) {
+	var n int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT ((SELECT page_count FROM pragma_page_count) - (SELECT freelist_count FROM pragma_freelist_count)) * (SELECT page_size FROM pragma_page_size)`).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("store %s: %w", s.path, err)
+	}
+	return n, nil
+}
+
+// DeleteOldest deletes the lines stored first, deleteBatch at a time, until
+// Used is at most max or no line is left, and returns how many it deleted,
+// counting the ones already gone if it returns an error. max below 1 is an
+// error. Each statement runs on its own, so Send and Append run between
+// batches (ADR 0043).
+func (s *Store) DeleteOldest(ctx context.Context, max int64) (int64, error) {
+	if max < 1 {
+		return 0, fmt.Errorf("store %s: size limit %d is below 1", s.path, max)
+	}
+	var total int64
+	for {
+		used, err := s.Used(ctx)
+		if err != nil {
+			return total, err
+		}
+		if used <= max {
+			return total, nil
+		}
+		res, err := s.db.ExecContext(ctx, trimSQL, deleteBatch)
+		if err != nil {
+			return total, fmt.Errorf("store %s: %w", s.path, err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return total, fmt.Errorf("store %s: %w", s.path, err)
+		}
+		if n == 0 {
+			return total, nil
+		}
+		total += n
+	}
 }
