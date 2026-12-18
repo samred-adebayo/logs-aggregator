@@ -22,6 +22,7 @@ const (
 	Hub_Push_FullMethodName    = "/logsaggregator.v1.Hub/Push"
 	Hub_Deliver_FullMethodName = "/logsaggregator.v1.Hub/Deliver"
 	Hub_Enroll_FullMethodName  = "/logsaggregator.v1.Hub/Enroll"
+	Hub_Resume_FullMethodName  = "/logsaggregator.v1.Hub/Resume"
 )
 
 // HubClient is the client API for Hub service.
@@ -36,6 +37,10 @@ type HubClient interface {
 	Deliver(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[Line, Ack], error)
 	// Enroll swaps a one-time join token for an agent key. A hub without TLS refuses it.
 	Enroll(ctx context.Context, in *EnrollRequest, opts ...grpc.CallOption) (*EnrollReply, error)
+	// Resume says the time of the newest line the hub holds of one container, so
+	// an agent can start reading there. Over TLS the host is the enrolled one. An
+	// unset time means "read from the start".
+	Resume(ctx context.Context, in *ResumeRequest, opts ...grpc.CallOption) (*ResumeReply, error)
 }
 
 type hubClient struct {
@@ -82,6 +87,16 @@ func (c *hubClient) Enroll(ctx context.Context, in *EnrollRequest, opts ...grpc.
 	return out, nil
 }
 
+func (c *hubClient) Resume(ctx context.Context, in *ResumeRequest, opts ...grpc.CallOption) (*ResumeReply, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ResumeReply)
+	err := c.cc.Invoke(ctx, Hub_Resume_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // HubServer is the server API for Hub service.
 // All implementations must embed UnimplementedHubServer
 // for forward compatibility.
@@ -94,6 +109,10 @@ type HubServer interface {
 	Deliver(grpc.BidiStreamingServer[Line, Ack]) error
 	// Enroll swaps a one-time join token for an agent key. A hub without TLS refuses it.
 	Enroll(context.Context, *EnrollRequest) (*EnrollReply, error)
+	// Resume says the time of the newest line the hub holds of one container, so
+	// an agent can start reading there. Over TLS the host is the enrolled one. An
+	// unset time means "read from the start".
+	Resume(context.Context, *ResumeRequest) (*ResumeReply, error)
 	mustEmbedUnimplementedHubServer()
 }
 
@@ -112,6 +131,9 @@ func (UnimplementedHubServer) Deliver(grpc.BidiStreamingServer[Line, Ack]) error
 }
 func (UnimplementedHubServer) Enroll(context.Context, *EnrollRequest) (*EnrollReply, error) {
 	return nil, status.Error(codes.Unimplemented, "method Enroll not implemented")
+}
+func (UnimplementedHubServer) Resume(context.Context, *ResumeRequest) (*ResumeReply, error) {
+	return nil, status.Error(codes.Unimplemented, "method Resume not implemented")
 }
 func (UnimplementedHubServer) mustEmbedUnimplementedHubServer() {}
 func (UnimplementedHubServer) testEmbeddedByValue()             {}
@@ -166,6 +188,24 @@ func _Hub_Enroll_Handler(srv interface{}, ctx context.Context, dec func(interfac
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Hub_Resume_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ResumeRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(HubServer).Resume(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Hub_Resume_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(HubServer).Resume(ctx, req.(*ResumeRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Hub_ServiceDesc is the grpc.ServiceDesc for Hub service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -176,6 +216,10 @@ var Hub_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Enroll",
 			Handler:    _Hub_Enroll_Handler,
+		},
+		{
+			MethodName: "Resume",
+			Handler:    _Hub_Resume_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

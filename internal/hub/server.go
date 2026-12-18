@@ -18,6 +18,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/samred-adebayo/logs-aggregator/internal/enroll"
 	"github.com/samred-adebayo/logs-aggregator/internal/logline"
@@ -35,14 +36,23 @@ type Agents interface {
 	AgentHost(ctx context.Context, keyHash []byte) (string, error)
 }
 
-// Server receives the lines agents push and hands them to a sink. With agents
-// set (the TLS link), it also checks each agent's key and enrols new agents.
+// Positions is what the hub asks of its store to answer Resume (ADR 0046).
+type Positions interface {
+	// Latest returns the time of the newest line of container on host, but only
+	// when that line has containerID.
+	Latest(ctx context.Context, host, container, containerID string) (time.Time, bool, error)
+}
+
+// Server receives the lines agents push and hands them to a sink, and says
+// where an agent can resume reading a container (Resume). With agents set (the
+// TLS link), it also checks each agent's key and enrols new agents.
 type Server struct {
 	logsv1.UnimplementedHubServer
-	sink     logline.Sink
-	errOut   io.Writer
-	agents   Agents
-	stopping atomic.Bool
+	sink      logline.Sink
+	errOut    io.Writer
+	agents    Agents
+	positions Positions
+	stopping  atomic.Bool
 }
 
 // bearerKey returns the agent key from the authorization metadata, or "" when
@@ -117,6 +127,39 @@ func (s *Server) authenticate(ctx context.Context) (string, error) {
 		return "", s.refuse(ctx, codes.Unauthenticated, err)
 	}
 	return "", s.internal(ctx, err)
+}
+
+// Resume says the time of the newest line the hub holds of one container, when
+// that line has the container ID asked for. Over TLS it checks the agent's key
+// first and uses the enrolled host, never the request's. An unset time means
+// "read from the start".
+func (s *Server) Resume(ctx context.Context, req *logsv1.ResumeRequest) (*logsv1.ResumeReply, error) {
+	host := req.GetHost()
+	if s.agents != nil {
+		h, err := s.authenticate(ctx)
+		if err != nil {
+			return nil, err
+		}
+		host = h
+	}
+	if s.positions == nil {
+		return nil, status.Error(codes.Unimplemented, "this hub cannot say where to resume")
+	}
+	if req.GetContainer() == "" || req.GetContainerId() == "" {
+		return &logsv1.ResumeReply{}, nil
+	}
+	t, ok, err := s.positions.Latest(ctx, host, req.GetContainer(), req.GetContainerId())
+	if err != nil {
+		if s.stopping.Load() || ctx.Err() != nil {
+			return nil, status.Error(codes.Unavailable, "hub is stopping")
+		}
+		fmt.Fprintf(s.errOut, "hub: resume: %v\n", err)
+		return nil, status.Error(codes.Internal, "internal error")
+	}
+	if !ok {
+		return &logsv1.ResumeReply{}, nil
+	}
+	return &logsv1.ResumeReply{Time: timestamppb.New(t)}, nil
 }
 
 // Push receives one agent's lines until it ends its stream. It is for agents
@@ -251,14 +294,16 @@ func (s *Server) Deliver(stream logsv1.Hub_DeliverServer) error {
 // sink and writing stream problems to errOut. It stops open agent streams
 // at once instead of waiting for them. It returns nil after a cancel.
 func Serve(ctx context.Context, lis net.Listener, sink logline.Sink, errOut io.Writer) error {
-	return serve(ctx, lis, &Server{sink: sink, errOut: errOut})
+	p, _ := sink.(Positions)
+	return serve(ctx, lis, &Server{sink: sink, errOut: errOut, positions: p})
 }
 
 // ServeTLS is Serve over TLS 1.3 with the hub's certificate. Every Push and
 // Deliver needs the key of an agent that agents knows, and Enroll gives keys out.
 func ServeTLS(ctx context.Context, lis net.Listener, cert tls.Certificate, agents Agents, sink logline.Sink, errOut io.Writer) error {
 	creds := credentials.NewTLS(&tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13})
-	return serve(ctx, lis, &Server{sink: sink, errOut: errOut, agents: agents}, grpc.Creds(creds))
+	p, _ := sink.(Positions)
+	return serve(ctx, lis, &Server{sink: sink, errOut: errOut, agents: agents, positions: p}, grpc.Creds(creds))
 }
 
 func serve(ctx context.Context, lis net.Listener, s *Server, opts ...grpc.ServerOption) error {

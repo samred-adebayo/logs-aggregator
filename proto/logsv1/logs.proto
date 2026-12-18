@@ -65,6 +65,24 @@ message EnrollReply {
   string agent_key = 1;
 }
 
+// ResumeRequest asks where the hub holds the newest line of one container.
+message ResumeRequest {
+  // container is the container's name.
+  string container = 1;
+  // container_id is the container's full ID. The answer only counts lines of this ID.
+  string container_id = 2;
+  // host is the name of the machine the container runs on. Over TLS the hub
+  // ignores it and uses the enrolled host.
+  string host = 3;
+}
+
+// ResumeReply carries the time of the newest line the hub holds.
+message ResumeReply {
+  // time is the newest stored time of the container. Unset means the hub has no
+  // answer, and the agent reads from the start.
+  google.protobuf.Timestamp time = 1;
+}
+
 service Hub {
   // Push receives the lines of one agent, in order, on one long-lived stream.
   // It is for agents that do not ask for acknowledgements, and says nothing about what was stored.
@@ -74,4 +92,8 @@ service Hub {
   rpc Deliver(stream Line) returns (stream Ack);
   // Enroll swaps a one-time join token for an agent key. A hub without TLS refuses it.
   rpc Enroll(EnrollRequest) returns (EnrollReply);
+  // Resume says the time of the newest line the hub holds of one container, so
+  // an agent can start reading there. Over TLS the host is the enrolled one. An
+  // unset time means "read from the start".
+  rpc Resume(ResumeRequest) returns (ResumeReply);
 }

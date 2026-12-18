@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/samred-adebayo/logs-aggregator/internal/dockerlogs"
 	"github.com/samred-adebayo/logs-aggregator/internal/enroll"
@@ -55,6 +56,16 @@ type hostSink struct {
 func (h hostSink) Send(l logline.Line) error {
 	l.Host = h.host
 	return h.next.Send(l)
+}
+
+// hubResumer asks the hub where to resume reading a container (ADR 0046).
+type hubResumer struct {
+	c    *hub.Client
+	host string
+}
+
+func (r hubResumer) ResumeFrom(ctx context.Context, info logline.ContainerInfo) (time.Time, error) {
+	return r.c.Resume(ctx, r.host, info.Name, info.ID)
 }
 
 // tokenEnv is the environment variable that can hold a join token.
@@ -204,7 +215,9 @@ func run(ctx context.Context, args []string, src source, stdout, stderr io.Write
 	sink = hostSink{host: host, next: sink}
 
 	var err error
-	if fs.NArg() == 0 {
+	if fs.NArg() == 0 && client != nil {
+		err = watch.RunFrom(runCtx, src, sink, hubResumer{client, host}, stdout, stderr)
+	} else if fs.NArg() == 0 {
 		err = watch.Run(runCtx, src, sink, stdout, stderr)
 	} else {
 		err = follow.Follow(runCtx, src, fs.Arg(0), sink, stdout)

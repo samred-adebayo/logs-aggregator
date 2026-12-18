@@ -134,6 +134,12 @@ type Client struct {
 	closed    bool
 	refused   error // set after onRefused returned; the link has ended
 	connected bool  // the opening ack of the current try has arrived
+	// conn is the connection of the current try, set with connected, and
+	// connGen counts the tries that reached that point. Resume uses them.
+	conn    *grpc.ClientConn
+	connGen uint64
+	// resumeNoted is set once the "cannot say where to resume" message is written.
+	resumeNoted bool
 	// Position in the current try's stream. connSent lines of it have been
 	// handed to the stream and connAcked of them confirmed, so lines[0] is
 	// line number connAcked of the stream.
@@ -280,6 +286,84 @@ func (c *Client) Drain(ctx context.Context) error {
 	return nil
 }
 
+// Resume asks the hub for the time of the newest line it holds of the
+// container with this name and ID on host (ADR 0046). The zero time means the
+// hub has no answer, and the container is to be read from the start. It waits
+// while the hub is away, and a call cut by a lost connection is asked again on
+// the next one; that never turns into a zero time. A hub that cannot answer
+// (an older hub, a store error) also gives the zero time, with one message per
+// client. It returns an error only when ctx is done, the client is closed, or
+// the hub refused the agent, whose reason it then returns.
+func (c *Client) Resume(ctx context.Context, host, container, containerID string) (time.Time, error) {
+	stop := context.AfterFunc(ctx, c.wake)
+	defer stop()
+	var tried uint64
+	for {
+		c.mu.Lock()
+		var conn *grpc.ClientConn
+		var gen uint64
+		for {
+			if c.refused != nil {
+				err := c.refused
+				c.mu.Unlock()
+				return time.Time{}, err
+			}
+			if err := ctx.Err(); err != nil {
+				c.mu.Unlock()
+				return time.Time{}, err
+			}
+			if c.closed {
+				c.mu.Unlock()
+				return time.Time{}, errors.New("hub client is closed")
+			}
+			if err := c.ctx.Err(); err != nil {
+				c.mu.Unlock()
+				return time.Time{}, err
+			}
+			if c.conn != nil && c.connGen > tried {
+				conn, gen = c.conn, c.connGen
+				break
+			}
+			select {
+			case <-c.linkDone:
+				c.mu.Unlock()
+				return time.Time{}, errors.New("hub client is closed")
+			default:
+			}
+			c.cond.Wait()
+		}
+		c.mu.Unlock()
+
+		cctx, cancel := context.WithTimeout(ctx, openTimeout)
+		reply, err := logsv1.NewHubClient(conn).Resume(cctx, &logsv1.ResumeRequest{Container: container, ContainerId: containerID, Host: host})
+		cancel()
+		if err == nil {
+			if reply.GetTime() == nil {
+				return time.Time{}, nil
+			}
+			return reply.GetTime().AsTime(), nil
+		}
+		if err := ctx.Err(); err != nil {
+			return time.Time{}, err
+		}
+		switch status.Code(err) {
+		case codes.Unavailable, codes.Canceled, codes.DeadlineExceeded:
+			// The connection went away, or the hub did not answer in time:
+			// ask again on a newer connection, never on this one.
+			tried = gen
+			continue
+		}
+		c.mu.Lock()
+		first := !c.resumeNoted
+		c.resumeNoted = true
+		c.mu.Unlock()
+		if first {
+			c.say("hub at %s cannot say where to resume (%s); reading containers from the start", c.addr, status.Code(err))
+		}
+		return time.Time{}, nil
+	}
+}
+
 // Close ends the link and releases everything. If the hub is connected it
 // first waits up to 500 ms for it to confirm the kept lines; if not, it
 // returns at once. Lines still kept are dropped.
@@ -315,7 +399,10 @@ func (c *Client) say(format string, args ...any) {
 
 // link is the goroutine that owns the connection.
 func (c *Client) link() {
-	defer close(c.linkDone)
+	defer func() {
+		close(c.linkDone)
+		c.wake() // a waiting Resume sees the link has ended
+	}()
 	for c.linkCtx.Err() == nil {
 		c.mu.Lock()
 		done := c.closed && len(c.lines) == 0
@@ -326,6 +413,7 @@ func (c *Client) link() {
 		res := c.attempt(c.linkCtx)
 		c.mu.Lock()
 		c.connected = false
+		c.conn = nil
 		c.mu.Unlock()
 		if c.linkCtx.Err() != nil {
 			return
@@ -462,6 +550,8 @@ func (c *Client) attempt(ctx context.Context) result {
 	c.mu.Lock()
 	c.connSent, c.connAcked = 0, 0
 	c.connected = true
+	c.conn = conn
+	c.connGen++
 	empty := len(c.lines) == 0
 	c.cond.Broadcast()
 	c.mu.Unlock()

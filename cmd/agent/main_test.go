@@ -966,6 +966,11 @@ func TestNoSecretsInOutput(t *testing.T) {
 		t.Errorf("revoked agent: code = %d", code)
 	}
 	all = append(all, ro.out.String(), ro.errb.String())
+	// The hub's sink has no Latest, so the agent said once that it reads from
+	// the start. That message is among the texts checked below.
+	if n := strings.Count(ro.errb.String(), "cannot say where to resume (Unimplemented)"); n != 1 {
+		t.Errorf("the agent wrote the resume fallback message %d times: %q", n, ro.errb.String())
+	}
 
 	// A wrong certificate with a saved key.
 	badfp := enroll.Credential{Key: credo.Key, Fingerprint: strings.Repeat("cd", 32), Host: "outage-host"}
@@ -1108,10 +1113,15 @@ type histSource struct {
 	names  map[string]string // container id -> name; default "web"
 	ids    []string          // running at start
 	starts chan string
+	// sinces records the since time of each Logs call, per container. With
+	// honourSince set, a call with a non-zero since starts at the first line
+	// stamped at or after it, as Docker does.
+	sinces      map[string][]time.Time
+	honourSince bool
 }
 
 func newHist(ids ...string) *histSource {
-	h := &histSource{logs: map[string]*dlog{}, names: map[string]string{}, ids: ids, starts: make(chan string, 8)}
+	h := &histSource{logs: map[string]*dlog{}, names: map[string]string{}, ids: ids, starts: make(chan string, 8), sinces: map[string][]time.Time{}}
 	for _, id := range ids {
 		h.logs[id] = newDlog()
 	}
@@ -1152,8 +1162,42 @@ func (h *histSource) Inspect(_ context.Context, id string) (logline.ContainerInf
 
 func (h *histSource) DaemonName(context.Context) (string, error) { return "docker-host", nil }
 
-func (h *histSource) Logs(_ context.Context, id string, _ time.Time) (io.ReadCloser, error) {
-	return &dreader{l: h.log(id)}, nil
+func (h *histSource) Logs(_ context.Context, id string, since time.Time) (io.ReadCloser, error) {
+	h.mu.Lock()
+	h.sinces[id] = append(h.sinces[id], since)
+	honour := h.honourSince
+	h.mu.Unlock()
+	l := h.log(id)
+	r := &dreader{l: l}
+	if honour && !since.IsZero() {
+		r.off = l.offsetFrom(since)
+	}
+	return r, nil
+}
+
+// sincesOf returns the since time of each Logs call for id so far.
+func (h *histSource) sincesOf(id string) []time.Time {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]time.Time(nil), h.sinces[id]...)
+}
+
+// offsetFrom returns the offset of the first frame stamped at or after since,
+// or the end of the log when there is none. Frames are in time order.
+func (l *dlog) offsetFrom(since time.Time) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for off := 0; off+8 <= len(l.data); {
+		n := int(binary.BigEndian.Uint32(l.data[off+4 : off+8]))
+		payload := string(l.data[off+8 : min(off+8+n, len(l.data))])
+		if stamp, _, ok := strings.Cut(payload, " "); ok {
+			if t, err := time.Parse(time.RFC3339Nano, stamp); err == nil && !t.Before(since) {
+				return off
+			}
+		}
+		off += 8 + n
+	}
+	return len(l.data)
 }
 
 func stamp(i int) string {
@@ -1585,4 +1629,111 @@ func TestAgentRestart(t *testing.T) {
 			t.Errorf("the store holds %d lines, want %d: %q", n, want, textsOf(h.all(t)))
 		}
 	})
+}
+
+// ---- Resuming after an agent restart (ADR 0046) ----
+
+// secStamp is the time of line i of a log whose lines are a second apart.
+func secStamp(i int) time.Time { return time.Date(2026, 12, 18, 14, 0, i, 0, time.UTC) }
+
+// sline is line i of such a log: "msg i", i seconds past 14:00:00.
+func sline(i int) []byte {
+	return frame(1, fmt.Sprintf("%s msg %d\n", secStamp(i).Format("2006-01-02T15:04:05.000000000Z"), i))
+}
+
+// newSecHist is a Docker with container c1 holding lines from to to-1, one
+// second apart, that honours since.
+func newSecHist(id string, from, to int) *histSource {
+	src := newHist(id)
+	src.honourSince = true
+	for i := from; i < to; i++ {
+		src.log(id).write(sline(i))
+	}
+	return src
+}
+
+// countsPerID returns how many stored lines each container ID has.
+func countsPerID(ls []logline.Line) map[string]int {
+	m := map[string]int{}
+	for _, l := range ls {
+		m[l.ContainerID]++
+	}
+	return m
+}
+
+// restartTwice runs the agent against src until the store holds n lines, stops
+// it, adds more lines, and runs it again until it holds n+more. It returns the
+// since times of the container's Logs calls.
+func restartTwice(t *testing.T, src *histSource, count func() int, args ...string) []time.Time {
+	t.Helper()
+	r := startRun(t, src, args...)
+	waitLong(t, "the first lines to be stored", func() bool { return count() == 10 })
+	if code := r.stop(t); code != 0 {
+		t.Fatalf("first run: code = %d, stderr = %q", code, r.errb.String())
+	}
+	for i := 10; i < 15; i++ {
+		src.log("c1").write(sline(i))
+	}
+	r2 := startRun(t, src, args...)
+	waitLong(t, "the new lines to be stored", func() bool { return count() >= 15 })
+	if code := r2.stop(t); code != 0 {
+		t.Fatalf("second run: code = %d, stderr = %q", code, r2.errb.String())
+	}
+	return src.sincesOf("c1")
+}
+
+func TestAgentRestartResumes(t *testing.T) {
+	h := newPlainHub(t)
+	src := newSecHist("c1", 0, 10)
+	sinces := restartTwice(t, src, func() int { return len(h.all(t)) }, "-hub", h.addr, "-host", "vps-1")
+	if len(sinces) != 2 || !sinces[0].IsZero() || !sinces[1].Equal(secStamp(9).Add(-time.Second)) {
+		t.Errorf("since times = %v, want zero then %v", sinces, secStamp(9).Add(-time.Second))
+	}
+	if got := textsOf(h.all(t)); !reflect.DeepEqual(got, texts(0, 15)) {
+		t.Errorf("stored %q, want msg 0..14 once each, in order", got)
+	}
+}
+
+func TestAgentRestartResumesTLS(t *testing.T) {
+	h := startTLSStoreHub(t, t.TempDir())
+	kf := enrolledAgent(t, h, "vps-1")
+	src := newSecHist("c1", 0, 10)
+	sinces := restartTwice(t, src, func() int { return len(h.all(t)) }, "-hub", h.addr, "-key-file", kf)
+	if len(sinces) != 2 || !sinces[0].IsZero() || !sinces[1].Equal(secStamp(9).Add(-time.Second)) {
+		t.Errorf("since times = %v, want zero then %v", sinces, secStamp(9).Add(-time.Second))
+	}
+	got := h.all(t)
+	if !reflect.DeepEqual(textsOf(got), texts(0, 15)) {
+		t.Errorf("stored %q, want msg 0..14 once each, in order", textsOf(got))
+	}
+	for _, l := range got {
+		if l.Host != "vps-1" {
+			t.Errorf("line %q has host %q, want the enrolled vps-1", l.Text, l.Host)
+		}
+	}
+}
+
+func TestAgentRestartRecreated(t *testing.T) {
+	h := newPlainHub(t)
+	old := newSecHist("old", 0, 5)
+	r := startRun(t, old, "-hub", h.addr, "-host", "vps-1")
+	waitLong(t, "the old lines to be stored", func() bool { return len(h.all(t)) == 5 })
+	if code := r.stop(t); code != 0 {
+		t.Fatalf("first run: code = %d", code)
+	}
+	// While the agent was down the container was re-created under the same
+	// name. Its first line has the time and text of the old container's last.
+	fresh := newSecHist("fresh", 4, 7)
+	r2 := startRun(t, fresh, "-hub", h.addr, "-host", "vps-1")
+	waitLong(t, "all lines of both containers to be stored", func() bool { return len(h.all(t)) >= 8 })
+	if code := r2.stop(t); code != 0 {
+		t.Fatalf("second run: code = %d, stderr = %q", code, r2.errb.String())
+	}
+	if s := fresh.sincesOf("fresh"); len(s) != 1 || !s[0].IsZero() {
+		t.Errorf("since times of the new container = %v, want one zero", s)
+	}
+	got := h.all(t)
+	if per := countsPerID(got); len(got) != 8 || per["id-old"] != 5 || per["id-fresh"] != 3 {
+		t.Errorf("stored %d lines, per container ID %v; want 5 and 3", len(got), per)
+	}
 }
