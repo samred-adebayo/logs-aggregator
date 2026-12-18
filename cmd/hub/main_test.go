@@ -52,6 +52,16 @@ func TestParseFlags(t *testing.T) {
 	if _, err = parseFlags([]string{"extra"}, io.Discard); err == nil {
 		t.Error("extra arg: no error")
 	}
+	if c, err = parseFlags(nil, io.Discard); err != nil || c.maxSize != 0 {
+		t.Errorf("default maxSize = %d, %v", c.maxSize, err)
+	}
+	if c, err = parseFlags([]string{"-max-size", "5GiB"}, io.Discard); err != nil || c.maxSize != 5<<30 {
+		t.Errorf("-max-size 5GiB = %d, %v", c.maxSize, err)
+	}
+	var sizeErr safeBuf
+	if _, err = parseFlags([]string{"-max-size", "63MiB"}, &sizeErr); err == nil || !strings.Contains(sizeErr.String(), "-max-size") || !strings.Contains(sizeErr.String(), "usage:") {
+		t.Errorf("bad max-size: err = %v, stderr = %q", err, sizeErr.String())
+	}
 	var errb safeBuf
 	if _, err = parseFlags([]string{"-retention", "59m"}, &errb); err == nil || !strings.Contains(errb.String(), "-retention") || !strings.Contains(errb.String(), "usage:") {
 		t.Errorf("bad retention: err = %v, stderr = %q", err, errb.String())
@@ -555,7 +565,7 @@ func TestCleanUsesClock(t *testing.T) {
 	var errb safeBuf
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { defer close(done); clean(ctx, st, 24*time.Hour, tick, now, &errb) }()
+	go func() { defer close(done); clean(ctx, st, 24*time.Hour, tick, 0, nil, now, &errb) }()
 	waitText := func(want ...string) {
 		t.Helper()
 		var got []string
@@ -600,7 +610,7 @@ func TestCleanMessages(t *testing.T) {
 		tick := make(chan time.Time)
 		c, cancel := context.WithCancel(ctx)
 		done := make(chan struct{})
-		go func() { defer close(done); clean(c, st, 24*time.Hour, tick, fixed, &errb) }()
+		go func() { defer close(done); clean(c, st, 24*time.Hour, tick, 0, nil, fixed, &errb) }()
 		tick <- time.Time{} // the first clean-up is over once the loop takes this
 		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline) && strings.Count(errb.String(), "\n") < wantLines; time.Sleep(time.Millisecond) {
 		}
@@ -647,7 +657,7 @@ func TestCleanMessages(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	var errb safeBuf
-	clean(ctx, st2, 24*time.Hour, make(chan time.Time), fixed, &errb)
+	clean(ctx, st2, 24*time.Hour, make(chan time.Time), 0, nil, fixed, &errb)
 	if errb.String() != "" {
 		t.Errorf("cancel: %q", errb.String())
 	}
@@ -879,4 +889,223 @@ func TestRevokeCommand(t *testing.T) {
 		t.Errorf("no store: code = %d", code)
 	}
 	stopHub(t, cancel, codes)
+}
+
+// ---- size limit (ADR 0043) ----
+
+func TestParseMaxSize(t *testing.T) {
+	good := map[string]int64{
+		"0": 0, "0MiB": 0, "0GiB": 0, "64MiB": 67108864, "512MiB": 512 << 20, "5GiB": 5368709120, "2147483647GiB": 2147483647 << 30,
+	}
+	for in, want := range good {
+		if got, err := parseMaxSize(in); err != nil || got != want {
+			t.Errorf("%q = %v, %v; want %v", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"", "5", "5GB", "5gib", "5 GiB", "-1GiB", "1.5GiB", "0x10MiB", "MiB", "63MiB", "2147483648GiB"} {
+		if got, err := parseMaxSize(in); err == nil {
+			t.Errorf("%q = %v, want an error", in, got)
+		}
+	}
+}
+
+func TestRunBadMaxSize(t *testing.T) {
+	db := tempDB(t)
+	var out, errb safeBuf
+	if code := run(context.Background(), []string{"-addr", "127.0.0.1:0", "-db", db, "-max-size", "5GB"}, &out, &errb); code != 2 {
+		t.Errorf("code = %d", code)
+	}
+	if _, err := os.Stat(db); !os.IsNotExist(err) {
+		t.Errorf("store file made: %v", err)
+	}
+	if !strings.Contains(errb.String(), "-max-size") {
+		t.Errorf("stderr = %q", errb.String())
+	}
+}
+
+// addTexts stores n lines of 200 bytes at ts.
+func addTexts(t *testing.T, st *store.Store, ts time.Time, n int) {
+	t.Helper()
+	text := strings.Repeat("t", 200)
+	for i := 0; i < n; i += 500 {
+		var b []logline.Line
+		for j := i; j < min(i+500, n); j++ {
+			b = append(b, logline.Line{Time: ts.Add(time.Duration(j)), Container: "web", Stream: logstream.Stdout, Text: text})
+		}
+		if err := st.Append(b...); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func openStore(t *testing.T) *store.Store {
+	t.Helper()
+	st, err := store.Open(tempDB(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	return st
+}
+
+func waitLinesIn(t *testing.T, b *safeBuf, n int) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline) && strings.Count(b.String(), "\n") < n; time.Sleep(time.Millisecond) {
+	}
+	if c := strings.Count(b.String(), "\n"); c != n {
+		t.Fatalf("stderr has %d lines, want %d: %q", c, n, b.String())
+	}
+}
+
+func TestCleanBySize(t *testing.T) {
+	fixed := func() time.Time { return time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC) }
+	ctx := context.Background()
+	st := openStore(t)
+	addTexts(t, st, fixed(), 3000)
+	u, err := st.Used(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limit := u - 1
+	want := fmt.Sprintf("hub: deleted 1000 lines to keep the store under %s\n", formatSize(limit))
+	var errb safeBuf
+	tick := make(chan time.Time)
+	c, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); clean(c, st, 0, nil, limit, tick, fixed, &errb) }()
+	tick <- time.Time{} // returns once the first pass is over
+	tick <- time.Time{} // returns once the pass for the first tick is over
+	if s := errb.String(); s != want {
+		t.Errorf("first pass: %q, want %q", s, want)
+	}
+	// more lines past the limit: one more message
+	addTexts(t, st, fixed().Add(time.Hour), 1500)
+	tick <- time.Time{}
+	waitLinesIn(t, &errb, 2)
+	if s := errb.String(); s != want+want {
+		t.Errorf("second: %q", s)
+	}
+	cancel()
+	<-done
+
+	// a store error: one line per check
+	st.Close()
+	var errb2 safeBuf
+	tick2 := make(chan time.Time)
+	c2, cancel2 := context.WithCancel(ctx)
+	done2 := make(chan struct{})
+	go func() { defer close(done2); clean(c2, st, 0, nil, limit, tick2, fixed, &errb2) }()
+	tick2 <- time.Time{}
+	waitLinesIn(t, &errb2, 2)
+	cancel2()
+	<-done2
+	if s := errb2.String(); strings.Count(s, "hub: clean-up: ") != 2 || strings.Contains(s, "deleted") {
+		t.Errorf("error: %q", s)
+	}
+
+	// a cancelled context: nothing
+	st3 := openStore(t)
+	addTexts(t, st3, fixed(), 3000)
+	cctx, ccancel := context.WithCancel(ctx)
+	ccancel()
+	var errb3 safeBuf
+	clean(cctx, st3, 0, nil, 1, make(chan time.Time), fixed, &errb3)
+	if errb3.String() != "" {
+		t.Errorf("cancel: %q", errb3.String())
+	}
+}
+
+func TestCleanAgeOff(t *testing.T) {
+	fixed := func() time.Time { return time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC) }
+	st := openStore(t)
+	if err := st.Append(old("x")); err != nil {
+		t.Fatal(err)
+	}
+	var errb safeBuf
+	tick := make(chan time.Time)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); clean(ctx, st, 0, nil, 1<<30, tick, fixed, &errb) }()
+	tick <- time.Time{}
+	tick <- time.Time{}
+	got, err := st.Last(context.Background(), "", "web", time.Time{}, 10)
+	if err != nil || len(got) != 1 {
+		t.Errorf("lines = %d, %v", len(got), err)
+	}
+	if errb.String() != "" {
+		t.Errorf("stderr = %q", errb.String())
+	}
+	cancel()
+	<-done
+}
+
+func TestCleanAgeThenSize(t *testing.T) {
+	fixed := func() time.Time { return time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC) }
+	ref := openStore(t)
+	addTexts(t, ref, fixed(), 3000)
+	u, err := ref.Used(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := openStore(t)
+	addTexts(t, st, time.Date(2001, 1, 1, 0, 0, 0, 0, time.UTC), 1200)
+	addTexts(t, st, fixed(), 3000)
+	var errb safeBuf
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); clean(ctx, st, 24*time.Hour, nil, u*9/10, nil, fixed, &errb) }()
+	waitLinesIn(t, &errb, 2)
+	cancel()
+	<-done
+	lines := strings.Split(strings.TrimSuffix(errb.String(), "\n"), "\n")
+	if !strings.HasPrefix(lines[0], "hub: deleted 1200 lines from before ") || !strings.HasPrefix(lines[1], "hub: deleted ") || !strings.Contains(lines[1], " lines to keep the store under ") {
+		t.Errorf("stderr = %q", errb.String())
+	}
+}
+
+func TestMaxSizeOn(t *testing.T) {
+	db := tempDB(t)
+	st, err := store.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pad := strings.Repeat("p", 65536-8)
+	now := time.Now()
+	const total = 1300
+	for i := 0; i < total; i += 100 {
+		var b []logline.Line
+		for j := i; j < i+100; j++ {
+			b = append(b, logline.Line{Time: now.Add(time.Duration(j) * time.Microsecond), Container: "web", Stream: logstream.Stdout, Text: fmt.Sprintf("%07d%s", j, pad)})
+		}
+		if err := st.Append(b...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var out, errb safeBuf
+	_, cancel, codes := startHub(t, db, &out, &errb, "-max-size", "64MiB")
+	const msg = "hub: deleted 1000 lines to keep the store under 64MiB"
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline) && !strings.Contains(errb.String(), msg); time.Sleep(10 * time.Millisecond) {
+	}
+	cancel()
+	if code := <-codes; code != 0 {
+		t.Fatalf("code = %d, stderr = %q", code, errb.String())
+	}
+	if !strings.Contains(errb.String(), msg) {
+		t.Fatalf("stderr = %q", errb.String())
+	}
+	st, err = store.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if u, err := st.Used(context.Background()); err != nil || u > 64<<20 {
+		t.Errorf("Used = %d, %v", u, err)
+	}
+	got, err := st.Last(context.Background(), "", "web", time.Time{}, 1)
+	if err != nil || len(got) != 1 || !strings.HasPrefix(got[0].Text, fmt.Sprintf("%07d", total-1)) {
+		t.Errorf("last = %v, %v", got, err)
+	}
 }

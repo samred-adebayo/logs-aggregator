@@ -1484,3 +1484,306 @@ func TestLatestReadsFewPages(t *testing.T) {
 		}
 	}
 }
+
+// ---- Size limit (ADR 0043) ----
+
+func TestUsed(t *testing.T) {
+	s, path := openTemp(t)
+	empty, err := s.Used(bg)
+	if err != nil || empty <= 0 {
+		t.Fatalf("new store Used = %d, %v", empty, err)
+	}
+	text := strings.Repeat("t", 200)
+	for i := 0; i < 20000; i += 500 {
+		var b []logline.Line
+		for j := i; j < i+500; j++ {
+			b = append(b, ln("h", "web", t0.Add(time.Duration(j)*time.Millisecond), text))
+		}
+		if err := s.Append(b...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	full, err := s.Used(bg)
+	if err != nil || full < empty+4000000 {
+		t.Fatalf("Used after 20000 lines = %d (new %d), %v", full, empty, err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.DeleteBefore(bg, t0.Add(time.Hour)); err != nil || n != 20000 {
+		t.Fatalf("deleted %d, %v", n, err)
+	}
+	after, err := s.Used(bg)
+	if err != nil || after > empty+16<<10 {
+		t.Errorf("Used after deleting everything = %d, new store %d, %v", after, empty, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Size() < before.Size() {
+		t.Errorf("file shrank from %d to %d", before.Size(), fi.Size())
+	}
+}
+
+// appendTexts stores n lines of one pair at start+i, each with text prefix+i.
+func appendTexts(t *testing.T, s *Store, host, c string, start time.Time, prefix string, n int) {
+	t.Helper()
+	text := strings.Repeat("t", 200)
+	for i := 0; i < n; i += 500 {
+		var b []logline.Line
+		for j := i; j < min(i+500, n); j++ {
+			b = append(b, ln(host, c, start.Add(time.Duration(j)*time.Millisecond), fmt.Sprint(prefix, j, text)))
+		}
+		if err := s.Append(b...); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestDeleteOldestOrder(t *testing.T) {
+	s, _ := openTemp(t)
+	used := func() int64 {
+		u, err := s.Used(bg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+	appendTexts(t, s, "h1", "a", t0, "A", 1500)
+	uA := used()
+	appendTexts(t, s, "h2", "b", t0.Add(-time.Hour), "B", 1500)
+	uB := used()
+	appendTexts(t, s, "h1", "a", t0.Add(time.Hour), "C", 1500)
+	u := used()
+	n, err := s.DeleteOldest(bg, u-(uB-uA))
+	if err != nil || n <= 0 {
+		t.Fatalf("deleted %d, %v", n, err)
+	}
+	remain := map[byte]int{}
+	for _, p := range [][2]string{{"h1", "a"}, {"h2", "b"}} {
+		got, err := s.Last(bg, p[0], p[1], time.Time{}, 5000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, l := range got {
+			remain[l.Text[0]]++
+		}
+	}
+	if remain['C'] != 1500 {
+		t.Errorf("C lines left = %d, want 1500", remain['C'])
+	}
+	if int64(remain['A']+remain['B']+remain['C']) != 4500-n {
+		t.Errorf("lines left = %v, deleted %d", remain, n)
+	}
+	if remain['A'] == 1500 {
+		t.Errorf("no line of A deleted: %v", remain)
+	}
+	if remain['B'] < 1500 && remain['A'] != 0 {
+		t.Errorf("B lines deleted while A lines remain: %v", remain)
+	}
+	if after := used(); after > u-(uB-uA) {
+		t.Errorf("Used = %d, over the limit %d", after, u-(uB-uA))
+	}
+}
+
+func TestDeleteOldestBounds(t *testing.T) {
+	s, _ := openTemp(t)
+	if n, err := s.DeleteOldest(bg, 1); err != nil || n != 0 {
+		t.Errorf("empty store: deleted %d, %v", n, err)
+	}
+	appendTexts(t, s, "h1", "a", t0, "A", 3000)
+	u, err := s.Used(bg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.DeleteOldest(bg, u); err != nil || n != 0 {
+		t.Errorf("at the bound: deleted %d, %v", n, err)
+	}
+	if n, err := s.DeleteOldest(bg, u-1); err != nil || n < 1 || n > 1000 {
+		t.Errorf("past the bound: deleted %d, %v", n, err)
+	}
+	for _, m := range []int64{0, -5} {
+		if _, err := s.DeleteOldest(bg, m); err == nil {
+			t.Errorf("max %d: no error", m)
+		}
+	}
+	if _, err := s.DeleteOldest(bg, 1); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.Last(bg, "", "a", time.Time{}, 10); err != nil || len(got) != 0 {
+		t.Errorf("lines left: %d, %v", len(got), err)
+	}
+}
+
+func TestDeleteOldestCancelled(t *testing.T) {
+	s, _ := openTemp(t)
+	appendTexts(t, s, "h1", "a", t0, "A", 100)
+	ctx, cancel := context.WithCancel(bg)
+	cancel()
+	if _, err := s.DeleteOldest(ctx, 1); err == nil {
+		t.Error("no error")
+	}
+	if err := s.Send(ln("h1", "a", t0, "after")); err != nil {
+		t.Errorf("Send after: %v", err)
+	}
+}
+
+func TestDeleteOldestReadsFewPages(t *testing.T) {
+	cost := func(n int) int {
+		s, _ := openTemp(t)
+		fill(t, s, n, t0)
+		u, err := s.Used(bg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := pagesRead(t, s)
+		if d, err := s.DeleteOldest(bg, u-1); err != nil || d != deleteBatch {
+			t.Fatalf("deleted %d, %v", d, err)
+		}
+		return pagesRead(t, s) - before
+	}
+	small, large := cost(2000), cost(100000)
+	t.Logf("pages read: 2000 lines = %d, 100000 lines = %d", small, large)
+	if small == 0 || large >= 3*small {
+		t.Errorf("pages read grow with the table: %d then %d", small, large)
+	}
+}
+
+func TestTrimPlan(t *testing.T) {
+	s, _ := openTemp(t)
+	rows, err := s.db.QueryContext(bg, "EXPLAIN QUERY PLAN "+trimSQL, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var plan []string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan = append(plan, detail)
+	}
+	p := strings.Join(plan, "\n")
+	t.Logf("plan:\n%s", p)
+	for _, want := range []string{"SCAN lines", "SEARCH lines USING INTEGER PRIMARY KEY"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("plan lacks %q", want)
+		}
+	}
+	for _, bad := range []string{"TEMP B-TREE", "COVERING INDEX"} {
+		if strings.Contains(p, bad) {
+			t.Errorf("plan has %q", bad)
+		}
+	}
+}
+
+func TestSendDuringLargeTrim(t *testing.T) {
+	s, path := openTemp(t)
+	base, err := s.Used(bg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fill(t, s, 100000, t0)
+	done := make(chan struct{})
+	var delN int64
+	var delErr error
+	go func() {
+		defer close(done)
+		delN, delErr = s.DeleteOldest(bg, base+64<<10)
+	}()
+	sent, during := 0, 0
+	for finished := false; !finished; {
+		select {
+		case <-done:
+			finished = true
+		default:
+		}
+		if err := s.Send(ln("hs", "sent", t0.Add(2*time.Hour+time.Duration(sent)), "s")); err != nil {
+			t.Fatal(err)
+		}
+		sent++
+		if !finished {
+			select {
+			case <-done:
+			default:
+				during++
+			}
+		}
+	}
+	if delErr != nil || delN < 99000 {
+		t.Fatalf("deleted %d, %v", delN, delErr)
+	}
+	t.Logf("sends finished during the trim: %d", during)
+	if during < 10 {
+		t.Errorf("only %d sends finished during the trim", during)
+	}
+	// The lines stored last are the ones kept: the stored sent lines are a suffix.
+	got, err := s.Last(bg, "hs", "sent", time.Time{}, sent+1)
+	if err != nil || len(got) == 0 {
+		t.Fatalf("stored %d of %d sent lines, %v", len(got), sent, err)
+	}
+	for i, l := range got {
+		// Last returns the newest n in time order, so got ends with the last sent line.
+		if want := t0.Add(2*time.Hour + time.Duration(sent-len(got)+i)); !l.Time.Equal(want) {
+			t.Fatalf("stored sent lines are not the last ones: got[%d] = %s, want %s", i, l.Time, want)
+		}
+	}
+	fi, err := os.Stat(path + "-wal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("-wal size: %d bytes", fi.Size())
+	if fi.Size() >= 16<<20 {
+		t.Errorf("-wal is %d bytes", fi.Size())
+	}
+}
+
+func TestFileSizeLevelsOffBySize(t *testing.T) {
+	s, path := openTemp(t)
+	const max = 8 << 20
+	id := strings.Repeat("c", 64)
+	text := strings.Repeat("t", 200)
+	size := func() int64 {
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fi.Size()
+	}
+	var after4 int64
+	for round := 0; round < 8; round++ {
+		base := t0.Add(time.Duration(round) * time.Hour)
+		for i := 0; i < 20000; i += 500 {
+			var b []logline.Line
+			for j := i; j < i+500; j++ {
+				l := ln("h", "web", base.Add(time.Duration(j)*time.Millisecond), text)
+				l.ContainerID = id
+				b = append(b, l)
+			}
+			if err := s.Append(b...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := s.DeleteOldest(bg, max); err != nil {
+			t.Fatal(err)
+		}
+		if u, err := s.Used(bg); err != nil || u > max {
+			t.Fatalf("round %d: Used = %d, %v", round, u, err)
+		}
+		if round == 3 {
+			after4 = size()
+		}
+	}
+	after8 := size()
+	t.Logf("file size: after round 4 = %d, after round 8 = %d", after4, after8)
+	if float64(after8) > 1.1*float64(after4) {
+		t.Errorf("file kept growing: %d then %d", after4, after8)
+	}
+}

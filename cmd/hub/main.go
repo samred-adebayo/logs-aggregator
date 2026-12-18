@@ -1,5 +1,6 @@
 // Command hub receives log lines from agents over gRPC and stores them, serves them as a JSON API on a
-// second loopback address (-web), deletes lines older than -retention (30 days by default), and
+// second loopback address (-web), deletes lines older than -retention (30 days by default) and,
+// with -max-size, the lines stored first once the store is over that size, and
 // `hub query` reads them back. With -tls-file the link is encrypted and only enrolled agents may
 // send: `hub token` makes a one-time join token for a new agent and `hub revoke` shuts an agent out.
 package main
@@ -37,7 +38,51 @@ const (
 	minRetention     = time.Hour
 	maxRetentionDays = 36500
 	cleanEvery       = time.Hour
+
+	// minMaxSize is the smallest -max-size the hub accepts; trimEvery is how
+	// often it checks the size (ADR 0043).
+	minMaxSize = 64 << 20
+	trimEvery  = time.Minute
 )
+
+// parseMaxSize reads a size: 0 for no limit, or whole mebibytes or gibibytes
+// such as "512MiB" or "5GiB". The units are case-sensitive and a size under
+// 64MiB is refused, so a slip does not empty the store.
+func parseMaxSize(s string) (int64, error) {
+	bad := fmt.Errorf("%q is not a size: want MiB or GiB, such as 512MiB or 5GiB", s)
+	if s == "0" {
+		return 0, nil
+	}
+	var unit uint
+	digits, ok := strings.CutSuffix(s, "MiB")
+	unit = 20
+	if !ok {
+		if digits, ok = strings.CutSuffix(s, "GiB"); !ok {
+			return 0, bad
+		}
+		unit = 30
+	}
+	n, err := strconv.ParseUint(digits, 10, 31)
+	if err != nil {
+		return 0, bad
+	}
+	size := int64(n) << unit
+	if size != 0 && size < minMaxSize {
+		return 0, fmt.Errorf("%q is smaller than 64MiB", s)
+	}
+	return size, nil
+}
+
+// formatSize writes n as whole GiB or MiB when it is one, else in bytes.
+func formatSize(n int64) string {
+	switch {
+	case n > 0 && n%(1<<30) == 0:
+		return fmt.Sprintf("%dGiB", n>>30)
+	case n > 0 && n%(1<<20) == 0:
+		return fmt.Sprintf("%dMiB", n>>20)
+	}
+	return fmt.Sprintf("%d bytes", n)
+}
 
 // parseRetention reads an age: "<n>d" for days, a Go duration such as "36h",
 // or 0 (also "0d") for never. Ages under an hour, negative ages and ages over
@@ -82,6 +127,7 @@ func main() {
 type config struct {
 	addr, web, db, tlsFile string
 	retention              time.Duration
+	maxSize                int64
 }
 
 func parseFlags(args []string, stderr io.Writer) (config, error) {
@@ -89,7 +135,7 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 	fs := flag.NewFlagSet("hub", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "usage: hub [-addr address] [-web address] [-db path] [-retention age] [-tls-file path]")
+		fmt.Fprintln(stderr, "usage: hub [-addr address] [-web address] [-db path] [-retention age] [-max-size size] [-tls-file path]")
 		fmt.Fprintln(stderr, "usage: hub query -container name [-host name] [-since time] [-n count] [-db path]")
 		fmt.Fprintln(stderr, "usage: hub token -tls-file path [-db path]")
 		fmt.Fprintln(stderr, "usage: hub revoke [-db path] host")
@@ -100,6 +146,8 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 	fs.StringVar(&c.tlsFile, "tls-file", "", "encrypt the link and accept only enrolled agents; the hub's certificate and key live in this file, which it creates if missing")
 	retentionStr := fmt.Sprintf("%dd", int(defaultRetention/(24*time.Hour)))
 	fs.StringVar(&retentionStr, "retention", retentionStr, "delete lines older than this: days such as 30d, a duration such as 36h, or 0 to keep every line")
+	maxSizeStr := "0"
+	fs.StringVar(&maxSizeStr, "max-size", maxSizeStr, "delete the lines stored first when the store uses more than this: 512MiB or 5GiB; 0 for no limit")
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}
@@ -114,14 +162,26 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 		fs.Usage()
 		return config{}, err
 	}
+	if c.maxSize, err = parseMaxSize(maxSizeStr); err != nil {
+		err = fmt.Errorf("-max-size: %w", err)
+		fmt.Fprintf(stderr, "hub: %v\n", err)
+		fs.Usage()
+		return config{}, err
+	}
 	return c, nil
 }
 
-// clean deletes the lines older than age at once, then on every tick, until
-// ctx is done. It writes at most one line per clean-up: how many lines went,
-// or why it failed. It writes nothing when nothing was deleted or ctx ended.
-func clean(ctx context.Context, st *store.Store, age time.Duration, tick <-chan time.Time, now func() time.Time, errOut io.Writer) {
-	once := func() {
+// clean runs until ctx is done. At start, and on every ageTick, it deletes
+// the lines older than age (never when age is 0); then it deletes the lines
+// stored first until the store uses at most maxSize (never when maxSize is 0).
+// On every sizeTick it does the size pass only. A nil tick never fires. Each
+// pass that deletes lines or fails writes one line: how many lines went, or
+// why it failed. It writes nothing when nothing was deleted or ctx ended.
+func clean(ctx context.Context, st *store.Store, age time.Duration, ageTick <-chan time.Time, maxSize int64, sizeTick <-chan time.Time, now func() time.Time, errOut io.Writer) {
+	byAge := func() {
+		if age <= 0 {
+			return
+		}
 		cutoff := now().Add(-age).UTC()
 		n, err := st.DeleteBefore(ctx, cutoff)
 		switch {
@@ -132,13 +192,30 @@ func clean(ctx context.Context, st *store.Store, age time.Duration, tick <-chan 
 			fmt.Fprintf(errOut, "hub: deleted %d lines from before %s\n", n, cutoff.Format(time.RFC3339))
 		}
 	}
-	once()
+	bySize := func() {
+		if maxSize <= 0 {
+			return
+		}
+		n, err := st.DeleteOldest(ctx, maxSize)
+		switch {
+		case ctx.Err() != nil:
+		case err != nil:
+			fmt.Fprintf(errOut, "hub: clean-up: %v\n", err)
+		case n > 0:
+			fmt.Fprintf(errOut, "hub: deleted %d lines to keep the store under %s\n", n, formatSize(maxSize))
+		}
+	}
+	byAge()
+	bySize()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-tick:
-			once()
+		case <-ageTick:
+			byAge()
+			bySize()
+		case <-sizeTick:
+			bySize()
 		}
 	}
 }
@@ -157,7 +234,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return 2
 	}
-	addr, web, db, retention := cfg.addr, cfg.web, cfg.db, cfg.retention
+	addr, web, db, retention, maxSize := cfg.addr, cfg.web, cfg.db, cfg.retention, cfg.maxSize
 	if cfg.tlsFile == "" && !hub.IsLoopback(addr) {
 		fmt.Fprintf(stderr, "hub: -addr %s is not a loopback address; pass -tls-file to encrypt the link first\n", addr)
 		return 2
@@ -219,13 +296,23 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	}()
 	go func() { defer wg.Done(); finish(webapi.Serve(sctx, webLis, st, stderr)) }()
-	if retention > 0 {
+	if retention > 0 || maxSize > 0 {
 		// One goroutine does every clean-up, so two never overlap. It stops with
-		// the servers and is waited for before the store closes.
-		ticker := time.NewTicker(cleanEvery)
-		defer ticker.Stop()
+		// the servers and is waited for before the store closes. A limit that is
+		// off gets a nil channel, which never fires.
+		var ageTick, sizeTick <-chan time.Time
+		if retention > 0 {
+			ticker := time.NewTicker(cleanEvery)
+			defer ticker.Stop()
+			ageTick = ticker.C
+		}
+		if maxSize > 0 {
+			ticker := time.NewTicker(trimEvery)
+			defer ticker.Stop()
+			sizeTick = ticker.C
+		}
 		wg.Add(1)
-		go func() { defer wg.Done(); clean(sctx, st, retention, ticker.C, time.Now, stderr) }()
+		go func() { defer wg.Done(); clean(sctx, st, retention, ageTick, maxSize, sizeTick, time.Now, stderr) }()
 	}
 	wg.Wait()
 	if err := st.Close(); err != nil {
