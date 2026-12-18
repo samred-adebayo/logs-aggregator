@@ -631,3 +631,353 @@ func TestRunStartWhileSinkBlocked(t *testing.T) {
 		t.Fatal("Run did not return within 1s after cancel")
 	}
 }
+
+// setRunning replaces the list of running containers.
+func (f *fakeSource) setRunning(ids ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.running = ids
+}
+
+// setRunErr makes Running fail with err, or succeed again when err is nil.
+func (f *fakeSource) setRunErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.runErr = err
+}
+
+func (f *fakeSource) setNameErr(id string, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.script(id).nameErr = err
+}
+
+func (f *fakeSource) sinceOf(id string, i int) time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.sinces[id][i]
+}
+
+func (f *fakeSource) runningCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, o := range f.order {
+		if o == "Running" {
+			n++
+		}
+	}
+	return n
+}
+
+func startWith(t *testing.T, f Source, wait func(int) time.Duration) *runner {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &runner{cancel: cancel, done: make(chan error, 1), out: &safeBuf{}, errOut: &safeBuf{}}
+	go func() { r.done <- run(ctx, f, logline.NewPrinter(r.out), r.out, r.errOut, wait) }()
+	t.Cleanup(cancel)
+	return r
+}
+
+func fixedWait(d time.Duration) func(int) time.Duration {
+	return func(int) time.Duration { return d }
+}
+
+func TestRunRetryAfterReadError(t *testing.T) {
+	f := newFake()
+	f.running = []string{"a"}
+	p1, p2 := f.pipe("a"), f.pipe("a")
+	r := startWith(t, f, fixedWait(time.Millisecond))
+	p1.Write(stamped(t1, "one"))
+	p1.CloseWithError(errors.New("read failed"))
+	waitUntil(t, func() bool { return f.calls("a") == 2 }, "second Logs call")
+	if got := f.sinceOf("a", 1); !got.Equal(mustParse(t, t1)) {
+		t.Errorf("second since = %v, want %s", got, t1)
+	}
+	if strings.Contains(r.out.String(), "stopped") {
+		t.Errorf("stopped written after a failure: %q", r.out.String())
+	}
+	go func() {
+		p2.Write(stamped(t1, "one"))
+		p2.Write(stamped(t2, "two"))
+		p2.Close()
+	}()
+	waitFor(t, r.out, "stopped")
+	out := r.out.String()
+	for _, w := range []string{"one\n", "two\n"} {
+		if n := strings.Count(out, w); n != 1 {
+			t.Errorf("%q printed %d times in %q", w, n, out)
+		}
+	}
+	if n := strings.Count(r.errOut.String(), `agent: container "a": `); n != 1 {
+		t.Errorf("%d error lines in %q", n, r.errOut.String())
+	}
+	r.stop(t)
+}
+
+func TestRunRetryAfterInspectError(t *testing.T) {
+	f := newFake()
+	f.running = []string{"a"}
+	f.script("a").nameErr = errors.New("No such container")
+	p := f.pipe("a")
+	r := startWith(t, f, func(int) time.Duration {
+		f.setNameErr("a", nil)
+		return time.Millisecond
+	})
+	go func() {
+		p.Write(stamped(t1, "one"))
+		p.Close()
+	}()
+	waitFor(t, r.out, "stopped")
+	if n := strings.Count(r.out.String(), "one\n"); n != 1 {
+		t.Errorf("one printed %d times", n)
+	}
+	if n := strings.Count(r.errOut.String(), `agent: container "a": `); n != 1 {
+		t.Errorf("%d error lines in %q", n, r.errOut.String())
+	}
+	r.stop(t)
+}
+
+func TestRetryWait(t *testing.T) {
+	cases := map[int]time.Duration{
+		0: 250 * time.Millisecond, 1: 500 * time.Millisecond, 2: time.Second,
+		5: 8 * time.Second, 6: 15 * time.Second, 1000: 15 * time.Second,
+	}
+	for n, want := range cases {
+		if got := retryWait(n); got != want {
+			t.Errorf("retryWait(%d) = %v, want %v", n, got, want)
+		}
+	}
+}
+
+func TestRunRetryWaitResets(t *testing.T) {
+	f := newFake()
+	f.running = []string{"a"}
+	var ps []*io.PipeWriter
+	for i := 0; i < 6; i++ {
+		ps = append(ps, f.pipe("a"))
+	}
+	var mu sync.Mutex
+	var args []int
+	r := startWith(t, f, func(n int) time.Duration {
+		mu.Lock()
+		defer mu.Unlock()
+		args = append(args, n)
+		return time.Millisecond
+	})
+	fail := errors.New("read failed")
+	go func() {
+		for i, p := range ps {
+			waitUntil(t, func() bool { return f.calls("a") == i+1 }, "Logs call")
+			switch i {
+			case 2:
+				p.Write(stamped(t1, "one"))
+				p.CloseWithError(fail)
+			case 5:
+				p.Close()
+			default:
+				p.CloseWithError(fail)
+			}
+		}
+	}()
+	waitFor(t, r.out, "stopped")
+	mu.Lock()
+	got := fmt.Sprint(args)
+	mu.Unlock()
+	// The try that sent a line resets the count: after tries 1, 2 the waits
+	// are 0 and 1; try 3 sent a line, so 0; tries 4 and 5 give 1 and 2.
+	if got != "[0 1 0 1 2]" {
+		t.Errorf("wait arguments = %s, want [0 1 0 1 2]", got)
+	}
+	if n := strings.Count(r.errOut.String(), "agent: "); n != 2 {
+		t.Errorf("%d error lines in %q, want 2", n, r.errOut.String())
+	}
+	r.stop(t)
+}
+
+func TestRunRetryContainerGone(t *testing.T) {
+	f := newFake()
+	f.running = []string{"a"}
+	p1, p2 := f.pipe("a"), f.pipe("a")
+	r := startWith(t, f, func(int) time.Duration {
+		f.setRunning()
+		return time.Millisecond
+	})
+	p1.Write(stamped(t1, "one"))
+	p1.CloseWithError(errors.New("read failed"))
+	waitFor(t, r.errOut, "trying again")
+	time.Sleep(100 * time.Millisecond)
+	if n := f.calls("a"); n != 1 {
+		t.Fatalf("Logs calls = %d, want 1", n)
+	}
+	r.notReturned(t)
+	f.starts <- "a"
+	waitUntil(t, func() bool { return f.calls("a") == 2 }, "second Logs call")
+	if got := f.sinceOf("a", 1); !got.Equal(mustParse(t, t1)) {
+		t.Errorf("second since = %v, want %s", got, t1)
+	}
+	_ = p2
+	r.stop(t)
+}
+
+func TestRunRetryListError(t *testing.T) {
+	f := newFake()
+	f.running = []string{"a"}
+	p1, p2 := f.pipe("a"), f.pipe("a")
+	var mu sync.Mutex
+	n := 0
+	r := startWith(t, f, func(int) time.Duration {
+		mu.Lock()
+		defer mu.Unlock()
+		n++
+		switch n {
+		case 1:
+			f.setRunErr(errors.New("daemon busy"))
+		case 3:
+			f.setRunErr(nil)
+		}
+		return time.Millisecond
+	})
+	p1.CloseWithError(errors.New("read failed"))
+	waitUntil(t, func() bool { return f.calls("a") == 2 }, "second Logs call")
+	if c := strings.Count(r.errOut.String(), "agent: "); c != 1 {
+		t.Errorf("%d error lines in %q, want 1", c, r.errOut.String())
+	}
+	r.notReturned(t)
+	_ = p2
+	r.stop(t)
+}
+
+func TestRunRetryStartDuringWait(t *testing.T) {
+	f := newFake()
+	f.running = []string{"a"}
+	p1, p2 := f.pipe("a"), f.pipe("a")
+	r := startWith(t, f, fixedWait(time.Hour))
+	p1.Write(stamped(t1, "one"))
+	p1.CloseWithError(errors.New("read failed"))
+	waitFor(t, r.errOut, "trying again")
+	f.starts <- "a"
+	waitUntil(t, func() bool { return f.calls("a") == 2 }, "second Logs call")
+	if got := f.sinceOf("a", 1); !got.Equal(mustParse(t, t1)) {
+		t.Errorf("second since = %v, want %s", got, t1)
+	}
+	if m := f.maxOpen.Load(); m != 1 {
+		t.Errorf("max concurrent streams = %d", m)
+	}
+	_ = p2
+	r.stop(t)
+}
+
+func TestRunRetryStaleTimer(t *testing.T) {
+	f := newFake()
+	f.running = []string{"a"}
+	p1, p2 := f.pipe("a"), f.pipe("a")
+	r := startWith(t, f, fixedWait(300*time.Millisecond))
+	p1.Write(stamped(t1, "one"))
+	p1.CloseWithError(errors.New("read failed"))
+	waitFor(t, r.errOut, "trying again")
+	sawError := time.Now()
+	f.starts <- "a"
+	p2.Close()
+	waitFor(t, r.out, "stopped")
+	if time.Since(sawError) >= 300*time.Millisecond {
+		t.Fatal("order not forced")
+	}
+	time.Sleep(500 * time.Millisecond)
+	if n := f.calls("a"); n != 2 {
+		t.Errorf("Logs calls = %d, want 2", n)
+	}
+	if n := f.runningCalls(); n != 1 {
+		t.Errorf("Running calls = %d, want 1", n)
+	}
+	r.stop(t)
+}
+
+func TestRunRetryShutdownDuringWait(t *testing.T) {
+	f := newFake()
+	f.running = []string{"a"}
+	p1 := f.pipe("a")
+	before := runtime.NumGoroutine()
+	r := startWith(t, f, fixedWait(time.Hour))
+	p1.CloseWithError(errors.New("read failed"))
+	waitFor(t, r.errOut, "trying again")
+	if err := r.stop(t); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.calls("a"); n != 1 {
+		t.Errorf("Logs calls = %d, want 1", n)
+	}
+	waitUntil(t, func() bool { return runtime.NumGoroutine() <= before }, "goroutines to return to start count")
+}
+
+func TestRunNoRetryAfterStop(t *testing.T) {
+	f := newFake()
+	f.running = []string{"a"}
+	p := f.pipe("a")
+	r := startWith(t, f, fixedWait(time.Millisecond))
+	p.Close()
+	waitFor(t, r.out, "stopped")
+	time.Sleep(100 * time.Millisecond)
+	if n := f.calls("a"); n != 1 {
+		t.Errorf("Logs calls = %d, want 1", n)
+	}
+	r.stop(t)
+}
+
+// gatedSource wraps the fake so that, once armed, the next Running call signals
+// on enter and then waits on gate.
+type gatedSource struct {
+	*fakeSource
+	gmu         sync.Mutex
+	enter, gate chan struct{}
+}
+
+func (g *gatedSource) arm(enter, gate chan struct{}) {
+	g.gmu.Lock()
+	g.enter, g.gate = enter, gate
+	g.gmu.Unlock()
+}
+
+func (g *gatedSource) Running(ctx context.Context) ([]string, error) {
+	g.gmu.Lock()
+	enter, gate := g.enter, g.gate
+	g.enter, g.gate = nil, nil
+	g.gmu.Unlock()
+	if gate != nil {
+		enter <- struct{}{}
+		<-gate
+	}
+	return g.fakeSource.Running(ctx)
+}
+
+// A start event that arrives while the retry's Running call is in flight, and
+// that finds the container not listed, must still open it.
+func TestRunRetryStartDuringRunningCheck(t *testing.T) {
+	f := newFake()
+	f.running = []string{"a"}
+	p1, p2 := f.pipe("a"), f.pipe("a")
+	enter, gate := make(chan struct{}), make(chan struct{})
+	g := &gatedSource{fakeSource: f}
+	r := startWith(t, g, func(int) time.Duration {
+		f.mu.Lock()
+		f.running = nil
+		f.mu.Unlock()
+		g.arm(enter, gate)
+		return time.Millisecond
+	})
+	p1.Write(stamped(t1, "one"))
+	p1.CloseWithError(errors.New("read failed"))
+	select {
+	case <-enter:
+	case <-time.After(2 * time.Second):
+		t.Fatal("retry never called Running")
+	}
+	f.starts <- "a"
+	close(gate)
+	waitUntil(t, func() bool { return f.calls("a") == 2 }, "second Logs call")
+	if got := f.sinceOf("a", 1); !got.Equal(mustParse(t, t1)) {
+		t.Errorf("second since = %v, want %s", got, t1)
+	}
+	_ = p2
+	r.stop(t)
+}

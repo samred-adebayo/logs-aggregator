@@ -6,7 +6,9 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
+	"time"
 
 	"github.com/samred-adebayo/logs-aggregator/internal/follow"
 	"github.com/samred-adebayo/logs-aggregator/internal/logline"
@@ -41,6 +43,23 @@ type state struct {
 	active  bool
 	restart bool
 	pos     follow.Position
+	// failures counts the failed tries in a row that sent nothing.
+	failures int
+	// waiting is true while a retry is pending.
+	waiting bool
+	timer   *time.Timer
+}
+
+// retryWait is the wait before the try that follows failed tries in a row:
+// 250 ms, doubling, never more than 15 s. The numbers are those of the hub
+// link (ADR 0035).
+func retryWait(failed int) time.Duration {
+	const minWait, maxWait = 250 * time.Millisecond, 15 * time.Second
+	d := minWait
+	for i := 0; i < failed && d < maxWait; i++ {
+		d *= 2
+	}
+	return min(d, maxWait)
 }
 
 type finished struct {
@@ -48,6 +67,8 @@ type finished struct {
 	name string
 	pos  follow.Position
 	err  error
+	// gone is set when a retry found the container no longer running.
+	gone bool
 }
 
 // Run follows every running container and every container that starts
@@ -57,7 +78,13 @@ type finished struct {
 // line is handed to the sink twice. Run returns nil when ctx is cancelled, after every
 // follower has returned, and an error if listing containers or the event
 // stream fails.
+// A follower that ends with an error is opened again from its saved
+// position while the container is still running.
 func Run(ctx context.Context, src Source, sink logline.Sink, out, errOut io.Writer) error {
+	return run(ctx, src, sink, out, errOut, retryWait)
+}
+
+func run(ctx context.Context, src Source, sink logline.Sink, out, errOut io.Writer, wait func(failed int) time.Duration) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -78,19 +105,36 @@ func Run(ctx context.Context, src Source, sink logline.Sink, out, errOut io.Writ
 
 	states := map[string]*state{}
 	fin := make(chan finished)
+	retry := make(chan string)
 	active := 0
 
-	launch := func(id string) {
+	// launch opens a container. A retry first asks Docker whether the
+	// container is still running.
+	launch := func(id string, isRetry bool) {
 		st := states[id]
 		if st == nil {
 			st = &state{}
 			states[id] = st
 		}
 		st.active = true
+		st.waiting = false
 		active++
 		pos := st.pos
 		go func() {
 			f := finished{id: id, pos: pos}
+			if isRetry {
+				ids, err := src.Running(runCtx)
+				if err != nil {
+					f.err = fmt.Errorf("listing containers: %w", err)
+					fin <- f
+					return
+				}
+				if !slices.Contains(ids, id) {
+					f.gone = true
+					fin <- f
+					return
+				}
+			}
 			info, err := src.Inspect(runCtx, id)
 			if err != nil {
 				f.err = fmt.Errorf("container %q: %w", id, err)
@@ -104,7 +148,7 @@ func Run(ctx context.Context, src Source, sink logline.Sink, out, errOut io.Writ
 
 	for _, id := range ids {
 		if st := states[id]; st == nil || !st.active {
-			launch(id)
+			launch(id, false)
 		}
 	}
 
@@ -122,7 +166,13 @@ loop:
 			if st := states[id]; st != nil && st.active {
 				st.restart = true
 			} else {
-				launch(id)
+				launch(id, false)
+			}
+		case id := <-retry:
+			// A timer can fire after a start event has already reopened the
+			// container: only a container still waiting is opened.
+			if st := states[id]; st != nil && st.waiting && !st.active {
+				launch(id, true)
 			}
 		case err, ok := <-errs:
 			if !ok {
@@ -137,21 +187,58 @@ loop:
 			active--
 			st := states[f.id]
 			st.active = false
+			started := st.pos
 			st.pos = f.pos
+			if f.gone {
+				st.failures = 0
+				// A start event that arrived during the "still running" check
+				// is honoured, not lost.
+				if st.restart {
+					st.restart = false
+					launch(f.id, false)
+				}
+				continue
+			}
 			if runCtx.Err() == nil {
-				if f.err != nil {
-					fmt.Fprintf(lerr, "agent: %v\n", f.err)
-				} else {
+				if f.err == nil {
 					fmt.Fprintf(lout, "container %q stopped\n", f.name)
+					st.failures = 0
+				} else {
+					if !f.pos.Time.Equal(started.Time) || f.pos.Seen != started.Seen {
+						st.failures = 0
+					}
+					st.failures++
+					if st.failures == 1 {
+						fmt.Fprintf(lerr, "agent: %v (trying again)\n", f.err)
+					}
+					if st.restart {
+						st.restart = false
+						launch(f.id, false)
+						continue
+					}
+					st.waiting = true
+					id := f.id
+					st.timer = time.AfterFunc(wait(st.failures-1), func() {
+						select {
+						case retry <- id:
+						case <-runCtx.Done():
+						}
+					})
+					continue
 				}
 			}
 			if st.restart {
 				st.restart = false
-				launch(f.id)
+				launch(f.id, false)
 			}
 		}
 	}
 
+	for _, st := range states {
+		if st.timer != nil {
+			st.timer.Stop()
+		}
+	}
 	cancel()
 	for active > 0 {
 		<-fin
