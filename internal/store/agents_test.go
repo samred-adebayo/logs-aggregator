@@ -175,7 +175,7 @@ func TestUpgradeFromV1(t *testing.T) {
 	if _, err := db.Exec(oldSchema); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(insertSQL, "h", "web", t0.UnixNano(), 1, []byte("kept"), "", "", "", ""); err != nil {
+	if _, err := db.Exec(insertSQL, "h", "web", t0.UnixNano(), 1, []byte("kept"), "", "", "", "", 0); err != nil {
 		t.Fatal(err)
 	}
 	db.Close()

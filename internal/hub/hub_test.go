@@ -3,9 +3,12 @@ package hub
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -114,7 +117,7 @@ func TestConvertRoundTripAttributes(t *testing.T) {
 	ts := time.Date(2001, 2, 3, 4, 5, 6, 7, time.UTC)
 	for name, l := range map[string]logline.Line{
 		"full": {Time: ts, Container: "web", Stream: logstream.Stdout, Text: "x", Host: "vps-1",
-			ContainerID: strings.Repeat("ab", 32), Image: "myapp:1.4", ComposeProject: "shop", ComposeService: "web"},
+			ContainerID: strings.Repeat("ab", 32), Image: "myapp:1.4", ComposeProject: "shop", ComposeService: "web", Occurrence: 3},
 		"empty": {Time: ts, Container: "web", Stream: logstream.Stderr, Text: "x"},
 	} {
 		got, err := FromProto(ToProto(l))
@@ -122,7 +125,7 @@ func TestConvertRoundTripAttributes(t *testing.T) {
 			t.Fatal(err)
 		}
 		if got.Host != l.Host || got.ContainerID != l.ContainerID || got.Image != l.Image ||
-			got.ComposeProject != l.ComposeProject || got.ComposeService != l.ComposeService {
+			got.ComposeProject != l.ComposeProject || got.ComposeService != l.ComposeService || got.Occurrence != l.Occurrence {
 			t.Errorf("%s: round trip of %+v = %+v", name, l, got)
 		}
 	}
@@ -142,7 +145,7 @@ func TestFromProtoOldAgent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Host != "" || got.ContainerID != "" || got.Image != "" || got.ComposeProject != "" || got.ComposeService != "" {
+	if got.Host != "" || got.ContainerID != "" || got.Image != "" || got.ComposeProject != "" || got.ComposeService != "" || got.Occurrence != 0 {
 		t.Errorf("old agent line = %+v, want empty attributes", got)
 	}
 }
@@ -157,7 +160,7 @@ func TestLineFieldNumbers(t *testing.T) {
 		"stream": {3, protoreflect.EnumKind}, "text": {4, protoreflect.BytesKind},
 		"host": {5, protoreflect.StringKind}, "container_id": {6, protoreflect.StringKind},
 		"image": {7, protoreflect.StringKind}, "compose_project": {8, protoreflect.StringKind},
-		"compose_service": {9, protoreflect.StringKind},
+		"compose_service": {9, protoreflect.StringKind}, "occurrence": {10, protoreflect.Uint32Kind},
 	}
 	for name, w := range want {
 		f := fields.ByName(protoreflect.Name(name))
@@ -187,16 +190,14 @@ func TestFromProtoRejects(t *testing.T) {
 func TestServeReceivesInOrder(t *testing.T) {
 	var col collector
 	addr, _ := startServer(t, &col)
-	c, err := Dial(context.Background(), addr, func() {})
-	if err != nil {
-		t.Fatal(err)
-	}
+	c := Dial(context.Background(), addr, &safeBuf{})
 	for i := 0; i < 1000; i++ {
 		l := logline.Line{Time: time.Unix(1000, int64(i)), Container: "web", Stream: logstream.Stdout, Text: fmt.Sprint(i)}
 		if err := c.Send(l); err != nil {
 			t.Fatal(err)
 		}
 	}
+	drain(t, c)
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -237,11 +238,9 @@ func TestServeRejectsBadLine(t *testing.T) {
 
 func TestServeStop(t *testing.T) {
 	addr, stop := startServer(t, &collector{})
-	c, err := Dial(context.Background(), addr, func() {})
-	if err != nil {
-		t.Fatal(err)
-	}
+	c := Dial(context.Background(), addr, &safeBuf{})
 	defer c.Close()
+	c.Send(lineAt(0, ""))
 	returned := make(chan struct{})
 	go func() { stop(); close(returned) }()
 	select {
@@ -259,14 +258,11 @@ func TestServeTwoAgents(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			c, err := Dial(context.Background(), addr, func() {})
-			if err != nil {
-				t.Error(err)
-				return
-			}
+			c := Dial(context.Background(), addr, &safeBuf{})
 			for i := 0; i < 200; i++ {
 				c.Send(logline.Line{Time: time.Unix(1, 0), Container: fmt.Sprint("c", a), Stream: logstream.Stdout, Text: strings.Repeat("z", 100)})
 			}
+			drain(t, c)
 			if err := c.Close(); err != nil {
 				t.Error(err)
 			}
@@ -298,96 +294,13 @@ func closedAddr(t *testing.T) string {
 	return addr
 }
 
-func TestDialUnreachable(t *testing.T) {
-	addr := closedAddr(t)
-	start := time.Now()
-	_, err := Dial(context.Background(), addr, func() {})
-	if err == nil || !strings.Contains(err.Error(), addr) {
-		t.Fatalf("err = %v", err)
-	}
-	if d := time.Since(start); d > 6*time.Second {
-		t.Errorf("took %v", d)
-	}
-}
-
-func TestClientLost(t *testing.T) {
-	addr, stop := startServer(t, &collector{})
-	var fails atomic.Int32
-	c, err := Dial(context.Background(), addr, func() { fails.Add(1) })
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c.Close()
-	stop()
-	l := logline.Line{Time: time.Unix(1, 0), Container: "web", Stream: logstream.Stdout, Text: "x"}
-	var sendErr error
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		if sendErr = c.Send(l); sendErr != nil {
-			break
-		}
-	}
-	if sendErr == nil {
-		t.Fatal("Send never failed")
-	}
-	if e := c.Err(); e == nil || !strings.Contains(e.Error(), addr) {
-		t.Errorf("Err = %v", e)
-	}
-	c.Send(l)
-	if n := fails.Load(); n != 1 {
-		t.Errorf("onFail called %d times", n)
-	}
-}
-
-func TestClientCloseOnCancel(t *testing.T) {
-	addr, _ := startServer(t, blockSink{})
-	ctx, cancel := context.WithCancel(context.Background())
+// drain waits until the client's lines are all confirmed.
+func drain(t *testing.T, c *Client) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	c, err := Dial(ctx, addr, func() {})
-	if err != nil {
-		t.Fatal(err)
-	}
-	big := logline.Line{Time: time.Unix(1, 0), Container: "web", Stream: logstream.Stdout, Text: strings.Repeat("a", 1<<20)}
-	blocked := make(chan struct{})
-	sent := make(chan error, 1)
-	go func() {
-		for {
-			done := make(chan error, 1)
-			go func() { done <- c.Send(big) }()
-			select {
-			case err := <-done:
-				if err != nil {
-					sent <- err
-					return
-				}
-			case <-time.After(500 * time.Millisecond):
-				close(blocked)
-				sent <- <-done
-				return
-			}
-		}
-	}()
-	select {
-	case <-blocked:
-	case err := <-sent:
-		t.Fatalf("Send failed before blocking: %v", err)
-	case <-time.After(10 * time.Second):
-		t.Fatal("Send never blocked")
-	}
-	cancel()
-	select {
-	case <-sent:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Send still blocked after cancel")
-	}
-	closed := make(chan struct{})
-	go func() { c.Close(); close(closed) }()
-	select {
-	case <-closed:
-	case <-time.After(time.Second):
-		t.Fatal("Close took over 1s")
-	}
-	if err := c.Err(); err != nil {
-		t.Errorf("Err = %v", err)
+	if err := c.Drain(ctx); err != nil {
+		t.Fatalf("Drain: %v", err)
 	}
 }
 
@@ -487,15 +400,13 @@ func lineAt(i int, host string) logline.Line {
 func TestTLSLines(t *testing.T) {
 	h := startTLS(t)
 	key := h.enrolled(t, "vps-1")
-	c, err := DialTLS(context.Background(), h.addr, h.fp, key, func() {})
-	if err != nil {
-		t.Fatal(err)
-	}
+	c := DialTLS(context.Background(), h.addr, h.fp, key, &safeBuf{}, func() {})
 	for i := 0; i < 5; i++ {
 		if err := c.Send(lineAt(i, "someone-else")); err != nil {
 			t.Fatal(err)
 		}
 	}
+	drain(t, c)
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -518,16 +429,11 @@ func TestTLSLines(t *testing.T) {
 
 func TestTLSRefusesPlaintext(t *testing.T) {
 	h := startTLS(t)
-	c, err := Dial(context.Background(), h.addr, func() {})
-	if err == nil {
-		err = c.Send(lineAt(0, "x"))
-		if cerr := c.Close(); err == nil {
-			err = cerr
-		}
-	}
-	if err == nil {
-		t.Error("a plaintext client was not refused")
-	}
+	var msgs safeBuf
+	c := Dial(context.Background(), h.addr, &msgs)
+	c.Send(lineAt(0, "x"))
+	waitFor(t, func() bool { return strings.Contains(msgs.String(), "lost connection") }, "the plaintext client to give up its first try")
+	c.Close()
 	if n := len(h.col.get()); n != 0 {
 		t.Errorf("%d lines stored", n)
 	}
@@ -536,10 +442,50 @@ func TestTLSRefusesPlaintext(t *testing.T) {
 	}
 }
 
+// refusal is what a client told its agent was refused: onRefused ran once, and
+// then Err returns the reason.
+type refusal struct {
+	calls atomic.Int32
+	done  chan struct{}
+}
+
+func newRefusal() *refusal { return &refusal{done: make(chan struct{})} }
+
+func (r *refusal) fn() {
+	if r.calls.Add(1) == 1 {
+		close(r.done)
+	}
+}
+
+// waitRefused waits for the refusal and returns the client's error for it.
+func (r *refusal) waitRefused(t *testing.T, c *Client) error {
+	t.Helper()
+	select {
+	case <-r.done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the client was never refused")
+	}
+	waitFor(t, func() bool { return c.Err() != nil }, "Err to return the reason")
+	return c.Err()
+}
+
+func waitFor(t *testing.T, cond func() bool, what string) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
+		if cond() {
+			return
+		}
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
 func TestTLSWrongCertificate(t *testing.T) {
 	h := startTLS(t)
 	wrong := strings.Repeat("ab", 32)
-	if _, err := DialTLS(context.Background(), h.addr, wrong, "somekey", func() {}); err == nil || !strings.Contains(err.Error(), "does not match") {
+	r := newRefusal()
+	c := DialTLS(context.Background(), h.addr, wrong, "somekey", &safeBuf{}, r.fn)
+	defer c.Close()
+	if err := r.waitRefused(t, c); !strings.Contains(err.Error(), "does not match") {
 		t.Errorf("DialTLS err = %v", err)
 	}
 	if _, err := Enroll(context.Background(), h.addr, wrong, "sometoken", "vps-1"); err == nil || !strings.Contains(err.Error(), "does not match") {
@@ -567,7 +513,16 @@ func TestTLSNoKey(t *testing.T) {
 		}
 	}
 	if status.Code(err) != codes.Unauthenticated {
-		t.Errorf("err = %v", err)
+		t.Errorf("Push err = %v", err)
+	}
+	// Deliver is a second way in: it must refuse a missing key just the same.
+	d, err := logsv1.NewHubClient(conn).Deliver(ctx)
+	if err == nil {
+		d.Send(protoLine(1))
+		_, err = d.Recv()
+	}
+	if status.Code(err) != codes.Unauthenticated {
+		t.Errorf("Deliver err = %v", err)
 	}
 	if n := len(h.col.get()); n != 0 {
 		t.Errorf("%d lines stored", n)
@@ -580,10 +535,10 @@ func TestUnknownKeySameAnswer(t *testing.T) {
 	var msgs, logs []string
 	for _, key := range []string{"", "not-the-key", strings.Repeat("A", 43)} {
 		before := h.errs.String()
-		_, err := DialTLS(context.Background(), h.addr, h.fp, key, func() {})
-		if err == nil {
-			t.Fatalf("key %q accepted", key)
-		}
+		r := newRefusal()
+		c := DialTLS(context.Background(), h.addr, h.fp, key, &safeBuf{}, r.fn)
+		err := r.waitRefused(t, c)
+		c.Close()
 		msgs = append(msgs, err.Error())
 		line := strings.TrimPrefix(h.errs.String(), before)
 		if strings.Count(line, "\n") != 1 || !strings.HasPrefix(line, "hub: refused agent at ") {
@@ -607,8 +562,10 @@ func TestTLSRevoked(t *testing.T) {
 	if err := h.agents.st.RevokeAgent(context.Background(), "vps-1", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	_, err := DialTLS(context.Background(), h.addr, h.fp, key, func() {})
-	if err == nil || !strings.Contains(err.Error(), "agent revoked") {
+	r := newRefusal()
+	c := DialTLS(context.Background(), h.addr, h.fp, key, &safeBuf{}, r.fn)
+	defer c.Close()
+	if err := r.waitRefused(t, c); !strings.Contains(err.Error(), "agent revoked") {
 		t.Errorf("err = %v", err)
 	}
 }
@@ -659,4 +616,552 @@ func TestEnrollNeedsTLS(t *testing.T) {
 
 func credsFor(fp string) credentials.TransportCredentials {
 	return credentials.NewTLS(enroll.PinnedConfig(fp))
+}
+
+// ---- Deliver on the server (ADR 0035) ----
+
+// fakeDeliver is a server stream that returns its lines and then io.EOF.
+// Every Send goes through onSend; the ones that return nil are recorded.
+type fakeDeliver struct {
+	grpc.ServerStream
+	ctx    context.Context
+	lines  []*logsv1.Line
+	next   int
+	onSend func(n uint64) error
+
+	mu   sync.Mutex
+	acks []uint64
+}
+
+func (f *fakeDeliver) Context() context.Context { return f.ctx }
+
+func (f *fakeDeliver) Recv() (*logsv1.Line, error) {
+	if f.next >= len(f.lines) {
+		return nil, io.EOF
+	}
+	f.next++
+	return f.lines[f.next-1], nil
+}
+
+func (f *fakeDeliver) Send(a *logsv1.Ack) error {
+	if f.onSend != nil {
+		if err := f.onSend(a.Lines); err != nil {
+			return err
+		}
+	}
+	f.mu.Lock()
+	f.acks = append(f.acks, a.Lines)
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeDeliver) recorded() []uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]uint64(nil), f.acks...)
+}
+
+func protoLine(i int) *logsv1.Line {
+	return ToProto(logline.Line{Time: time.Unix(1000, int64(i)), Container: "web", Stream: logstream.Stdout, Text: fmt.Sprint("l", i)})
+}
+
+// funcSink adapts a function to a logline.Sink.
+type funcSink func(logline.Line) error
+
+func (f funcSink) Send(l logline.Line) error { return f(l) }
+
+// TestDeliverFinalAckBeforeError forces the one order in which only the
+// handler's final ack can tell the agent that three lines were stored: the ack
+// goroutine is stuck sending count 1 while lines 2, 3 and the refused line 4
+// are handled, and its send then fails, so it never sends 3 itself.
+func TestDeliverFinalAckBeforeError(t *testing.T) {
+	entered := make(chan struct{}) // closed when the first ack with count >= 1 is being sent
+	refused := make(chan struct{}) // closed when line 4 reaches the sink
+	var once, onceRefused sync.Once
+	fake := &fakeDeliver{ctx: context.Background()}
+	for i := 1; i <= 4; i++ {
+		fake.lines = append(fake.lines, protoLine(i))
+	}
+	failed := false
+	fake.onSend = func(n uint64) error {
+		if n >= 1 && !failed {
+			failed = true
+			once.Do(func() { close(entered) })
+			<-refused
+			return errors.New("link lost")
+		}
+		return nil
+	}
+	sink := funcSink(func(l logline.Line) error {
+		switch l.Text {
+		case "l2":
+			<-entered
+		case "l4":
+			onceRefused.Do(func() { close(refused) })
+			return fmt.Errorf("store: bad time: %w", logline.ErrRefused)
+		}
+		return nil
+	})
+	s := &Server{sink: sink, errOut: &safeBuf{}}
+	err := s.Deliver(fake)
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("err = %v, want InvalidArgument", err)
+	}
+	if got, want := fake.recorded(), []uint64{0, 3}; !reflect.DeepEqual(got, want) {
+		t.Errorf("acks = %v, want %v", got, want)
+	}
+}
+
+func TestDeliverAcksAfterStore(t *testing.T) {
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	var once sync.Once
+	sink := funcSink(func(l logline.Line) error {
+		if l.Text == "l2" {
+			once.Do(func() { close(entered) })
+			<-release
+		}
+		return nil
+	})
+	fake := &fakeDeliver{ctx: context.Background(), lines: []*logsv1.Line{protoLine(1), protoLine(2)}}
+	s := &Server{sink: sink, errOut: &safeBuf{}}
+	done := make(chan error, 1)
+	go func() { done <- s.Deliver(fake) }()
+	<-entered
+	// Line 2 is in the sink: no ack may count it. Wait until line 1's ack is out.
+	deadline := time.Now().Add(2 * time.Second)
+	for len(fake.recorded()) < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := fake.recorded(); !reflect.DeepEqual(got, []uint64{0, 1}) {
+		t.Errorf("acks while the sink is blocked = %v, want [0 1]", got)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got := fake.recorded(); got[len(got)-1] != 2 {
+		t.Errorf("acks at the end = %v, want last 2", got)
+	}
+}
+
+func TestPushOldAgent(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	addr, _ := startServer(t, st)
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s, err := logsv1.NewHubClient(conn).Push(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := protoLine(1) // no occurrence: an older agent
+	for i := 0; i < 2; i++ {
+		if err := s.Send(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.CloseAndRecv(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.Last(ctx, "", "web", time.Time{}, 10)
+	if err != nil || len(got) != 2 {
+		t.Errorf("stored %d lines, %v; want 2", len(got), err)
+	}
+}
+
+func TestPushOldAgentTLS(t *testing.T) {
+	h := startTLS(t)
+	key := h.enrolled(t, "vps-1")
+	conn, err := grpc.NewClient(h.addr, grpc.WithTransportCredentials(credsFor(h.fp)), grpc.WithPerRPCCredentials(keyCreds{key}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	s, err := logsv1.NewHubClient(conn).Push(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if md, err := s.Header(); err != nil || md == nil {
+		t.Fatalf("header = %v, %v", md, err)
+	}
+	p := protoLine(1)
+	p.Host = "someone-else"
+	if err := s.Send(p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CloseAndRecv(); err != nil {
+		t.Fatal(err)
+	}
+	got := h.col.get()
+	if len(got) != 1 || got[0].Host != "vps-1" {
+		t.Errorf("stored %+v, want one line with host vps-1", got)
+	}
+}
+
+// ---- The agent's client (ADR 0035) ----
+
+// scriptHub is a hub whose Deliver is a function, to cut streams on purpose.
+type scriptHub struct {
+	logsv1.UnimplementedHubServer
+	deliver func(logsv1.Hub_DeliverServer) error
+}
+
+func (h *scriptHub) Deliver(s logsv1.Hub_DeliverServer) error { return h.deliver(s) }
+
+func startScript(t *testing.T, fn func(logsv1.Hub_DeliverServer) error) string {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer()
+	logsv1.RegisterHubServer(srv, &scriptHub{deliver: fn})
+	go srv.Serve(lis)
+	t.Cleanup(srv.Stop)
+	return lis.Addr().String()
+}
+
+// serveAt serves a hub on a fixed address, as a restarted hub would.
+func serveAt(t *testing.T, addr string, sink logline.Sink) func() {
+	t.Helper()
+	var lis net.Listener
+	var err error
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if lis, err = net.Listen("tcp", addr); err == nil {
+			break
+		}
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Serve(ctx, lis, sink, &safeBuf{}) }()
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			cancel()
+			<-done
+		})
+	}
+	t.Cleanup(stop)
+	return stop
+}
+
+func fastWait(counter *atomic.Int32) func(int) time.Duration {
+	return func(int) time.Duration {
+		counter.Add(1)
+		return time.Millisecond
+	}
+}
+
+func TestRetryWait(t *testing.T) {
+	want := []time.Duration{250 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second,
+		4 * time.Second, 8 * time.Second, 15 * time.Second, 15 * time.Second, 15 * time.Second}
+	for n, w := range want {
+		if got := retryWait(n); got != w {
+			t.Errorf("retryWait(%d) = %v, want %v", n, got, w)
+		}
+	}
+	if got := retryWait(1000); got != 15*time.Second {
+		t.Errorf("retryWait(1000) = %v", got)
+	}
+}
+
+func TestClientMessages(t *testing.T) {
+	t.Run("hub away", func(t *testing.T) {
+		addr := closedAddr(t)
+		var tries atomic.Int32
+		var msgs safeBuf
+		c := newClient(context.Background(), addr, &msgs, options{wait: fastWait(&tries)})
+		defer c.Close()
+		for i := 0; i < 50; i++ {
+			c.Send(lineAt(i, ""))
+		}
+		waitFor(t, func() bool { return tries.Load() >= 4 }, "four failed tries")
+		var col collector
+		serveAt(t, addr, &col)
+		drain(t, c)
+		if got := len(col.get()); got != 50 {
+			t.Errorf("stored %d lines, want 50", got)
+		}
+		lines := strings.Split(strings.TrimSuffix(msgs.String(), "\n"), "\n")
+		if len(lines) != 2 || !strings.Contains(lines[0], "lost connection to hub at "+addr) || !strings.Contains(lines[1], "is back") {
+			t.Errorf("messages = %q, want one lost and one back", msgs.String())
+		}
+	})
+	t.Run("sink fails", func(t *testing.T) {
+		var tries atomic.Int32
+		addr, _ := startServer(t, funcSink(func(logline.Line) error { return errors.New("disk full") }))
+		var msgs safeBuf
+		c := newClient(context.Background(), addr, &msgs, options{wait: fastWait(&tries)})
+		for i := 0; i < 20; i++ {
+			c.Send(lineAt(i, ""))
+		}
+		waitFor(t, func() bool { return tries.Load() >= 4 }, "four failed tries")
+		c.Close()
+		if n := strings.Count(msgs.String(), "\n"); n != 1 || !strings.Contains(msgs.String(), "lost connection") {
+			t.Errorf("messages = %q, want one lost", msgs.String())
+		}
+	})
+}
+
+func TestClientLimit(t *testing.T) {
+	addr := closedAddr(t) // nothing is ever confirmed
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var tries atomic.Int32
+	const limit = 2000
+	c := newClient(ctx, addr, &safeBuf{}, options{limit: limit, wait: fastWait(&tries)})
+	defer c.Close()
+	small := func(i int) logline.Line { l := lineAt(i, ""); l.Text = strings.Repeat("a", 100); return l }
+	for i := 0; i < 3; i++ { // 3 x 612 bytes fit under 2000
+		if err := c.Send(small(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res := make(chan error, 1)
+	go func() { res <- c.Send(small(3)) }()
+	select {
+	case err := <-res:
+		t.Fatalf("Send returned %v at the limit", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if k := c.kept(); k > limit {
+		t.Errorf("kept %d bytes, limit %d", k, limit)
+	}
+	cancel()
+	select {
+	case err := <-res:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("Send = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancel did not unblock Send")
+	}
+	if k := c.kept(); k > limit {
+		t.Errorf("kept %d bytes, limit %d", k, limit)
+	}
+
+	// A single line over the limit is accepted when nothing else is kept.
+	c2 := newClient(context.Background(), addr, &safeBuf{}, options{limit: 1000, wait: fastWait(&tries)})
+	defer c2.Close()
+	big := lineAt(0, "")
+	big.Text = strings.Repeat("b", 5000)
+	if err := c2.Send(big); err != nil {
+		t.Errorf("oversized single line: %v", err)
+	}
+}
+
+func TestClientResendsUnacked(t *testing.T) {
+	var mu sync.Mutex
+	var got []string
+	var conns int
+	addr := startScript(t, func(s logsv1.Hub_DeliverServer) error {
+		mu.Lock()
+		conns++
+		n := conns
+		mu.Unlock()
+		if err := s.Send(&logsv1.Ack{}); err != nil {
+			return err
+		}
+		for count := uint64(1); ; count++ {
+			p, err := s.Recv()
+			if err != nil {
+				return err
+			}
+			mu.Lock()
+			got = append(got, string(p.GetText()))
+			mu.Unlock()
+			if n == 1 && count == 3 {
+				return status.Error(codes.Unavailable, "cut before the ack") // stored, never acknowledged
+			}
+			if n > 1 {
+				if err := s.Send(&logsv1.Ack{Lines: count}); err != nil {
+					return err
+				}
+			}
+		}
+	})
+	var tries atomic.Int32
+	c := newClient(context.Background(), addr, &safeBuf{}, options{wait: fastWait(&tries)})
+	defer c.Close()
+	for i := 0; i < 3; i++ {
+		c.Send(lineAt(i, ""))
+	}
+	drain(t, c)
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"line 0", "line 1", "line 2", "line 0", "line 1", "line 2"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("hub received %q, want %q", got, want)
+	}
+}
+
+func TestClientRefusedLine(t *testing.T) {
+	var col collector
+	refuse := funcSink(func(l logline.Line) error {
+		if strings.Contains(l.Text, "secret-bad") {
+			return fmt.Errorf("store: unknown stream: %w", logline.ErrRefused)
+		}
+		return col.Send(l)
+	})
+	addr, _ := startServer(t, refuse)
+	var msgs safeBuf
+	c := Dial(context.Background(), addr, &msgs)
+	defer c.Close()
+	line := func(text string) logline.Line {
+		l := lineAt(0, "")
+		l.Text = text
+		return l
+	}
+	for _, text := range []string{"good1", strings.Repeat("secret-huge", 400000), "good2", "secret-bad", "good3"} {
+		if err := c.Send(line(text)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	drain(t, c)
+	var texts []string
+	for _, l := range col.get() {
+		texts = append(texts, l.Text)
+	}
+	if want := []string{"good1", "good2", "good3"}; !reflect.DeepEqual(texts, want) {
+		t.Errorf("stored %q, want %q", texts, want)
+	}
+	out := msgs.String()
+	if n := strings.Count(out, "\n"); n != 2 {
+		t.Errorf("messages = %q, want one per dropped line", out)
+	}
+	if strings.Contains(out, "secret") || !strings.Contains(out, `"web"`) {
+		t.Errorf("messages = %q: want the container and no text", out)
+	}
+}
+
+func TestClientRefusedAgent(t *testing.T) {
+	h := startTLS(t)
+	good := h.enrolled(t, "vps-1")
+	revoked := h.enrolled(t, "vps-2")
+	if err := h.agents.st.RevokeAgent(context.Background(), "vps-2", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name, fp, key, want string
+	}{
+		{"unknown key", h.fp, "not-a-key", "refused this agent"},
+		{"revoked agent", h.fp, revoked, "agent revoked"},
+		{"wrong certificate", strings.Repeat("cd", 32), good, "does not match"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			before := h.agents.lookups.Load()
+			var msgs safeBuf
+			r := newRefusal()
+			c := DialTLS(context.Background(), h.addr, tc.fp, tc.key, &msgs, r.fn)
+			defer c.Close()
+			c.Send(lineAt(0, ""))
+			err := r.waitRefused(t, c)
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("err = %v, want %q", err, tc.want)
+			}
+			if sendErr := c.Send(lineAt(1, "")); sendErr == nil || sendErr.Error() != err.Error() {
+				t.Errorf("Send after refusal = %v", sendErr)
+			}
+			if dErr := c.Drain(context.Background()); dErr == nil || dErr.Error() != err.Error() {
+				t.Errorf("Drain after refusal = %v", dErr)
+			}
+			time.Sleep(700 * time.Millisecond) // longer than the first wait of 250 ms
+			if n := r.calls.Load(); n != 1 {
+				t.Errorf("onRefused ran %d times", n)
+			}
+			if tc.name != "wrong certificate" {
+				if n := h.agents.lookups.Load() - before; n != 1 {
+					t.Errorf("the hub checked the key %d times, want 1 (no second try)", n)
+				}
+			}
+			if strings.Contains(msgs.String(), "lost connection") {
+				t.Errorf("a refusal wrote a lost message: %q", msgs.String())
+			}
+			if strings.Contains(msgs.String(), tc.key) {
+				t.Errorf("messages hold the key: %q", msgs.String())
+			}
+		})
+	}
+
+	t.Run("a Send at the limit waits for onRefused", func(t *testing.T) {
+		called := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		onRefused := func() {
+			once.Do(func() { close(called) })
+			<-release
+		}
+		c := newClient(context.Background(), h.addr, &safeBuf{}, options{
+			fingerprint: h.fp, key: "not-a-key", onRefused: onRefused, limit: 600})
+		defer c.Close()
+		if err := c.Send(lineAt(0, "")); err != nil { // 513 bytes: kept
+			t.Fatal(err)
+		}
+		res := make(chan error, 1)
+		go func() { res <- c.Send(lineAt(1, "")) }() // does not fit: waits
+		select {
+		case <-called:
+		case <-time.After(10 * time.Second):
+			t.Fatal("onRefused never ran")
+		}
+		select {
+		case err := <-res:
+			t.Fatalf("Send returned %v while onRefused was still running", err)
+		case <-time.After(200 * time.Millisecond):
+		}
+		close(release)
+		select {
+		case err := <-res:
+			if err == nil || !strings.Contains(err.Error(), "refused") {
+				t.Errorf("Send = %v, want the refusal", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Send never returned after onRefused did")
+		}
+	})
+}
+
+func TestClientCloseOnCancel(t *testing.T) {
+	addr, _ := startServer(t, blockSink{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := newClient(ctx, addr, &safeBuf{}, options{limit: 1000})
+	if err := c.Send(lineAt(0, "")); err != nil {
+		t.Fatal(err)
+	}
+	res := make(chan error, 1)
+	go func() { res <- c.Send(lineAt(1, "")) }() // blocked at the limit
+	select {
+	case err := <-res:
+		t.Fatalf("Send returned %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case <-res:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Send still blocked after cancel")
+	}
+	closed := make(chan struct{})
+	go func() { c.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close took over 2s")
+	}
 }

@@ -94,8 +94,13 @@ type Line struct {
 	ComposeProject string `protobuf:"bytes,8,opt,name=compose_project,json=composeProject,proto3" json:"compose_project,omitempty"`
 	// compose_service is the Docker Compose service. Empty means unknown.
 	ComposeService string `protobuf:"bytes,9,opt,name=compose_service,json=composeService,proto3" json:"compose_service,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// occurrence says which of several identical lines this is: 1 for the first
+	// line of this stream with this time and text in the container's log, 2 for
+	// the second, and so on. 0 means unknown: the hub stores the line without
+	// looking for a repeat.
+	Occurrence    uint32 `protobuf:"varint,10,opt,name=occurrence,proto3" json:"occurrence,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Line) Reset() {
@@ -191,6 +196,60 @@ func (x *Line) GetComposeService() string {
 	return ""
 }
 
+func (x *Line) GetOccurrence() uint32 {
+	if x != nil {
+		return x.Occurrence
+	}
+	return 0
+}
+
+// Ack tells the agent how many lines of its Deliver stream the hub has
+// handled, which means stored or recognised as already stored.
+type Ack struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// lines counts from the start of this stream and never goes down.
+	Lines         uint64 `protobuf:"varint,1,opt,name=lines,proto3" json:"lines,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Ack) Reset() {
+	*x = Ack{}
+	mi := &file_logs_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Ack) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Ack) ProtoMessage() {}
+
+func (x *Ack) ProtoReflect() protoreflect.Message {
+	mi := &file_logs_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Ack.ProtoReflect.Descriptor instead.
+func (*Ack) Descriptor() ([]byte, []int) {
+	return file_logs_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *Ack) GetLines() uint64 {
+	if x != nil {
+		return x.Lines
+	}
+	return 0
+}
+
 // PushReply is sent once, when the agent ends its stream cleanly.
 type PushReply struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -200,7 +259,7 @@ type PushReply struct {
 
 func (x *PushReply) Reset() {
 	*x = PushReply{}
-	mi := &file_logs_proto_msgTypes[1]
+	mi := &file_logs_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -212,7 +271,7 @@ func (x *PushReply) String() string {
 func (*PushReply) ProtoMessage() {}
 
 func (x *PushReply) ProtoReflect() protoreflect.Message {
-	mi := &file_logs_proto_msgTypes[1]
+	mi := &file_logs_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -225,7 +284,7 @@ func (x *PushReply) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PushReply.ProtoReflect.Descriptor instead.
 func (*PushReply) Descriptor() ([]byte, []int) {
-	return file_logs_proto_rawDescGZIP(), []int{1}
+	return file_logs_proto_rawDescGZIP(), []int{2}
 }
 
 // EnrollRequest swaps a join token for an agent key.
@@ -241,7 +300,7 @@ type EnrollRequest struct {
 
 func (x *EnrollRequest) Reset() {
 	*x = EnrollRequest{}
-	mi := &file_logs_proto_msgTypes[2]
+	mi := &file_logs_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -253,7 +312,7 @@ func (x *EnrollRequest) String() string {
 func (*EnrollRequest) ProtoMessage() {}
 
 func (x *EnrollRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_logs_proto_msgTypes[2]
+	mi := &file_logs_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -266,7 +325,7 @@ func (x *EnrollRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnrollRequest.ProtoReflect.Descriptor instead.
 func (*EnrollRequest) Descriptor() ([]byte, []int) {
-	return file_logs_proto_rawDescGZIP(), []int{2}
+	return file_logs_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *EnrollRequest) GetTokenSecret() string {
@@ -294,7 +353,7 @@ type EnrollReply struct {
 
 func (x *EnrollReply) Reset() {
 	*x = EnrollReply{}
-	mi := &file_logs_proto_msgTypes[3]
+	mi := &file_logs_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -306,7 +365,7 @@ func (x *EnrollReply) String() string {
 func (*EnrollReply) ProtoMessage() {}
 
 func (x *EnrollReply) ProtoReflect() protoreflect.Message {
-	mi := &file_logs_proto_msgTypes[3]
+	mi := &file_logs_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -319,7 +378,7 @@ func (x *EnrollReply) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnrollReply.ProtoReflect.Descriptor instead.
 func (*EnrollReply) Descriptor() ([]byte, []int) {
-	return file_logs_proto_rawDescGZIP(), []int{3}
+	return file_logs_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *EnrollReply) GetAgentKey() string {
@@ -334,7 +393,7 @@ var File_logs_proto protoreflect.FileDescriptor
 const file_logs_proto_rawDesc = "" +
 	"\n" +
 	"\n" +
-	"logs.proto\x12\x11logsaggregator.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xba\x02\n" +
+	"logs.proto\x12\x11logsaggregator.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"\xda\x02\n" +
 	"\x04Line\x12.\n" +
 	"\x04time\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\x04time\x12\x1c\n" +
 	"\tcontainer\x18\x02 \x01(\tR\tcontainer\x121\n" +
@@ -344,7 +403,13 @@ const file_logs_proto_rawDesc = "" +
 	"\fcontainer_id\x18\x06 \x01(\tR\vcontainerId\x12\x14\n" +
 	"\x05image\x18\a \x01(\tR\x05image\x12'\n" +
 	"\x0fcompose_project\x18\b \x01(\tR\x0ecomposeProject\x12'\n" +
-	"\x0fcompose_service\x18\t \x01(\tR\x0ecomposeService\"\v\n" +
+	"\x0fcompose_service\x18\t \x01(\tR\x0ecomposeService\x12\x1e\n" +
+	"\n" +
+	"occurrence\x18\n" +
+	" \x01(\rR\n" +
+	"occurrence\"\x1b\n" +
+	"\x03Ack\x12\x14\n" +
+	"\x05lines\x18\x01 \x01(\x04R\x05lines\"\v\n" +
 	"\tPushReply\"F\n" +
 	"\rEnrollRequest\x12!\n" +
 	"\ftoken_secret\x18\x01 \x01(\tR\vtokenSecret\x12\x12\n" +
@@ -354,9 +419,10 @@ const file_logs_proto_rawDesc = "" +
 	"\x06Stream\x12\x16\n" +
 	"\x12STREAM_UNSPECIFIED\x10\x00\x12\x11\n" +
 	"\rSTREAM_STDOUT\x10\x01\x12\x11\n" +
-	"\rSTREAM_STDERR\x10\x022\x92\x01\n" +
+	"\rSTREAM_STDERR\x10\x022\xd2\x01\n" +
 	"\x03Hub\x12?\n" +
-	"\x04Push\x12\x17.logsaggregator.v1.Line\x1a\x1c.logsaggregator.v1.PushReply(\x01\x12J\n" +
+	"\x04Push\x12\x17.logsaggregator.v1.Line\x1a\x1c.logsaggregator.v1.PushReply(\x01\x12>\n" +
+	"\aDeliver\x12\x17.logsaggregator.v1.Line\x1a\x16.logsaggregator.v1.Ack(\x010\x01\x12J\n" +
 	"\x06Enroll\x12 .logsaggregator.v1.EnrollRequest\x1a\x1e.logsaggregator.v1.EnrollReplyB?Z=github.com/samred-adebayo/logs-aggregator/proto/logsv1;logsv1b\x06proto3"
 
 var (
@@ -372,24 +438,27 @@ func file_logs_proto_rawDescGZIP() []byte {
 }
 
 var file_logs_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_logs_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
+var file_logs_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
 var file_logs_proto_goTypes = []any{
 	(Stream)(0),                   // 0: logsaggregator.v1.Stream
 	(*Line)(nil),                  // 1: logsaggregator.v1.Line
-	(*PushReply)(nil),             // 2: logsaggregator.v1.PushReply
-	(*EnrollRequest)(nil),         // 3: logsaggregator.v1.EnrollRequest
-	(*EnrollReply)(nil),           // 4: logsaggregator.v1.EnrollReply
-	(*timestamppb.Timestamp)(nil), // 5: google.protobuf.Timestamp
+	(*Ack)(nil),                   // 2: logsaggregator.v1.Ack
+	(*PushReply)(nil),             // 3: logsaggregator.v1.PushReply
+	(*EnrollRequest)(nil),         // 4: logsaggregator.v1.EnrollRequest
+	(*EnrollReply)(nil),           // 5: logsaggregator.v1.EnrollReply
+	(*timestamppb.Timestamp)(nil), // 6: google.protobuf.Timestamp
 }
 var file_logs_proto_depIdxs = []int32{
-	5, // 0: logsaggregator.v1.Line.time:type_name -> google.protobuf.Timestamp
+	6, // 0: logsaggregator.v1.Line.time:type_name -> google.protobuf.Timestamp
 	0, // 1: logsaggregator.v1.Line.stream:type_name -> logsaggregator.v1.Stream
 	1, // 2: logsaggregator.v1.Hub.Push:input_type -> logsaggregator.v1.Line
-	3, // 3: logsaggregator.v1.Hub.Enroll:input_type -> logsaggregator.v1.EnrollRequest
-	2, // 4: logsaggregator.v1.Hub.Push:output_type -> logsaggregator.v1.PushReply
-	4, // 5: logsaggregator.v1.Hub.Enroll:output_type -> logsaggregator.v1.EnrollReply
-	4, // [4:6] is the sub-list for method output_type
-	2, // [2:4] is the sub-list for method input_type
+	1, // 3: logsaggregator.v1.Hub.Deliver:input_type -> logsaggregator.v1.Line
+	4, // 4: logsaggregator.v1.Hub.Enroll:input_type -> logsaggregator.v1.EnrollRequest
+	3, // 5: logsaggregator.v1.Hub.Push:output_type -> logsaggregator.v1.PushReply
+	2, // 6: logsaggregator.v1.Hub.Deliver:output_type -> logsaggregator.v1.Ack
+	5, // 7: logsaggregator.v1.Hub.Enroll:output_type -> logsaggregator.v1.EnrollReply
+	5, // [5:8] is the sub-list for method output_type
+	2, // [2:5] is the sub-list for method input_type
 	2, // [2:2] is the sub-list for extension type_name
 	2, // [2:2] is the sub-list for extension extendee
 	0, // [0:2] is the sub-list for field type_name
@@ -406,7 +475,7 @@ func file_logs_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_logs_proto_rawDesc), len(file_logs_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   4,
+			NumMessages:   5,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

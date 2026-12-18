@@ -572,3 +572,62 @@ func TestRunCarriesContainerInfo(t *testing.T) {
 		}
 	}
 }
+
+// blockingSink blocks every Send until release is closed, like a hub
+// client that is at its limit while the hub is away.
+type blockingSink struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingSink) Send(logline.Line) error {
+	b.once.Do(func() { close(b.entered) })
+	<-b.release
+	return nil
+}
+
+func TestRunStartWhileSinkBlocked(t *testing.T) {
+	f := newFake()
+	f.running = []string{"a", "b"}
+	pa, pb := f.pipe("a"), f.pipe("b")
+	pc := f.pipe("c")
+	sink := &blockingSink{entered: make(chan struct{}), release: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	out, errOut := &safeBuf{}, &safeBuf{}
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, f, sink, out, errOut) }()
+	t.Cleanup(func() {
+		select {
+		case <-sink.release:
+		default:
+			close(sink.release)
+		}
+	})
+
+	go pa.Write(stamped(t1, "stuck"))
+	select {
+	case <-sink.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the sink was never reached")
+	}
+	// The sink is blocked now. A container stops, and the loop must still say so.
+	pb.Close()
+	waitFor(t, out, "container \"name-b\" stopped\n")
+	// Another container starts, and its logs must still be opened.
+	f.starts <- "c"
+	waitUntil(t, func() bool { return f.calls("c") == 1 }, "the logs of c to be opened")
+	_ = pc
+
+	cancel()
+	close(sink.release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Run did not return within 1s after cancel")
+	}
+}

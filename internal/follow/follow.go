@@ -48,10 +48,31 @@ func Follow(ctx context.Context, src LogSource, container string, sink logline.S
 	return err
 }
 
+// occurrences numbers the identical lines of one output stream (ADR 0035). It
+// keeps the last time seen and a count per text at that time, and starts
+// again when the time changes.
+type occurrences struct {
+	t      time.Time
+	counts map[string]uint32
+}
+
+// next returns how many lines with this time and text have been seen,
+// including this one.
+func (o *occurrences) next(t time.Time, text string) uint32 {
+	if o.counts == nil || !t.Equal(o.t) {
+		o.t = t
+		o.counts = map[string]uint32{}
+	}
+	o.counts[text]++
+	return o.counts[text]
+}
+
 // Stream sends the container's lines to sink like Follow, starting after from:
 // lines already sent (earlier than from.Time, or the first from.Seen
 // lines stamped exactly from.Time) are skipped. Each line is handed over
-// with one sink.Send call. It writes no stopped message. It returns the position
+// with one sink.Send call, and carries its Occurrence: the number of lines of
+// the same output stream with the same time and text read so far, this one
+// included. It writes no stopped message. It returns the position
 // reached, and a nil error on a clean end or when ctx is cancelled.
 func Stream(ctx context.Context, src LogSource, container string, info logline.ContainerInfo, from Position, sink logline.Sink) (Position, error) {
 	pos := from
@@ -77,11 +98,20 @@ func Stream(ctx context.Context, src LogSource, container string, info logline.C
 	}()
 
 	skipped := 0
+	counters := map[logstream.Stream]*occurrences{}
 	err = logstream.Split(rc, func(l logstream.Line) error {
 		t, text, err := logstream.CutTimestamp(l.Text)
 		if err != nil {
 			return err
 		}
+		// Every line is counted, also the ones skipped below, so that a resumed
+		// read numbers the lines as the first read did.
+		oc := counters[l.Stream]
+		if oc == nil {
+			oc = &occurrences{}
+			counters[l.Stream] = oc
+		}
+		n := oc.next(t, text)
 		if t.Before(from.Time) {
 			return nil
 		}
@@ -93,6 +123,7 @@ func Stream(ctx context.Context, src LogSource, container string, info logline.C
 			Time: t, Container: info.Name, Stream: l.Stream, Text: text,
 			ContainerID: info.ID, Image: info.Image,
 			ComposeProject: info.ComposeProject, ComposeService: info.ComposeService,
+			Occurrence: n,
 		}); err != nil {
 			return err
 		}

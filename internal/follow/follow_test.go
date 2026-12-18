@@ -402,3 +402,68 @@ func TestStreamCarriesContainerInfo(t *testing.T) {
 		t.Errorf("Follow lines = %+v", col2.lines)
 	}
 }
+
+func streamLines(t *testing.T, from Position, in ...[]byte) []logline.Line {
+	t.Helper()
+	var col collectSink
+	src := &fakeSource{r: io.NopCloser(bytes.NewReader(bytes.Join(in, nil)))}
+	if _, err := Stream(context.Background(), src, "c1", logline.ContainerInfo{Name: "web"}, from, &col); err != nil {
+		t.Fatal(err)
+	}
+	return col.lines
+}
+
+func occNumbers(ls []logline.Line) []uint32 {
+	var o []uint32
+	for _, l := range ls {
+		o = append(o, l.Occurrence)
+	}
+	return o
+}
+
+func TestStreamOccurrence(t *testing.T) {
+	eq := func(got, want []uint32) bool {
+		if len(got) != len(want) {
+			return false
+		}
+		for i := range got {
+			if got[i] != want[i] {
+				return false
+			}
+		}
+		return true
+	}
+	t.Run("twins", func(t *testing.T) {
+		got := occNumbers(streamLines(t, Position{},
+			stamped(1, r1, "a"), stamped(1, r1, "a"), stamped(1, r1, "b"), stamped(1, r1, "a"), stamped(1, r2, "a")))
+		if want := []uint32{1, 2, 1, 3, 1}; !eq(got, want) {
+			t.Errorf("occurrences = %v, want %v", got, want)
+		}
+	})
+	t.Run("streams count apart", func(t *testing.T) {
+		got := occNumbers(streamLines(t, Position{},
+			stamped(1, r1, "a"), stamped(2, r1, "a"), stamped(1, r1, "a"), stamped(2, r1, "a")))
+		if want := []uint32{1, 1, 2, 2}; !eq(got, want) {
+			t.Errorf("occurrences = %v, want %v", got, want)
+		}
+	})
+	t.Run("resume gives the same numbers", func(t *testing.T) {
+		in := [][]byte{stamped(1, r1, "a"), stamped(1, r2, "a"), stamped(1, r2, "a"), stamped(1, r3, "a")}
+		all := streamLines(t, Position{}, in...)
+		if want := []uint32{1, 1, 2, 1}; !eq(occNumbers(all), want) {
+			t.Fatalf("occurrences = %v, want %v", occNumbers(all), want)
+		}
+		// Resume after the first r2 line: the twin is still number 2.
+		got := streamLines(t, Position{mustTime(t, r2), 1}, in[1:]...)
+		if want := []uint32{2, 1}; !eq(occNumbers(got), want) {
+			t.Errorf("resumed occurrences = %v, want %v", occNumbers(got), want)
+		}
+	})
+	t.Run("interleaved streams out of time order", func(t *testing.T) {
+		got := streamLines(t, Position{},
+			stamped(1, r2, "a"), stamped(2, r1, "a"), stamped(2, r1, "a"), stamped(1, r2, "a"), stamped(2, r3, "a"), stamped(1, r3, "a"))
+		if want := []uint32{1, 1, 2, 2, 1, 1}; !eq(occNumbers(got), want) {
+			t.Errorf("occurrences = %v, want %v", occNumbers(got), want)
+		}
+	})
+}

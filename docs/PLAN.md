@@ -47,9 +47,9 @@ Big or hard-to-undo choices get an ADR in `docs/adr/`, drafted in the plan of th
 10. Retention: the hub deletes lines by age only, 30 days unless `-retention` says otherwise (`0` switches it off), in small batches once at start and then every hour, and reuses the freed space. See [ADR 0033](adr/0033-delete-lines-by-age.md).
 11. The hub serves stored lines to the page as a JSON API over `net/http`, on a second loopback listener. See [ADR 0030](adr/0030-serve-json-api-over-http.md).
 12. Agent auth and encryption: the hub makes its own TLS certificate, an agent joins with a one-time token that carries that certificate's fingerprint and swaps it for its own key, and the host name comes from the agent's credential. See [ADR 0036](adr/0036-enrol-agents-with-join-token-and-pinned-certificate.md).
+13. The agent keeps unsent lines in memory (up to 16 MiB), reconnects with a growing wait and resends them, and the hub stores a repeated line once. See [ADR 0035](adr/0035-deliver-lines-at-least-once-store-them-once.md).
 
 **Still open (each one an ADR):**
-- **Delivery guarantee:** when the link drops, are lines lost, or resent (and possibly duplicated)? Where does the agent buffer, and how much? Settled in Phase 7.
 - **Live tail to the browser:** SSE or WebSocket? Settled in Phase 6.
 - **Licence** before going public (MIT, Apache-2.0, AGPL, …). Settled in Phase 11.
 
@@ -87,7 +87,7 @@ Each phase becomes one or more issues. The factory builds each from a plan I app
 
 **Phase 7: don't lose lines.** Kill the link or the hub for a minute; when it comes back, the lines from that minute arrive.
 - Learn: reconnecting with backoff, buffering, at-least-once delivery, duplicates.
-- ADR: delivery guarantee.
+- ADR: delivery guarantee, settled in [ADR 0035](adr/0035-deliver-lines-at-least-once-store-them-once.md).
 
 **Phase 8: secure it.** Encrypted link, only my agent accepted, UI behind a login.
 - Learn: TLS in Go and gRPC, token or mTLS auth.

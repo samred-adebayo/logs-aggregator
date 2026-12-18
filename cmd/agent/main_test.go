@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -199,55 +200,6 @@ func TestRun(t *testing.T) {
 		}
 		if errb.Len() != 0 {
 			t.Errorf("stderr = %q", errb.String())
-		}
-	})
-	t.Run("hub unreachable", func(t *testing.T) {
-		addr := closedAddr(t)
-		src := &fakeSource{r: io.NopCloser(strings.NewReader(""))}
-		var out, errb bytes.Buffer
-		start := time.Now()
-		code := run(context.Background(), []string{"-hub", addr, "c1"}, src, &out, &errb)
-		if code != 1 {
-			t.Errorf("code = %d", code)
-		}
-		if d := time.Since(start); d > 6*time.Second {
-			t.Errorf("took %v", d)
-		}
-		if s := errb.String(); strings.Count(s, "\n") != 1 || !strings.Contains(s, addr) {
-			t.Errorf("stderr = %q", s)
-		}
-		if src.logsCalls.Load() != 0 || src.nameCalls.Load() != 0 {
-			t.Errorf("source used: Logs %d, Name %d", src.logsCalls.Load(), src.nameCalls.Load())
-		}
-	})
-	t.Run("hub lost", func(t *testing.T) {
-		addr, stop, _ := startHub(t)
-		pr, pw := io.Pipe()
-		defer pw.Close()
-		src := &fakeSource{r: pr}
-		var out, errb safeBuf
-		codes := make(chan int, 1)
-		go func() { codes <- run(context.Background(), []string{"-hub", addr, "c1"}, src, &out, &errb) }()
-		waitFor(t, func() bool { return src.logsCalls.Load() > 0 })
-		stop()
-		var code int
-		deadline := time.After(10 * time.Second)
-	loop:
-		for i := 0; ; i++ {
-			go pw.Write(frame(1, fmt.Sprintf("2026-12-06T14:50:39.%09dZ hi\n", i)))
-			select {
-			case code = <-codes:
-				break loop
-			case <-deadline:
-				t.Fatal("run did not return")
-			case <-time.After(10 * time.Millisecond):
-			}
-		}
-		if code != 1 {
-			t.Errorf("code = %d", code)
-		}
-		if s := errb.String(); strings.Count(s, "\n") != 1 || !strings.Contains(s, addr) || strings.Contains(s, "agent: container") {
-			t.Errorf("stderr = %q", s)
 		}
 	})
 	t.Run("hub cancel", func(t *testing.T) {
@@ -545,6 +497,7 @@ type tlsHub struct {
 	st           *store.Store
 	errs         *safeBuf
 	col          *collector
+	toStore      bool // lines go to the store instead of col
 	cancel       context.CancelFunc
 	done         chan error
 }
@@ -552,6 +505,15 @@ type tlsHub struct {
 func startTLSHub(t *testing.T, dir string) *tlsHub {
 	t.Helper()
 	h := &tlsHub{dir: dir, pem: filepath.Join(dir, "hub.pem"), db: filepath.Join(dir, "t.db"), errs: &safeBuf{}, col: &collector{}}
+	h.start(t)
+	t.Cleanup(h.stop)
+	return h
+}
+
+// startTLSStoreHub is startTLSHub with the lines stored in the hub's store file.
+func startTLSStoreHub(t *testing.T, dir string) *tlsHub {
+	t.Helper()
+	h := &tlsHub{dir: dir, pem: filepath.Join(dir, "hub.pem"), db: filepath.Join(dir, "t.db"), errs: &safeBuf{}, col: &collector{}, toStore: true}
 	h.start(t)
 	t.Cleanup(h.stop)
 	return h
@@ -566,15 +528,17 @@ func (h *tlsHub) start(t *testing.T) {
 	if h.st, err = store.Open(h.db); err != nil {
 		t.Fatal(err)
 	}
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	// A restarted hub listens on the address it had, so agents find it again.
+	lis := listenAt(t, h.addr)
 	h.fp, h.addr = fp, lis.Addr().String()
 	var ctx context.Context
 	ctx, h.cancel = context.WithCancel(context.Background())
 	h.done = make(chan error, 1)
-	go func() { h.done <- hub.ServeTLS(ctx, lis, cert, h.st, h.col, h.errs) }()
+	var sink logline.Sink = h.col
+	if h.toStore {
+		sink = h.st
+	}
+	go func() { h.done <- hub.ServeTLS(ctx, lis, cert, h.st, sink, h.errs) }()
 }
 
 func (h *tlsHub) stop() {
@@ -970,6 +934,68 @@ func TestNoSecretsInOutput(t *testing.T) {
 	secrets = append(secrets, wrongKey)
 	collect(runAgent(t, "-hub", h.addr, "-key-file", writeFile(t, dir, "k7", `{"key":"`+wrongKey+`","fingerprint":"`+h.fp+`","host":"x"}`), "c1"))
 	collect(runAgent(t, "-hub", h.addr, "-key-file", writeFile(t, dir, "k8", "damaged "+wrongKey), "c1"))
+
+	// An outage of a running agent: its lost and back messages.
+	kfo := enrolledAgent(t, h, "outage-host")
+	credo, _ := enroll.LoadCredential(kfo)
+	secrets = append(secrets, credo.Key)
+	osrc := newHist("c1")
+	olog := osrc.log("c1")
+	olog.write(hline(0))
+	before := len(h.col.get())
+	ro := startRun(t, osrc, "-hub", h.addr, "-key-file", kfo)
+	waitLong(t, "the first line", func() bool { return len(h.col.get()) == before+1 })
+	h.stop()
+	olog.write(hline(1))
+	waitLong(t, "the lost message", func() bool { return strings.Contains(ro.errb.String(), "lost connection") })
+	h.start(t)
+	waitLong(t, "the back message", func() bool { return strings.Contains(ro.errb.String(), "is back") })
+	// A refusal on reconnect: revoked while the hub is away.
+	h.stop()
+	olog.write(hline(2))
+	st, err := store.Open(h.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RevokeAgent(context.Background(), "outage-host", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	h.start(t)
+	if code := ro.wait(t, 30*time.Second); code != 1 {
+		t.Errorf("revoked agent: code = %d", code)
+	}
+	all = append(all, ro.out.String(), ro.errb.String())
+
+	// A wrong certificate with a saved key.
+	badfp := enroll.Credential{Key: credo.Key, Fingerprint: strings.Repeat("cd", 32), Host: "outage-host"}
+	kfw := filepath.Join(dir, "wrongcert.key")
+	if err := enroll.SaveCredential(kfw, badfp); err != nil {
+		t.Fatal(err)
+	}
+	osrcw := newHist("c1")
+	osrcw.log("c1").write(hline(0))
+	rw := startRun(t, osrcw, "-hub", h.addr, "-key-file", kfw)
+	if code := rw.wait(t, 30*time.Second); code != 1 {
+		t.Errorf("wrong certificate: code = %d, stderr = %q", code, rw.errb.String())
+	}
+	all = append(all, rw.out.String(), rw.errb.String())
+
+	// A dropped line: its text must not appear anywhere.
+	kfd := enrolledAgent(t, h, "drop-host")
+	credd, _ := enroll.LoadCredential(kfd)
+	dropText := "DROPPED-" + strings.Repeat("secret-line-text ", 300000)
+	secrets = append(secrets, credd.Key, "DROPPED-", "secret-line-text")
+	dsrc := newHist("c1")
+	dlogc := dsrc.log("c1")
+	dlogc.write(frame(1, stamp(0)+" "+dropText+"\n"))
+	dlogc.write(hline(1))
+	before = len(h.col.get())
+	rd := startRun(t, dsrc, "-hub", h.addr, "-key-file", kfd)
+	waitLong(t, "the good line", func() bool { return len(h.col.get()) == before+1 })
+	waitLong(t, "the dropped message", func() bool { return strings.Contains(rd.errb.String(), "dropped a line") })
+	rd.stop(t)
+	all = append(all, rd.out.String(), rd.errb.String())
 	all = append(all, h.errs.String())
 
 	for _, text := range all {
@@ -979,4 +1005,584 @@ func TestNoSecretsInOutput(t *testing.T) {
 			}
 		}
 	}
+}
+
+// ---- Hub away, resend, repeats (ADR 0035) ----
+
+// listenAt listens on addr, trying again for a few seconds because a stopped
+// hub's port may take a moment to free. An empty addr picks a free port.
+func listenAt(t *testing.T, addr string) net.Listener {
+	t.Helper()
+	if addr == "" {
+		addr = "127.0.0.1:0"
+	}
+	var lis net.Listener
+	var err error
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if lis, err = net.Listen("tcp", addr); err == nil {
+			return lis
+		}
+	}
+	t.Fatal(err)
+	return nil
+}
+
+// waitLong polls until cond holds, for up to 30 seconds.
+func waitLong(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if cond() {
+			return
+		}
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// dlog is one container's log as Docker keeps it: every reader starts at the
+// first line, and sees lines written later.
+type dlog struct {
+	mu    sync.Mutex
+	cond  *sync.Cond
+	data  []byte
+	ended bool
+}
+
+func newDlog() *dlog {
+	l := &dlog{}
+	l.cond = sync.NewCond(&l.mu)
+	return l
+}
+
+func (l *dlog) write(b []byte) {
+	l.mu.Lock()
+	l.data = append(l.data, b...)
+	l.cond.Broadcast()
+	l.mu.Unlock()
+}
+
+// end makes readers return EOF once they have read everything: the container
+// stopped.
+func (l *dlog) end() {
+	l.mu.Lock()
+	l.ended = true
+	l.cond.Broadcast()
+	l.mu.Unlock()
+}
+
+type dreader struct {
+	l      *dlog
+	off    int
+	closed bool
+}
+
+func (r *dreader) Read(p []byte) (int, error) {
+	r.l.mu.Lock()
+	defer r.l.mu.Unlock()
+	for r.off >= len(r.l.data) && !r.l.ended && !r.closed {
+		r.l.cond.Wait()
+	}
+	if r.closed {
+		return 0, io.ErrClosedPipe
+	}
+	if r.off >= len(r.l.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.l.data[r.off:])
+	r.off += n
+	return n, nil
+}
+
+func (r *dreader) Close() error {
+	r.l.mu.Lock()
+	r.closed = true
+	r.l.cond.Broadcast()
+	r.l.mu.Unlock()
+	return nil
+}
+
+// histSource is a Docker that remembers each container's log, so a restarted
+// agent reads everything again, as it does from the real one.
+type histSource struct {
+	mu     sync.Mutex
+	logs   map[string]*dlog
+	names  map[string]string // container id -> name; default "web"
+	ids    []string          // running at start
+	starts chan string
+}
+
+func newHist(ids ...string) *histSource {
+	h := &histSource{logs: map[string]*dlog{}, names: map[string]string{}, ids: ids, starts: make(chan string, 8)}
+	for _, id := range ids {
+		h.logs[id] = newDlog()
+	}
+	return h
+}
+
+func (h *histSource) log(id string) *dlog {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.logs[id] == nil {
+		h.logs[id] = newDlog()
+	}
+	return h.logs[id]
+}
+
+// start adds a container that starts while the agent runs.
+func (h *histSource) start(id string) *dlog {
+	l := h.log(id)
+	h.starts <- id
+	return l
+}
+
+func (h *histSource) Running(context.Context) ([]string, error) { return h.ids, nil }
+
+func (h *histSource) Starts(context.Context) (<-chan string, <-chan error) {
+	return h.starts, make(chan error, 1)
+}
+
+func (h *histSource) Inspect(_ context.Context, id string) (logline.ContainerInfo, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	name := "web"
+	if n, ok := h.names[id]; ok {
+		name = n
+	}
+	return logline.ContainerInfo{Name: name, ID: "id-" + id, Image: "img:1"}, nil
+}
+
+func (h *histSource) DaemonName(context.Context) (string, error) { return "docker-host", nil }
+
+func (h *histSource) Logs(_ context.Context, id string, _ time.Time) (io.ReadCloser, error) {
+	return &dreader{l: h.log(id)}, nil
+}
+
+func stamp(i int) string {
+	return time.Date(2026, 12, 6, 14, 0, 0, i*1000, time.UTC).Format("2006-01-02T15:04:05.000000000Z")
+}
+
+// hline is line i of a log: its time grows with i.
+func hline(i int) []byte { return frame(1, fmt.Sprintf("%s msg %d\n", stamp(i), i)) }
+
+func texts(from, to int) []string {
+	var out []string
+	for i := from; i < to; i++ {
+		out = append(out, fmt.Sprint("msg ", i))
+	}
+	return out
+}
+
+// running is an agent started in the background.
+type running struct {
+	cancel context.CancelFunc
+	code   chan int
+	out    *safeBuf
+	errb   *safeBuf
+}
+
+func startRun(t *testing.T, src source, args ...string) *running {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &running{cancel: cancel, code: make(chan int, 1), out: &safeBuf{}, errb: &safeBuf{}}
+	go func() { r.code <- run(ctx, args, src, r.out, r.errb) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case c := <-r.code:
+			r.code <- c
+		case <-time.After(10 * time.Second):
+		}
+	})
+	return r
+}
+
+// returned reports the exit code if the agent has returned.
+func (r *running) returned() (int, bool) {
+	select {
+	case c := <-r.code:
+		r.code <- c
+		return c, true
+	default:
+		return 0, false
+	}
+}
+
+func (r *running) wait(t *testing.T, d time.Duration) int {
+	t.Helper()
+	select {
+	case c := <-r.code:
+		r.code <- c
+		return c
+	case <-time.After(d):
+		t.Fatalf("the agent did not return within %v; stderr = %q", d, r.errb.String())
+	}
+	return -1
+}
+
+func (r *running) stop(t *testing.T) int {
+	r.cancel()
+	return r.wait(t, 10*time.Second)
+}
+
+// plainHub is a plaintext hub on a real store file that can be stopped and
+// started again on the same file and address.
+type plainHub struct {
+	db, addr string
+	st       *store.Store
+	cancel   context.CancelFunc
+	done     chan struct{}
+}
+
+func newPlainHub(t *testing.T) *plainHub {
+	t.Helper()
+	h := &plainHub{db: filepath.Join(t.TempDir(), "t.db")}
+	h.start(t)
+	t.Cleanup(h.stop)
+	return h
+}
+
+func (h *plainHub) start(t *testing.T) {
+	t.Helper()
+	var err error
+	if h.st, err = store.Open(h.db); err != nil {
+		t.Fatal(err)
+	}
+	lis := listenAt(t, h.addr)
+	h.addr = lis.Addr().String()
+	var ctx context.Context
+	ctx, h.cancel = context.WithCancel(context.Background())
+	h.done = make(chan struct{})
+	go func() { hub.Serve(ctx, lis, h.st, io.Discard); close(h.done) }()
+}
+
+func (h *plainHub) stop() {
+	if h.cancel != nil {
+		h.cancel()
+		<-h.done
+		h.st.Close()
+		h.cancel = nil
+	}
+}
+
+// all returns every line of container "web" in the store, oldest first.
+func (h *plainHub) all(t *testing.T) []logline.Line {
+	t.Helper()
+	got, err := h.st.Last(context.Background(), "", "web", time.Time{}, 1000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+func textsOf(ls []logline.Line) []string {
+	var out []string
+	for _, l := range ls {
+		out = append(out, l.Text)
+	}
+	return out
+}
+
+func TestHubGap(t *testing.T) {
+	h := newPlainHub(t)
+	src := newHist("c1")
+	log := src.log("c1")
+	for i := 0; i < 10; i++ {
+		log.write(hline(i))
+	}
+	r := startRun(t, src, "-hub", h.addr, "-host", "vps-1")
+	waitLong(t, "the first lines to be stored", func() bool { return len(h.all(t)) == 10 })
+
+	h.stop()
+	for i := 10; i < 30; i++ {
+		log.write(hline(i))
+	}
+	waitLong(t, "the agent to notice the loss", func() bool { return strings.Contains(r.errb.String(), "lost connection") })
+	if code, done := r.returned(); done {
+		t.Fatalf("the agent returned %d while the hub was away", code)
+	}
+	h.start(t)
+	for i := 30; i < 40; i++ {
+		log.write(hline(i))
+	}
+	waitLong(t, "every line to be stored", func() bool { return len(h.all(t)) >= 40 })
+	if code, done := r.returned(); done {
+		t.Fatalf("the agent returned %d", code)
+	}
+	if got := textsOf(h.all(t)); !reflect.DeepEqual(got, texts(0, 40)) {
+		t.Errorf("stored %q, want msg 0..39 once each, in order", got)
+	}
+	if code := r.stop(t); code != 0 {
+		t.Errorf("code = %d", code)
+	}
+	if s := r.errb.String(); strings.Count(s, "lost connection") != 1 || strings.Count(s, "is back") != 1 {
+		t.Errorf("stderr = %q, want one lost and one back", s)
+	}
+}
+
+// enrolledAgent enrols host at the hub and returns the path of its key file.
+func enrolledAgent(t *testing.T, h *tlsHub, host string) string {
+	t.Helper()
+	_, secret, err := enroll.NewToken(h.fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := h.st.AddToken(context.Background(), enroll.Hash(secret), now, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	key, err := hub.Enroll(context.Background(), h.addr, h.fp, secret, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kf := filepath.Join(t.TempDir(), "agent.key")
+	if err := enroll.SaveCredential(kf, enroll.Credential{Key: key, Fingerprint: h.fp, Host: host}); err != nil {
+		t.Fatal(err)
+	}
+	return kf
+}
+
+func (h *tlsHub) all(t *testing.T) []logline.Line {
+	t.Helper()
+	got, err := h.st.Last(context.Background(), "", "web", time.Time{}, 1000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+func TestHubGapTLS(t *testing.T) {
+	h := startTLSStoreHub(t, t.TempDir())
+	kf := enrolledAgent(t, h, "vps-1")
+	src := newHist("c1")
+	log := src.log("c1")
+	for i := 0; i < 10; i++ {
+		log.write(hline(i))
+	}
+	r := startRun(t, src, "-hub", h.addr, "-key-file", kf)
+	waitLong(t, "the first lines to be stored", func() bool { return len(h.all(t)) == 10 })
+	h.stop()
+	for i := 10; i < 30; i++ {
+		log.write(hline(i))
+	}
+	waitLong(t, "the agent to notice the loss", func() bool { return strings.Contains(r.errb.String(), "lost connection") })
+	h.start(t)
+	for i := 30; i < 40; i++ {
+		log.write(hline(i))
+	}
+	waitLong(t, "every line to be stored", func() bool { return len(h.all(t)) >= 40 })
+	if code, done := r.returned(); done {
+		t.Fatalf("the agent returned %d", code)
+	}
+	got := h.all(t)
+	if !reflect.DeepEqual(textsOf(got), texts(0, 40)) {
+		t.Errorf("stored %q, want msg 0..39 once each, in order", textsOf(got))
+	}
+	for _, l := range got {
+		if l.Host != "vps-1" {
+			t.Errorf("line %q has host %q, want the enrolled vps-1", l.Text, l.Host)
+		}
+	}
+	if code := r.stop(t); code != 0 {
+		t.Errorf("code = %d", code)
+	}
+}
+
+func TestHubRevokedWhileAway(t *testing.T) {
+	h := startTLSStoreHub(t, t.TempDir())
+	kf := enrolledAgent(t, h, "vps-1")
+	cred, _ := enroll.LoadCredential(kf)
+	src := newHist("c1")
+	log := src.log("c1")
+	log.write(hline(0))
+	r := startRun(t, src, "-hub", h.addr, "-key-file", kf)
+	waitLong(t, "the first line to be stored", func() bool { return len(h.all(t)) == 1 })
+	h.stop()
+	log.write(hline(1))
+	waitLong(t, "the agent to notice the loss", func() bool { return strings.Contains(r.errb.String(), "lost connection") })
+	// Revoke while the hub is away, then bring it back.
+	st, err := store.Open(h.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RevokeAgent(context.Background(), "vps-1", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	before := h.lines()
+	h.start(t)
+	if code := r.wait(t, 30*time.Second); code != 1 {
+		t.Fatalf("code = %d, stderr = %q", code, r.errb.String())
+	}
+	if n := strings.Count(r.errb.String(), "agent revoked"); n != 1 {
+		t.Errorf("stderr = %q, want one message saying why", r.errb.String())
+	}
+	if n := strings.Count(h.errs.String(), "hub: refused agent at "); n != 1 {
+		t.Errorf("the hub wrote %d refusal lines: %q", n, h.errs.String())
+	}
+	if h.lines()-before != 1 {
+		t.Errorf("the hub wrote %d lines after the restart: %q", h.lines()-before, h.errs.String())
+	}
+	noSecrets(t, h, []string{cred.Key}, r.out.String(), r.errb.String())
+}
+
+func TestHubGapPastLimit(t *testing.T) {
+	h := newPlainHub(t)
+	const lines, lineSize = 220, 100 << 10 // 21.5 MiB, over the agent's 16 MiB
+	pr, pw := io.Pipe()
+	src := &fakeSource{r: pr, ids: []string{"c1"}, daemonName: "dd"}
+	r := startRun(t, src, "-hub", h.addr)
+	h.stop()
+	var written atomic.Int32
+	go func() {
+		for i := 0; i < lines; i++ {
+			text := fmt.Sprintf("%05d ", i) + strings.Repeat("x", lineSize)
+			if _, err := pw.Write(frame(1, stamp(i)+" "+text+"\n")); err != nil {
+				return
+			}
+			written.Add(1)
+		}
+	}()
+	// The writer stalls when the agent stops reading.
+	last, still := int32(-1), 0
+	for still < 10 {
+		time.Sleep(100 * time.Millisecond)
+		n := written.Load()
+		if n == last {
+			still++
+		} else {
+			last, still = n, 0
+		}
+		if n == lines {
+			t.Fatalf("the writer finished: the agent never stopped reading")
+		}
+	}
+	if kept := int(last) * (lineSize + 512); kept > 16<<20+2*(lineSize+512) {
+		t.Errorf("the agent took %d bytes in, over its 16 MiB", kept)
+	}
+	h.start(t)
+	waitLong(t, "every line to be stored", func() bool { return len(h.all(t)) >= lines })
+	got := h.all(t)
+	if len(got) != lines {
+		t.Fatalf("stored %d lines, want %d", len(got), lines)
+	}
+	for i, l := range got {
+		if !strings.HasPrefix(l.Text, fmt.Sprintf("%05d ", i)) {
+			t.Fatalf("line %d is %.10q", i, l.Text)
+		}
+	}
+	pr.Close()
+	r.stop(t)
+}
+
+func TestHubGapRecreated(t *testing.T) {
+	h := newPlainHub(t)
+	src := newHist("old")
+	old := src.log("old")
+	old.write(frame(1, stamp(1)+" dup\n"))
+	old.write(hline(2))
+	r := startRun(t, src, "-hub", h.addr, "-host", "vps-1")
+	waitLong(t, "the old lines to be stored", func() bool { return len(h.all(t)) == 2 })
+	h.stop()
+	// The container is re-created under the same name: its first line has the
+	// time and text of one the old container had.
+	old.write(hline(3))
+	old.end()
+	fresh := src.start("fresh")
+	fresh.write(frame(1, stamp(1)+" dup\n"))
+	fresh.write(hline(4))
+	h.start(t)
+	waitLong(t, "all lines of both containers to be stored", func() bool { return len(h.all(t)) >= 5 })
+	got := h.all(t)
+	if len(got) != 5 {
+		t.Fatalf("stored %d lines, want 5: %q", len(got), textsOf(got))
+	}
+	perID := map[string]int{}
+	dups := 0
+	for _, l := range got {
+		perID[l.ContainerID]++
+		if l.Text == "dup" {
+			dups++
+		}
+	}
+	if perID["id-old"] != 3 || perID["id-fresh"] != 2 || dups != 2 {
+		t.Errorf("lines per container ID = %v, dup lines = %d", perID, dups)
+	}
+	r.stop(t)
+}
+
+func TestHubLate(t *testing.T) {
+	addr := closedAddr(t)
+	src := newHist("c1")
+	log := src.log("c1")
+	for i := 0; i < 5; i++ {
+		log.write(hline(i))
+	}
+	r := startRun(t, src, "-hub", addr, "-host", "vps-1")
+	waitLong(t, "the agent to say the hub is away", func() bool { return strings.Contains(r.errb.String(), "lost connection") })
+	time.Sleep(300 * time.Millisecond)
+	if code, done := r.returned(); done {
+		t.Fatalf("the agent returned %d with the hub down", code)
+	}
+	h := &plainHub{db: filepath.Join(t.TempDir(), "t.db"), addr: addr}
+	h.start(t)
+	t.Cleanup(h.stop)
+	waitLong(t, "the lines to arrive", func() bool { return len(h.all(t)) == 5 })
+	if got := textsOf(h.all(t)); !reflect.DeepEqual(got, texts(0, 5)) {
+		t.Errorf("stored %q", got)
+	}
+	if code := r.stop(t); code != 0 {
+		t.Errorf("code = %d", code)
+	}
+}
+
+func TestAgentRestart(t *testing.T) {
+	// A history with twin lines: two with the same time and text.
+	build := func() *histSource {
+		src := newHist("c1")
+		l := src.log("c1")
+		l.write(hline(1))
+		l.write(frame(1, stamp(2)+" twin\n"))
+		l.write(frame(1, stamp(2)+" twin\n"))
+		l.write(frame(2, stamp(2)+" twin\n")) // same text on stderr: another line
+		l.write(hline(3))
+		l.end()
+		return src
+	}
+	const want = 5
+	t.Run("restarts", func(t *testing.T) {
+		h := newPlainHub(t)
+		for i := 0; i < 4; i++ {
+			var out, errb safeBuf
+			if code := run(context.Background(), []string{"-hub", h.addr, "-host", "vps-1", "c1"}, build(), &out, &errb); code != 0 {
+				t.Fatalf("run %d: code = %d, stderr = %q", i, code, errb.String())
+			}
+			if n := len(h.all(t)); n != want {
+				t.Fatalf("after run %d the store holds %d lines, want %d: %q", i, n, want, textsOf(h.all(t)))
+			}
+		}
+	})
+	t.Run("lines stored before this change", func(t *testing.T) {
+		h := newPlainHub(t)
+		// Lines as an older agent stored them: no occurrence.
+		var seed []logline.Line
+		var out, errb safeBuf
+		for _, l := range []struct {
+			ts, text string
+			st       logstream.Stream
+		}{
+			{stamp(1), "msg 1", logstream.Stdout}, {stamp(2), "twin", logstream.Stdout}, {stamp(2), "twin", logstream.Stdout},
+			{stamp(2), "twin", logstream.Stderr}, {stamp(3), "msg 3", logstream.Stdout},
+		} {
+			tm, _ := time.Parse(time.RFC3339Nano, l.ts)
+			seed = append(seed, logline.Line{Time: tm, Host: "vps-1", Container: "web", ContainerID: "id-c1", Image: "img:1", Stream: l.st, Text: l.text})
+		}
+		if err := h.st.Append(seed...); err != nil {
+			t.Fatal(err)
+		}
+		if code := run(context.Background(), []string{"-hub", h.addr, "-host", "vps-1", "c1"}, build(), &out, &errb); code != 0 {
+			t.Fatalf("code = %d, stderr = %q", code, errb.String())
+		}
+		if n := len(h.all(t)); n != want {
+			t.Errorf("the store holds %d lines, want %d: %q", n, want, textsOf(h.all(t)))
+		}
+	})
 }

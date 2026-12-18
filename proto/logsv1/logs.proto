@@ -34,6 +34,18 @@ message Line {
   string compose_project = 8;
   // compose_service is the Docker Compose service. Empty means unknown.
   string compose_service = 9;
+  // occurrence says which of several identical lines this is: 1 for the first
+  // line of this stream with this time and text in the container's log, 2 for
+  // the second, and so on. 0 means unknown: the hub stores the line without
+  // looking for a repeat.
+  uint32 occurrence = 10;
+}
+
+// Ack tells the agent how many lines of its Deliver stream the hub has
+// handled, which means stored or recognised as already stored.
+message Ack {
+  // lines counts from the start of this stream and never goes down.
+  uint64 lines = 1;
 }
 
 // PushReply is sent once, when the agent ends its stream cleanly.
@@ -55,7 +67,11 @@ message EnrollReply {
 
 service Hub {
   // Push receives the lines of one agent, in order, on one long-lived stream.
+  // It is for agents that do not ask for acknowledgements, and says nothing about what was stored.
   rpc Push(stream Line) returns (PushReply);
+  // Deliver receives the lines of one agent, in order, and acknowledges them
+  // once they are stored. The first Ack, with lines 0, says the stream is accepted.
+  rpc Deliver(stream Line) returns (stream Ack);
   // Enroll swaps a one-time join token for an agent key. A hub without TLS refuses it.
   rpc Enroll(EnrollRequest) returns (EnrollReply);
 }

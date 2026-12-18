@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -639,6 +640,7 @@ func TestQueryPlans(t *testing.T) {
 		{"hostNext", hostNextSQL, []any{"", ""}, []string{"(container=? AND host>?)"}},
 		{"betweenTie", betweenTieSQL, []any{"c", "h", int64(0), int64(0), int64(5), 10}, []string{"container=?", "host=?", "ts=?", "id>?"}},
 		{"betweenRange", betweenRangeSQL, []any{"c", "h", int64(0), int64(5), 10}, []string{"container=?", "host=?", "ts>?", "ts<?"}},
+		{"insertRepeat", insertSQL, []any{"h", "c", int64(5), 1, []byte("x"), "id", "", "", "", 1}, []string{"container=?", "host=?", "ts=?"}},
 		{"delete", deleteSQL, []any{"c", "h", int64(5), 10}, []string{"container=?", "host=?", "ts<?", "SEARCH lines USING INTEGER PRIMARY KEY"}},
 	}
 	for _, c := range cases {
@@ -657,8 +659,9 @@ func TestQueryPlans(t *testing.T) {
 		}
 		rows.Close()
 		t.Logf("%s: %s", c.name, plan)
+		// The insert reads its one constant row of values; that is no table scan.
 		if !strings.Contains(plan, "SEARCH") || !strings.Contains(plan, "lines_container_host_ts") ||
-			strings.Contains(plan, "SCAN") || strings.Contains(plan, "TEMP B-TREE") || strings.Contains(plan, "(container,host)") {
+			strings.Contains(strings.ReplaceAll(plan, "SCAN CONSTANT ROW", ""), "SCAN") || strings.Contains(plan, "TEMP B-TREE") || strings.Contains(plan, "(container,host)") {
 			t.Errorf("%s plan bad: %s", c.name, plan)
 		}
 		for _, m := range c.must {
@@ -795,7 +798,7 @@ func TestDeleteBeforeExistingFile(t *testing.T) {
 	}
 	cut := t0
 	for i, ts := range []time.Time{cut.Add(-time.Hour), cut.Add(time.Hour)} {
-		if _, err := db.Exec(insertSQL, "h", "web", ts.UnixNano(), int(logstream.Stdout), []byte(fmt.Sprint("l", i)), "", "", "", ""); err != nil {
+		if _, err := db.Exec(insertSQL, "h", "web", ts.UnixNano(), int(logstream.Stdout), []byte(fmt.Sprint("l", i)), "", "", "", "", 0); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -960,5 +963,191 @@ func TestFileSizeLevelsOff(t *testing.T) {
 	t.Logf("file size: %d bytes", fi.Size())
 	if fi.Size() >= 12<<20 {
 		t.Errorf("file is %d bytes", fi.Size())
+	}
+}
+
+// ---- Repeats (ADR 0035) ----
+
+func rl(occ uint32, mut func(*logline.Line)) logline.Line {
+	l := logline.Line{
+		Time: t0, Host: "vps", Container: "web", ContainerID: "id1", Stream: logstream.Stdout,
+		Text: "same", Occurrence: occ,
+	}
+	if mut != nil {
+		mut(&l)
+	}
+	return l
+}
+
+func countAll(t *testing.T, s *Store) int {
+	t.Helper()
+	got, err := s.Last(bg, "", "web", time.Time{}, 1000000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(got)
+}
+
+func TestRepeatSkipped(t *testing.T) {
+	s, _ := openTemp(t)
+	for i := 0; i < 3; i++ {
+		if err := s.Append(rl(1, nil)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := countAll(t, s); n != 1 {
+		t.Errorf("stored %d lines, want 1", n)
+	}
+}
+
+func TestRepeatTwinsKept(t *testing.T) {
+	s, _ := openTemp(t)
+	// Twins in one Append, then the same two sent again, then both in separate Appends.
+	if err := s.Append(rl(1, nil), rl(2, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if n := countAll(t, s); n != 2 {
+		t.Fatalf("after first append: %d lines, want 2", n)
+	}
+	if err := s.Append(rl(1, nil), rl(2, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append(rl(1, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append(rl(2, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if n := countAll(t, s); n != 2 {
+		t.Errorf("after resends: %d lines, want 2", n)
+	}
+	// A third twin is new.
+	if err := s.Append(rl(3, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if n := countAll(t, s); n != 3 {
+		t.Errorf("after third twin: %d lines, want 3", n)
+	}
+}
+
+func TestRepeatUnknownOccurrence(t *testing.T) {
+	s, _ := openTemp(t)
+	for i := 0; i < 3; i++ {
+		if err := s.Append(rl(0, nil)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := countAll(t, s); n != 3 {
+		t.Errorf("stored %d lines, want 3", n)
+	}
+	// Lines stored without an occurrence count as already stored for a new agent.
+	if err := s.Append(rl(1, nil), rl(2, nil), rl(3, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if n := countAll(t, s); n != 3 {
+		t.Errorf("after occurrences 1..3: %d lines, want 3", n)
+	}
+}
+
+func TestRepeatOtherContainerID(t *testing.T) {
+	s, _ := openTemp(t)
+	if err := s.Append(rl(1, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append(rl(1, func(l *logline.Line) { l.ContainerID = "id2" })); err != nil {
+		t.Fatal(err)
+	}
+	if n := countAll(t, s); n != 2 {
+		t.Errorf("stored %d lines, want 2", n)
+	}
+}
+
+func TestRepeatDiffers(t *testing.T) {
+	s, _ := openTemp(t)
+	base := rl(1, nil)
+	if err := s.Append(base); err != nil {
+		t.Fatal(err)
+	}
+	variants := []func(*logline.Line){
+		func(l *logline.Line) { l.Stream = logstream.Stderr },
+		func(l *logline.Line) { l.Host = "other" },
+		func(l *logline.Line) { l.Time = t0.Add(time.Nanosecond) },
+		func(l *logline.Line) { l.Text = "same!" },
+		func(l *logline.Line) { l.Text = "" },
+		func(l *logline.Line) { l.Text = "\xff\xfe" },
+	}
+	for _, v := range variants {
+		if err := s.Append(rl(1, v)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := 1 + len(variants)
+	if n := countAll(t, s); n != want {
+		t.Fatalf("stored %d lines, want %d", n, want)
+	}
+	// Sending every one again stores nothing, including empty and invalid UTF-8 text.
+	if err := s.Append(base); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range variants {
+		if err := s.Append(rl(1, v)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := countAll(t, s); n != want {
+		t.Errorf("after resend: %d lines, want %d", n, want)
+	}
+}
+
+func TestAppendRefusedError(t *testing.T) {
+	s, _ := openTemp(t)
+	bad := []logline.Line{
+		{Time: time.Date(1500, 1, 1, 0, 0, 0, 0, time.UTC), Container: "web", Stream: logstream.Stdout},
+		{Time: t0, Container: "web", Stream: 9},
+	}
+	for _, l := range bad {
+		if err := s.Append(l); !errors.Is(err, logline.ErrRefused) {
+			t.Errorf("err = %v, want ErrRefused", err)
+		}
+	}
+}
+
+// repeatCost returns the pages read while the store skips 500 repeats, in a
+// store of n lines that all have different timestamps.
+func repeatCost(t *testing.T, n int) int {
+	s, _ := openTemp(t)
+	for i := 0; i < n; i += 500 {
+		var b []logline.Line
+		for j := i; j < min(i+500, n); j++ {
+			l := rl(1, nil)
+			l.Time = t0.Add(time.Duration(j) * time.Second)
+			b = append(b, l)
+		}
+		if err := s.Append(b...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var again []logline.Line
+	for j := n - 500; j < n; j++ {
+		l := rl(1, nil)
+		l.Time = t0.Add(time.Duration(j) * time.Second)
+		again = append(again, l)
+	}
+	before := pagesRead(t, s)
+	if err := s.Append(again...); err != nil {
+		t.Fatal(err)
+	}
+	cost := pagesRead(t, s) - before
+	if got := countAll(t, s); got != n {
+		t.Fatalf("stored %d lines, want %d", got, n)
+	}
+	return cost
+}
+
+func TestRepeatReadsFewPages(t *testing.T) {
+	small, large := repeatCost(t, 2000), repeatCost(t, 100000)
+	t.Logf("pages read: 2000 lines = %d, 100000 lines = %d", small, large)
+	if small <= 0 || large >= 3*small {
+		t.Errorf("pages read grow with the store: %d then %d", small, large)
 	}
 }

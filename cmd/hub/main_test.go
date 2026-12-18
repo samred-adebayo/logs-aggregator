@@ -116,14 +116,16 @@ func tempDB(t *testing.T) string { return filepath.Join(t.TempDir(), "t.db") }
 
 func sendVia(t *testing.T, addr string, lines ...logline.Line) {
 	t.Helper()
-	c, err := hub.Dial(context.Background(), addr, func() {})
-	if err != nil {
-		t.Fatal(err)
-	}
+	c := hub.Dial(context.Background(), addr, io.Discard)
 	for _, l := range lines {
 		if err := c.Send(l); err != nil {
 			t.Fatal(err)
 		}
+	}
+	dctx, dcancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer dcancel()
+	if err := c.Drain(dctx); err != nil {
+		t.Fatal(err)
 	}
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
@@ -329,10 +331,7 @@ func TestQuerySinceForms(t *testing.T) {
 func TestRunCancel(t *testing.T) {
 	var out, errb safeBuf
 	addr, cancel, codes := startHub(t, tempDB(t), &out, &errb)
-	c, err := hub.Dial(context.Background(), addr, func() {})
-	if err != nil {
-		t.Fatal(err)
-	}
+	c := hub.Dial(context.Background(), addr, io.Discard)
 	defer c.Close()
 	cancel()
 	select {
@@ -486,10 +485,7 @@ func TestRunCancelWeb(t *testing.T) {
 	var out, errb safeBuf
 	addr, cancel, codes := startHub(t, tempDB(t), &out, &errb)
 	web := webAddr(t, &errb)
-	c, err := hub.Dial(context.Background(), addr, func() {})
-	if err != nil {
-		t.Fatal(err)
-	}
+	c := hub.Dial(context.Background(), addr, io.Discard)
 	defer c.Close()
 	idle, err := net.Dial("tcp", web)
 	if err != nil {
@@ -842,9 +838,14 @@ func TestRevokeCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := hub.DialTLS(context.Background(), addr, fp, key, func() {})
-	if err != nil {
+	dctx, dcancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer dcancel()
+	c := hub.DialTLS(context.Background(), addr, fp, key, io.Discard, func() {})
+	if err := c.Send(logline.Line{Time: time.Unix(1, 0), Container: "web", Stream: logstream.Stdout, Text: "x"}); err != nil {
 		t.Fatal(err)
+	}
+	if err := c.Drain(dctx); err != nil {
+		t.Fatalf("an enrolled agent was not accepted: %v", err)
 	}
 	c.Close()
 
@@ -855,8 +856,17 @@ func TestRevokeCommand(t *testing.T) {
 	if !strings.Contains(e.String(), "restart") {
 		t.Errorf("stderr = %q", e.String())
 	}
-	if _, err := hub.DialTLS(context.Background(), addr, fp, key, func() {}); err == nil || !strings.Contains(err.Error(), "revoked") {
+	refused := make(chan struct{})
+	c2 := hub.DialTLS(context.Background(), addr, fp, key, io.Discard, func() { close(refused) })
+	defer c2.Close()
+	c2.Send(logline.Line{Time: time.Unix(2, 0), Container: "web", Stream: logstream.Stdout, Text: "y"})
+	if err := c2.Drain(dctx); err == nil || !strings.Contains(err.Error(), "revoked") {
 		t.Errorf("after revoke: %v", err)
+	}
+	select {
+	case <-refused:
+	default:
+		t.Error("onRefused did not run")
 	}
 	var o2, e2 safeBuf
 	if code := run(context.Background(), []string{"revoke", "-db", db, "vps-1"}, &o2, &e2); code != 1 || !strings.Contains(e2.String(), "enrolled hosts") {

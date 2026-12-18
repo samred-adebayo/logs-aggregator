@@ -19,8 +19,9 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	Hub_Push_FullMethodName   = "/logsaggregator.v1.Hub/Push"
-	Hub_Enroll_FullMethodName = "/logsaggregator.v1.Hub/Enroll"
+	Hub_Push_FullMethodName    = "/logsaggregator.v1.Hub/Push"
+	Hub_Deliver_FullMethodName = "/logsaggregator.v1.Hub/Deliver"
+	Hub_Enroll_FullMethodName  = "/logsaggregator.v1.Hub/Enroll"
 )
 
 // HubClient is the client API for Hub service.
@@ -28,7 +29,11 @@ const (
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type HubClient interface {
 	// Push receives the lines of one agent, in order, on one long-lived stream.
+	// It is for agents that do not ask for acknowledgements, and says nothing about what was stored.
 	Push(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[Line, PushReply], error)
+	// Deliver receives the lines of one agent, in order, and acknowledges them
+	// once they are stored. The first Ack, with lines 0, says the stream is accepted.
+	Deliver(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[Line, Ack], error)
 	// Enroll swaps a one-time join token for an agent key. A hub without TLS refuses it.
 	Enroll(ctx context.Context, in *EnrollRequest, opts ...grpc.CallOption) (*EnrollReply, error)
 }
@@ -54,6 +59,19 @@ func (c *hubClient) Push(ctx context.Context, opts ...grpc.CallOption) (grpc.Cli
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type Hub_PushClient = grpc.ClientStreamingClient[Line, PushReply]
 
+func (c *hubClient) Deliver(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[Line, Ack], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &Hub_ServiceDesc.Streams[1], Hub_Deliver_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[Line, Ack]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Hub_DeliverClient = grpc.BidiStreamingClient[Line, Ack]
+
 func (c *hubClient) Enroll(ctx context.Context, in *EnrollRequest, opts ...grpc.CallOption) (*EnrollReply, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(EnrollReply)
@@ -69,7 +87,11 @@ func (c *hubClient) Enroll(ctx context.Context, in *EnrollRequest, opts ...grpc.
 // for forward compatibility.
 type HubServer interface {
 	// Push receives the lines of one agent, in order, on one long-lived stream.
+	// It is for agents that do not ask for acknowledgements, and says nothing about what was stored.
 	Push(grpc.ClientStreamingServer[Line, PushReply]) error
+	// Deliver receives the lines of one agent, in order, and acknowledges them
+	// once they are stored. The first Ack, with lines 0, says the stream is accepted.
+	Deliver(grpc.BidiStreamingServer[Line, Ack]) error
 	// Enroll swaps a one-time join token for an agent key. A hub without TLS refuses it.
 	Enroll(context.Context, *EnrollRequest) (*EnrollReply, error)
 	mustEmbedUnimplementedHubServer()
@@ -84,6 +106,9 @@ type UnimplementedHubServer struct{}
 
 func (UnimplementedHubServer) Push(grpc.ClientStreamingServer[Line, PushReply]) error {
 	return status.Error(codes.Unimplemented, "method Push not implemented")
+}
+func (UnimplementedHubServer) Deliver(grpc.BidiStreamingServer[Line, Ack]) error {
+	return status.Error(codes.Unimplemented, "method Deliver not implemented")
 }
 func (UnimplementedHubServer) Enroll(context.Context, *EnrollRequest) (*EnrollReply, error) {
 	return nil, status.Error(codes.Unimplemented, "method Enroll not implemented")
@@ -115,6 +140,13 @@ func _Hub_Push_Handler(srv interface{}, stream grpc.ServerStream) error {
 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type Hub_PushServer = grpc.ClientStreamingServer[Line, PushReply]
+
+func _Hub_Deliver_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(HubServer).Deliver(&grpc.GenericServerStream[Line, Ack]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Hub_DeliverServer = grpc.BidiStreamingServer[Line, Ack]
 
 func _Hub_Enroll_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(EnrollRequest)
@@ -150,6 +182,12 @@ var Hub_ServiceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "Push",
 			Handler:       _Hub_Push_Handler,
+			ClientStreams: true,
+		},
+		{
+			StreamName:    "Deliver",
+			Handler:       _Hub_Deliver_Handler,
+			ServerStreams: true,
 			ClientStreams: true,
 		},
 	},

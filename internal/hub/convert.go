@@ -34,6 +34,7 @@ func ToProto(l logline.Line) *logsv1.Line {
 		Image:          l.Image,
 		ComposeProject: l.ComposeProject,
 		ComposeService: l.ComposeService,
+		Occurrence:     l.Occurrence,
 	}
 }
 
@@ -66,5 +67,6 @@ func FromProto(p *logsv1.Line) (logline.Line, error) {
 		Image:          p.GetImage(),
 		ComposeProject: p.GetComposeProject(),
 		ComposeService: p.GetComposeService(),
+		Occurrence:     p.GetOccurrence(),
 	}, nil
 }
