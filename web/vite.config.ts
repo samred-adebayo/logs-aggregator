@@ -1,9 +1,41 @@
 import tailwindcss from "@tailwindcss/vite";
 import solid from "vite-plugin-solid";
-import { defineConfig, lazyPlugins } from "vite-plus";
+import { defineConfig, lazyPlugins, type Plugin } from "vite-plus";
+
+const LICENSES = "licenses.md";
+
+/**
+ * Adds the licence of a package whose CSS ends up in app.css. `build.license` only
+ * sees packages with code in app.js. Tailwind's own notice is the first line of
+ * app.css. The text comes from the installed package, so it matches its version.
+ */
+function cssLicense(name: string): Plugin {
+  return {
+    name: "css-license",
+    apply: "build",
+    generateBundle: {
+      // After Vite has written its own list.
+      order: "post",
+      async handler(_, bundle) {
+        const root = this.environment.config.root;
+        const read = (file: string) =>
+          this.fs.readFile(`${root}/node_modules/${name}/${file}`, { encoding: "utf8" });
+        const list = bundle[LICENSES];
+        if (list?.type !== "asset") throw new Error(`the build made no ${LICENSES}`);
+        const { version, license } = JSON.parse(await read("package.json"));
+        const text = (await read("LICENSE")).trim();
+        list.source += `\n## ${name} - ${version} (${license})\n\n${text}\n`;
+      },
+    },
+  };
+}
 
 export default defineConfig(({ mode }) => ({
-  plugins: lazyPlugins(() => [tailwindcss(), solid({ ssr: false })]),
+  plugins: lazyPlugins(() => [
+    tailwindcss(),
+    solid({ ssr: false }),
+    cssLicense("tw-animate-css"),
+  ]),
   resolve: {
     // `@/…` means src/, as tsconfig.json says.
     tsconfigPaths: true,
@@ -26,7 +58,8 @@ export default defineConfig(({ mode }) => ({
     assetsInlineLimit: 0,
     modulePreload: { polyfill: false },
     // The licences of the npm packages whose code ends up in app.js.
-    license: { fileName: "licenses.md" },
+    // cssLicense, above, adds the one whose CSS ends up in app.css.
+    license: { fileName: LICENSES },
   },
   server: {
     // `vp dev` serves the page; the data comes from a hub running beside it.
@@ -76,13 +109,24 @@ export default defineConfig(({ mode }) => ({
     rules: {
       "vite-plus/prefer-vite-plus-imports": "error",
 
-      // Only src/api.ts may talk to the hub (see the override below).
+      // Only src/api.ts may talk to the hub (see the override below). This also
+      // refuses them through window, globalThis and self.
       "no-restricted-globals": [
         "error",
-        "fetch",
-        "XMLHttpRequest",
-        "WebSocket",
-        "EventSource",
+        {
+          globals: ["fetch", "XMLHttpRequest", "WebSocket", "EventSource"],
+          checkGlobalObject: true,
+        },
+      ],
+      // Log text is untrusted: it may only reach the page as text. This covers
+      // plain code, and solid/no-innerhtml below covers JSX.
+      "no-restricted-properties": [
+        "error",
+        { property: "innerHTML" },
+        { property: "outerHTML" },
+        { property: "insertAdjacentHTML" },
+        { object: "document", property: "write" },
+        { object: "document", property: "writeln" },
       ],
 
       "solid/jsx-no-duplicate-props": 2,
