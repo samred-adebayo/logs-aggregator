@@ -23,7 +23,10 @@ export interface LineListHandle {
   relayout: (change: () => void) => void;
   /** Runs the change that chooses a line, and brings that line into view. */
   show: (line: Line, change: () => void) => void;
-  /** Gives a line the keyboard focus, without scrolling. */
+  /**
+   * Gives a line the keyboard focus. When its time, which shows the focus, is out of
+   * view, a line whose time is in view gets it instead, so the list does not move.
+   */
   focus: (line: Line) => void;
   /** Whether the keyboard focus is in the list. */
   hasFocus: () => boolean;
@@ -62,6 +65,14 @@ export function LineList(props: {
     );
   };
 
+  /** Whether a line's time is in view. It is the line's button, and shows the focus. */
+  const timeInView = (row: Element) => {
+    const { top, bottom } = row.querySelector("button")!.getBoundingClientRect();
+    const start = scroller.getBoundingClientRect().top;
+    // Browsers round how far a list is scrolled, so allow a pixel.
+    return top - start >= covered() - 1 && bottom - start <= scroller.clientHeight + 1;
+  };
+
   // The reader's place, one of two. The list opens at the newest line, at the bottom,
   // and while it is there it stays there. Elsewhere `place` is a row and how far it is
   // below the top of the list: the chosen line when it is in view, or else the first
@@ -88,15 +99,25 @@ export function LineList(props: {
     while (low < all.length && !lineOf.has(all[low]!)) low++;
     return all[low];
   };
+  /**
+   * The line that gets the focus, so that the list need not move: the newest at the
+   * bottom, or else the first in view. If its time is not in view, the next one's may be.
+   */
+  const lineToFocus = () => {
+    const row = firstInView();
+    const first = row && lineOf.get(row);
+    const next = first && props.lines[props.lines.indexOf(first) + 1];
+    const newest = atBottom ? props.lines.at(-1) : undefined;
+    return (
+      [newest, first, next].find((line) => line && timeInView(rows.get(line)!)) ?? first
+    );
+  };
   const notePlace = (line = props.chosen) => {
     const held = line && rows.get(line);
     const row = held && inView(held) ? held : firstInView();
     place = row && { row, top: topOf(row) };
     // Tab goes to a line the reader can see. Leave it alone while a line has it.
-    const seen = atBottom ? props.lines.at(-1) : row && lineOf.get(row);
-    if (seen && !table.contains(document.activeElement)) {
-      setTabStop(seen);
-    }
+    if (!table.contains(document.activeElement)) setTabStop(lineToFocus());
   };
 
   /** Scrolls as little as needed to show a whole row, or its start if it is too tall. */
@@ -167,12 +188,24 @@ export function LineList(props: {
         notePlace(line);
       },
       focus(line) {
-        setTabStop(line);
-        rows.get(line)?.querySelector("button")?.focus({ preventScroll: true });
+        const seen = (!timeInView(rows.get(line)!) && lineToFocus()) || line;
+        setTabStop(seen);
+        rows.get(seen)!.querySelector("button")!.focus({ preventScroll: true });
       },
       hasFocus: () => scroller.contains(document.activeElement),
     });
   });
+
+  /**
+   * Shows the line that the keyboard gave the focus to, if its time is still out of
+   * view: the chosen one, or one too tall to fit. A mouse click never scrolls.
+   */
+  const onFocusIn = ({ target }: FocusEvent) => {
+    const row = (target as Element).closest<HTMLTableRowElement>("[data-line]");
+    if (row && (target as Element).matches(":focus-visible") && !timeInView(row)) {
+      reveal(row);
+    }
+  };
 
   // The lines are one stop for Tab, not hundreds. The arrow keys do the rest.
   const [tabStop, setTabStop] = createSignal<Line>();
@@ -213,6 +246,7 @@ export function LineList(props: {
       tabindex="0"
       aria-label="Lines"
       onScroll={onScroll}
+      onFocusIn={onFocusIn}
       class="relative min-h-0 flex-1 overflow-auto outline-none [overflow-anchor:none] focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
     >
       <table

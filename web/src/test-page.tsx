@@ -165,10 +165,12 @@ export function layOut(
   vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
     this: Element,
   ) {
-    const before = all().indexOf(this as HTMLTableRowElement);
+    const row = this.closest("tr")!;
+    const before = all().indexOf(row);
     if (before < 0) return sizeOf(this);
     const above = all().slice(0, before);
     const y = above.reduce((sum, r) => sum + rowHeight(r), 0) - list.scrollTop;
-    return new DOMRect(0, y, 0, rowHeight(this));
+    // A line's time is 20 high, at the top of its row.
+    return new DOMRect(0, y, 0, this === row ? rowHeight(row) : 20);
   });
 }

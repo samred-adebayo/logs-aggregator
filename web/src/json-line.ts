@@ -112,8 +112,14 @@ export function jsonNodes(value: unknown, keyPath: string[] = ["$"]): JsonNode {
   return { id, keyPath, type, value };
 }
 
-/** The ids of the branches in the first `depth` levels: the ones that start open. */
+/**
+ * The ids of the branches that start open: those in the first `depth` levels. Of a long
+ * array that is the first group only, because drawing every item can freeze the page.
+ */
 export function branchesTo(depth: number, node: JsonNode): string[] {
   if (depth === 0 || !node.children?.length) return [];
+  if (Array.isArray(node.value) && node.value.length > GROUP) {
+    return [node.id, node.children[0]!.id];
+  }
   return [node.id, ...node.children.flatMap((child) => branchesTo(depth - 1, child))];
 }

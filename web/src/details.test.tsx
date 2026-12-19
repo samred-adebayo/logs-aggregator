@@ -394,4 +394,76 @@ describe("the place in the list", () => {
     press("Escape");
     expect(top("line 3")).toBe(0);
   });
+
+  describe("and the keyboard focus", () => {
+    const time = (text: string) => row(text).querySelector("button")!;
+    const stop = () => rows().find((r) => r.querySelector("button")!.tabIndex === 0);
+    /** jsdom does not know what gave the focus, so a test says it. */
+    const focusBy = (device: "keyboard" | "mouse") =>
+      vi.spyOn(Element.prototype, "matches").mockImplementation(function (
+        this: Element,
+        selector: string,
+      ) {
+        if (selector === ":focus-visible") return device === "keyboard";
+        return this.closest(selector) === this;
+      });
+    /** As `layout`, with a header of 30 that covers the first lines in view. */
+    async function withHeader() {
+      const page = await layout();
+      const header = page.list.querySelector("thead")!;
+      Object.defineProperty(header, "offsetHeight", { value: 30 });
+      return page;
+    }
+
+    test("Tab goes to the first line whose time is not behind the header", async () => {
+      const { scrollTo } = await withHeader();
+      scrollTo(670);
+      expect(stop()).toBe(row("line 7"));
+      scrollTo(680);
+      expect(stop()).toBe(row("line 8"));
+    });
+
+    test("Tab to a chosen line behind the header shows it", async () => {
+      const { list, scrollTo, top } = await withHeader();
+      scrollTo(600);
+      fireEvent.click(row("line 8"));
+      list.focus();
+      scrollTo(790);
+      expect(stop()).toBe(row("line 8"));
+      focusBy("keyboard");
+      time("line 8").focus();
+      expect(top("line 8")).toBe(30);
+      expect(list.scrollTop).toBe(770);
+    });
+
+    test("a mouse click on a time behind the header does not scroll", async () => {
+      const { list, scrollTo } = await withHeader();
+      scrollTo(790);
+      focusBy("mouse");
+      time("line 8").focus();
+      expect(list.scrollTop).toBe(790);
+    });
+
+    test("Esc after scrolling away goes to a line in view", async () => {
+      const { list, scrollTo } = await withHeader();
+      fireEvent.click(row("line 18"));
+      scrollTo(350);
+      press("Escape");
+      expect(document.activeElement).toBe(time("line 4"));
+      expect(list.scrollTop).toBe(350);
+    });
+
+    test("Esc in the middle of a line too tall to fit shows its start", async () => {
+      const { list, size, scrollTo, top } = await withHeader();
+      fireEvent.click(row("line 18"));
+      size.tall = 10;
+      resized();
+      scrollTo(3300);
+      focusBy("keyboard");
+      press("Escape");
+      expect(document.activeElement).toBe(time("line 3"));
+      expect(top("line 3")).toBe(30);
+      expect(list.scrollTop).toBe(2970);
+    });
+  });
 });
