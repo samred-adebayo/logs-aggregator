@@ -6,6 +6,7 @@ import { cn } from "@/lib/utils";
 
 import { addressOf, sameContainer } from "../address";
 import type { Container } from "../api";
+import type { Range } from "../time";
 import { Failure } from "./message";
 
 const isApple = /Mac|iPhone|iPad/.test(navigator.userAgent);
@@ -26,6 +27,8 @@ interface SidebarProps {
   error: string | undefined;
   onRetry: () => void;
   chosen: Container | null;
+  /** The chosen time range, which the entries' links keep. */
+  range: Range;
   onChoose: (c: Container) => void;
 }
 
@@ -130,6 +133,7 @@ export function Sidebar(props: SidebarProps) {
                 {(c) => (
                   <ContainerLink
                     container={c}
+                    range={props.range}
                     current={sameContainer(props.chosen, c)}
                     onChoose={() => props.onChoose(c)}
                   />
@@ -146,12 +150,13 @@ export function Sidebar(props: SidebarProps) {
 /** A real link, so it can also be copied or opened in a new tab. */
 function ContainerLink(props: {
   container: Container;
+  range: Range;
   current: boolean;
   onChoose: () => void;
 }) {
   return (
     <a
-      href={addressOf(props.container)}
+      href={addressOf(props.container, props.range)}
       aria-current={props.current ? "page" : undefined}
       title={props.container.container}
       onClick={(event) => {

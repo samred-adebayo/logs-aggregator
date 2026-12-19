@@ -1,0 +1,119 @@
+// A log line whose whole text is a JSON object or array, read for the tree.
+
+/** One row of the tree, in the form that Ark UI's JSON tree draws. */
+export interface JsonNode {
+  /** Unique in the tree: the path to it, as JSON. */
+  id: string;
+  keyPath: string[];
+  type: "object" | "array" | "string" | "number" | "boolean" | "null";
+  value: unknown;
+  children?: JsonNode[];
+}
+
+export interface JsonLine {
+  value: unknown;
+  /** The browser holds a number in it as a slightly different one. */
+  roundsNumber: boolean;
+  /** An object in it has the same key twice. Only the last one is kept. */
+  repeatsKey: boolean;
+}
+
+/** Reads a line's text, or gives undefined when it is not one JSON object or array. */
+export function readJson(text: string): JsonLine | undefined {
+  if (!/^\s*[[{]/.test(text)) return undefined;
+  try {
+    return { value: JSON.parse(text), ...whatParsingLoses(text) };
+  } catch {
+    return undefined;
+  }
+}
+
+/** A string (with the colon after it when it is a key), a bracket or a number. */
+const TOKENS = /"[^"\\]*(?:\\.[^"\\]*)*"(\s*:)?|[{}[\]]|-?\d[\d.eE+-]*/g;
+
+/** Goes through text that is valid JSON and looks for what JSON.parse changes. */
+function whatParsingLoses(text: string) {
+  let roundsNumber = false;
+  let repeatsKey = false;
+  // The keys seen so far of every object or array that is open here.
+  const open: Set<string>[] = [];
+  for (const [token, colon] of text.matchAll(TOKENS)) {
+    if (token === "{" || token === "[") open.push(new Set());
+    else if (token === "}" || token === "]") open.pop();
+    else if (colon) {
+      // "\u0061" and "a" are the same key.
+      const key = JSON.parse(token.slice(0, -colon.length)) as string;
+      const keys = open.at(-1)!;
+      if (keys.has(key)) repeatsKey = true;
+      keys.add(key);
+    } else if (!token.startsWith('"')) {
+      const shown = String(Number(token));
+      if (shown !== token && plainNumber(shown) !== plainNumber(token)) {
+        roundsNumber = true;
+      }
+    }
+  }
+  return { roundsNumber, repeatsKey };
+}
+
+/** One way to write each number, so that 1.50, 15e-1 and 1.5 compare as equal. */
+function plainNumber(text: string): string {
+  const parts = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(text);
+  if (!parts) return text; // Infinity
+  const [, sign, whole, fraction = "", exponent = "0"] = parts;
+  const digits = (whole! + fraction).replace(/^0+/, "");
+  const short = digits.replace(/0+$/, "");
+  if (short === "") return "0";
+  const power = Number(exponent) - fraction.length + digits.length - short.length;
+  return `${sign}${short}e${power}`;
+}
+
+/** Longer arrays are split into branches of this many, so opening one stays quick. */
+const GROUP = 100;
+
+/**
+ * The rows of the tree. Ark UI can make them itself, but it adds a "length" to every
+ * array that the line does not have, and it stops at 20 levels.
+ */
+export function jsonNodes(value: unknown, keyPath: string[] = ["$"]): JsonNode {
+  const id = JSON.stringify(keyPath);
+  const child = (key: string | number, of: unknown) =>
+    jsonNodes(of, [...keyPath, String(key)]);
+  if (Array.isArray(value)) {
+    let children = value.map((item, i) => child(i, item));
+    if (children.length > GROUP) {
+      const all = children;
+      children = Array.from({ length: Math.ceil(all.length / GROUP) }, (_, i) => {
+        const part = all.slice(i * GROUP, (i + 1) * GROUP);
+        const name = `${i * GROUP}…${i * GROUP + part.length - 1}`;
+        const path = [...keyPath, name];
+        return {
+          id: JSON.stringify(path),
+          keyPath: path,
+          type: "array",
+          value: value.slice(i * GROUP, (i + 1) * GROUP),
+          children: part,
+        };
+      });
+    }
+    return { id, keyPath, type: "array", value, children };
+  }
+  if (value !== null && typeof value === "object") {
+    const children = Object.entries(value).map(([key, of]) => child(key, of));
+    return { id, keyPath, type: "object", value, children };
+  }
+  // Ark UI redraws a text named "stack" as a stack trace, without its quotes and empty
+  // lines. An invisible character in the name makes it a text like any other.
+  if (typeof value === "string" && keyPath.at(-1) === "stack") {
+    keyPath = [...keyPath.slice(0, -1), "stack\u200b"];
+  }
+  const type =
+    value === null ? "null" : (typeof value as "string" | "number" | "boolean");
+  return { id, keyPath, type, value };
+}
+
+/** The ids of the branches in the first `depth` levels: the ones that start open. */
+export function branchesTo(depth: number, node: JsonNode): string[] {
+  if (depth === 0 || !node.children?.length) return [];
+  return [node.id, ...node.children.flatMap((child) => branchesTo(depth - 1, child))];
+}

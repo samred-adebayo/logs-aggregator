@@ -52,6 +52,19 @@
   --field-border: #d5dae4;
   --table-head: #fafbfd;
   --tag: #e2e6ee;
+  --chosen: #eef4ff;
+  --segments: #edeff3;
+  --segments-dark: #e6e9f0;
+  --segment: #4a5165;
+  --grip: #a9b1c1;
+
+  /* The JSON tree. Text is blue and not red, so it doesn't look like an error. */
+  --json-tree-string: #1f4fd1;
+  --json-tree-key: #1b1f2e;
+  --json-tree-number: #1b1f2e;
+  --json-tree-boolean: #1b1f2e;
+  --json-tree-null: #5a6274;
+  --json-tree-preview: #5a6274;
 }
 
 @theme inline {
@@ -82,6 +95,11 @@
   --color-field-border: var(--field-border);
   --color-table-head: var(--table-head);
   --color-tag: var(--tag);
+  --color-chosen: var(--chosen);
+  --color-segments: var(--segments);
+  --color-segments-dark: var(--segments-dark);
+  --color-segment: var(--segment);
+  --color-grip: var(--grip);
 
   --font-sans: "OpenMono", ui-monospace, monospace;
   --font-mono: "OpenMono", ui-monospace, monospace;
@@ -108,5 +126,10 @@
   body {
     @apply bg-page font-sans text-sm text-foreground;
     font-synthesis: none;
+  }
+
+  /* While the divider is dragged, the pointer may leave it. */
+  .resizing * {
+    cursor: col-resize !important;
   }
 }

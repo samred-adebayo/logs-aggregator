@@ -1,0 +1,174 @@
+// What the page's tests share: a hub that answers by hand, and a browser's layout.
+import { cleanup, render, screen, within } from "@solidjs/testing-library";
+import { afterEach, beforeEach, vi } from "vite-plus/test";
+
+import type { Container, Line } from "./api";
+import { App } from "./App";
+
+type Reply = { status?: number; body: unknown };
+
+/** A hub whose every answer the test gives by hand. */
+class FakeHub {
+  asked: { url: URL; signal: AbortSignal; reply: (r: Reply) => void }[] = [];
+
+  fetch = (input: string, init?: RequestInit) =>
+    // It ignores the abort signal on purpose, so that a late answer does arrive.
+    new Promise<Response>((resolve) => {
+      this.asked.push({
+        url: new URL(input, "http://hub"),
+        signal: init!.signal!,
+        reply: ({ status = 200, body }) =>
+          resolve(new Response(JSON.stringify(body), { status })),
+      });
+    });
+
+  /** The n-th request for a path, once it was made. */
+  async request(path: string, n = 0) {
+    return vi.waitFor(() => {
+      const found = this.asked.filter((a) => a.url.pathname === path)[n];
+      if (!found) throw new Error(`no request ${n} for ${path}`);
+      return found;
+    });
+  }
+
+  count = (path: string) => this.asked.filter((a) => a.url.pathname === path).length;
+
+  async containers(...list: [host: string, container: string][]) {
+    const containers: Container[] = list.map(([host, container]) => ({
+      host,
+      container,
+    }));
+    (await this.request("/api/containers")).reply({ body: { containers } });
+  }
+
+  /** Answers the n-th lines request. The API gives the newest line first. */
+  async lines(n: number, newestFirst: Line[], next: string | null = null) {
+    const request = await this.request("/api/lines", n);
+    request.reply({ body: { lines: newestFirst, next } });
+    return request;
+  }
+}
+
+export function line(text: string, more: Partial<Line> = {}): Line {
+  return {
+    time: "2026-12-18T13:02:11.204000000Z",
+    host: "vps-1",
+    container: "shop-api",
+    stream: "stdout",
+    text,
+    container_id: "9051ada16ab9",
+    image: "ghcr.io/example/shop-api:1.8.2",
+    compose_project: "shop",
+    compose_service: "api",
+    ...more,
+  };
+}
+
+/** Only the splitter needs a size at all times: it does not work at 0. */
+const sizeOf = (element: Element) =>
+  element.matches("[data-slot=splitter]")
+    ? new DOMRect(0, 0, 1170, 980)
+    : new DOMRect(0, 0, 0, 0);
+
+export let hub: FakeHub;
+/** Tells the list that its size changed, as the browser does after layout. */
+export let resized: () => void;
+/** Makes the window wide enough for details beside the list, or not. */
+export let setWide: (wide: boolean) => void;
+export const open = (address = "/") => {
+  history.replaceState(null, "", address);
+  return render(() => <App />);
+};
+export const sidebar = () => screen.getByRole("navigation", { name: "Containers" });
+export const entries = () =>
+  within(sidebar())
+    .queryAllByRole("link")
+    .map((a) => a.textContent);
+/** The text cells, top to bottom. */
+export const texts = () =>
+  [...document.querySelectorAll("tbody tr[data-line]")].map(
+    (row) => row.querySelector("td:last-child")!.textContent,
+  );
+export const older = () => screen.queryByRole("button", { name: "Load older lines" });
+
+beforeEach(() => {
+  hub = new FakeHub();
+  vi.stubGlobal("fetch", hub.fetch);
+  // jsdom has no layout, so a test that needs sizes sets them by hand.
+  const observers = new Set<() => void>();
+  resized = () => observers.forEach((callback) => callback());
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor(private callback: () => void) {}
+      observe(element: Element) {
+        // Ark UI's components watch elements too, but never a table.
+        if (element instanceof HTMLTableElement) observers.add(this.callback);
+      }
+      unobserve() {}
+      disconnect() {
+        observers.delete(this.callback);
+      }
+    },
+  );
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
+    this: Element,
+  ) {
+    return sizeOf(this);
+  });
+  // Nor has it media queries. The page asks for one: the width for two columns.
+  const query = Object.assign(new EventTarget(), { matches: true });
+  vi.stubGlobal("matchMedia", () => query);
+  setWide = (wide) => {
+    query.matches = wide;
+    query.dispatchEvent(new Event("change"));
+  };
+});
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+
+/** The rows of the list that hold a line, and one of them by its text. */
+export const rows = () => [...document.querySelectorAll("tr[data-line]")];
+export const row = (text: string) => {
+  const found = rows().find((r) => r.lastElementChild!.textContent === text);
+  if (!found) throw new Error(`no line ${text}`);
+  return found;
+};
+
+/**
+ * Gives the list a height and every row its own, which jsdom leaves at 0. Call
+ * `resized` after a change of height, as the browser would.
+ */
+export function layOut(
+  list: HTMLElement,
+  viewHeight: () => number,
+  rowHeight: (row: Element) => number,
+) {
+  const all = () => [...list.querySelectorAll("tr")].filter((r) => !r.closest("thead"));
+  const total = () => all().reduce((sum, r) => sum + rowHeight(r), 0);
+  let top = 0;
+  const clamp = (to: number) => Math.max(0, Math.min(to, total() - viewHeight()));
+  Object.defineProperties(list, {
+    clientHeight: { get: viewHeight },
+    scrollHeight: { get: total },
+    scrollTop: {
+      get: () => clamp(top),
+      set(to: number) {
+        top = clamp(to);
+      },
+    },
+  });
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
+    this: Element,
+  ) {
+    const before = all().indexOf(this as HTMLTableRowElement);
+    if (before < 0) return sizeOf(this);
+    const above = all().slice(0, before);
+    const y = above.reduce((sum, r) => sum + rowHeight(r), 0) - list.scrollTop;
+    return new DOMRect(0, y, 0, rowHeight(this));
+  });
+}
