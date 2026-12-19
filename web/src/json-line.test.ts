@@ -83,4 +83,17 @@ describe("jsonNodes", () => {
     const root = jsonNodes({ a: { b: { c: 1 } }, d: 1, e: [] });
     expect(branchesTo(2, root)).toEqual(['["$"]', '["$","a"]']);
   });
+
+  test("opens only the first group of a long array", () => {
+    const long = Array.from({ length: 250 }, (_, i) => ({ i }));
+    expect(branchesTo(2, jsonNodes(long))).toEqual(['["$"]', '["$","0…99"]']);
+    expect(branchesTo(2, jsonNodes({ items: long, a: { b: 1 } }))).toEqual([
+      '["$"]',
+      '["$","items"]',
+      '["$","items","0…99"]',
+      '["$","a"]',
+    ]);
+    // One of 100 is not split, and opens as any short one does.
+    expect(branchesTo(2, jsonNodes(long.slice(0, 100)))).toHaveLength(101);
+  });
 });
