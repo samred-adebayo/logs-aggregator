@@ -1,13 +1,15 @@
 import { createEffect, createSignal, onCleanup, Show } from "solid-js";
 
-import { createChosenContainer } from "./address";
+import { createAddress } from "./address";
 import { type Container, getContainers } from "./api";
 import { LogView } from "./components/log-view";
 import { Message } from "./components/message";
 import { Sidebar } from "./components/sidebar";
 
 export function App() {
-  const [chosen, choose] = createChosenContainer();
+  const { container: chosen, range, chooseContainer, chooseRange } = createAddress();
+  // Here, and not in LogView, so that it survives a change of container.
+  const [wrap, setWrap] = createSignal(true);
   const [containers, setContainers] = createSignal<Container[]>();
   const [error, setError] = createSignal<string>();
 
@@ -36,7 +38,8 @@ export function App() {
         error={error()}
         onRetry={load}
         chosen={chosen()}
-        onChoose={choose}
+        range={range()}
+        onChoose={chooseContainer}
       />
       <main class="relative my-2 mr-2 flex min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border bg-background shadow-[0_1px_3px_rgba(27,31,46,.05)]">
         {/* Keyed: each choice gets a view of its own, so nothing that belongs to
@@ -63,7 +66,15 @@ export function App() {
             </Show>
           }
         >
-          {(container) => <LogView container={container} />}
+          {(container) => (
+            <LogView
+              container={container}
+              range={range()}
+              onRange={chooseRange}
+              wrap={wrap()}
+              onWrap={setWrap}
+            />
+          )}
         </Show>
       </main>
     </div>

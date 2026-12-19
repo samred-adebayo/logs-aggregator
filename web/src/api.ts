@@ -1,3 +1,5 @@
+import type { Range } from "./time";
+
 // The only file that talks to the hub: a lint rule refuses `fetch` elsewhere.
 // The replies are described in docs/ARCHITECTURE.md, under `internal/webapi`.
 
@@ -62,12 +64,13 @@ export async function getContainers(signal?: AbortSignal): Promise<Container[]> 
 }
 
 /**
- * Reads a container's newest lines, or the page before them when `cursor` is the
- * `next` of the page after. With no host the hub answers for every host: its API
+ * Reads a container's newest lines in a range, or the page before them when `cursor`
+ * is the `next` of the page after. With no host the hub answers for every host: its API
  * cannot ask for lines that have no host name.
  */
 export function getNewestLines(
   of: Container,
+  range: Range,
   cursor: string | null,
   signal?: AbortSignal,
 ): Promise<Page> {
@@ -76,6 +79,10 @@ export function getNewestLines(
     {
       ...(of.host ? { host: of.host } : {}),
       container: of.container,
+      ...(range.start === undefined
+        ? {}
+        : { start: new Date(range.start).toISOString() }),
+      ...(range.end === undefined ? {} : { end: new Date(range.end).toISOString() }),
       order: "newest",
       limit: String(PAGE_SIZE),
       ...(cursor === null ? {} : { cursor }),

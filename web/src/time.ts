@@ -22,3 +22,106 @@ export function zoneName(time: string): string {
   const rest = minutes % 60 ? `:${pad(minutes % 60)}` : "";
   return `UTC${ahead > 0 ? "+" : "-"}${Math.floor(minutes / 60)}${rest}`;
 }
+
+const DAYS = "Sunday Monday Tuesday Wednesday Thursday Friday Saturday".split(" ");
+const MONTHS =
+  "January February March April May June July August September October November December".split(
+    " ",
+  );
+
+const localDay = (d: Date) =>
+  `${pad(d.getFullYear(), 4)}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+
+/** The local day of a line's time, or today's, such as 2026-12-18. */
+export const dayOf = (time?: string) => localDay(time ? toDate(time) : new Date());
+
+/** The local day in words, such as Friday 18 December 2026. */
+export function dayName(time: string): string {
+  const d = toDate(time);
+  return `${DAYS[d.getDay()]} ${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`;
+}
+
+/** The local day and time, such as 2026-12-18 14:02:11.204. */
+export const localTime = (time: string) => `${dayOf(time)} ${clockTime(time)}`;
+
+const MINUTE = 60_000;
+/** How many minutes each preset looks back. */
+const PRESETS = { "15m": 15, "1h": 60, "24h": 24 * 60 };
+type Preset = keyof typeof PRESETS;
+
+/**
+ * Which lines to show: `start <= time < end`, in milliseconds since 1970, both on a
+ * whole minute. A bound that is missing is open, so `latest` has neither. The start
+ * of a preset is worked out once, when it is chosen, so older pages keep it.
+ */
+export interface Range {
+  choice: "latest" | Preset | "custom";
+  start?: number;
+  end?: number;
+}
+
+export const LATEST: Range = { choice: "latest" };
+
+/** The range a choice means now. Custom begins as the last hour. */
+export function rangeFor(choice: Range["choice"]): Range {
+  const now = Math.floor(Date.now() / MINUTE) * MINUTE;
+  if (choice === "latest") return LATEST;
+  if (choice === "custom") return customRange(now - 60 * MINUTE, now);
+  return { choice, start: now - PRESETS[choice] * MINUTE };
+}
+
+/** The range between two minutes. The minute of `to` is included. */
+export const customRange = (from: number, to: number): Range => ({
+  choice: "custom",
+  start: from,
+  end: to + MINUTE,
+});
+
+/** The last minute a range includes: what its "to" field shows. */
+export const lastMinute = (range: Range) => range.end! - MINUTE;
+
+/** Such as "Since 13:48", with the day when that is not `today`. */
+export function sinceText(start: number, today: string): string {
+  const d = new Date(start);
+  const day = `${d.getDate()} ${MONTHS[d.getMonth()]!.slice(0, 3)}, `;
+  const clock = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return `Since ${localDay(d) === today ? "" : day}${clock}`;
+}
+
+/** A time as a browser's date and time field holds it: local, such as 2026-12-18T14:04. */
+export function toField(ms: number): string {
+  const d = new Date(ms);
+  return `${localDay(d)}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** The time in such a field, or NaN when it is not filled in. */
+export const fromField = (value: string) => new Date(value).getTime();
+
+const toAddress = (ms: number) => new Date(ms).toISOString().slice(0, 16) + "Z";
+
+function fromAddress(text: string | null): number {
+  const ms = /^\d{4}-\d\d-\d\dT\d\d:\d\dZ$/.test(text ?? "") ? Date.parse(text!) : NaN;
+  // A day such as 30 February must not become another day.
+  return !Number.isNaN(ms) && toAddress(ms) === text ? ms : NaN;
+}
+
+/** The part of the page's address that holds a range. Latest has none. */
+export function rangeQuery(range: Range): Record<string, string> {
+  if (range.choice === "latest") return {};
+  if (range.choice !== "custom") return { range: range.choice };
+  return {
+    range: "custom",
+    from: toAddress(range.start!),
+    to: toAddress(lastMinute(range)),
+  };
+}
+
+/** Reads what `rangeQuery` wrote. Anything else means Latest. */
+export function readRange(query: URLSearchParams): Range {
+  const choice = query.get("range") ?? "";
+  if (Object.hasOwn(PRESETS, choice)) return rangeFor(choice as Preset);
+  if (choice !== "custom") return LATEST;
+  const from = fromAddress(query.get("from"));
+  const to = fromAddress(query.get("to"));
+  return from <= to ? customRange(from, to) : LATEST;
+}
