@@ -1,0 +1,12 @@
+# pnpm reads its settings from this file. This folder is the only package.
+
+# Every package that asks for Vite gets the build that is paired with
+# vite-plus in package.json. Bump the three together.
+overrides:
+  vite@*: npm:@voidzero-dev/vite-plus-core@8.3.8001
+
+# Packages added later are pinned to an exact version too.
+savePrefix: ""
+
+# No package may run a script while it is installed.
+ignoreScripts: true

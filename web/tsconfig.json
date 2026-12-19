@@ -1,0 +1,19 @@
+{
+  "compilerOptions": {
+    "jsx": "preserve",
+    "jsxImportSource": "solid-js",
+    "lib": ["DOM", "DOM.Iterable", "ES2023"],
+    "module": "preserve",
+    "moduleResolution": "bundler",
+    "isolatedModules": true,
+    "allowImportingTsExtensions": true,
+    // Library components import each other as `@/components/ui/…` and `@/lib/utils`.
+    "paths": { "@/*": ["./src/*"] },
+    "types": ["vite-plus/client"],
+    "skipLibCheck": true,
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "noEmit": true
+  },
+  "include": ["src", "vite.config.ts"]
+}

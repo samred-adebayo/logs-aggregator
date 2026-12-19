@@ -26,10 +26,16 @@ The commands that define "done". Run every one before calling work finished, and
 go test ./...
 go vet ./...
 go build ./...
+vp -C web check
+vp -C web test
+vp -C web build
 ```
+
+`vp` is Vite+ (https://viteplus.dev). After a change to the page, `vp -C web build` rewrites `web/dist`; commit it with the source, because the hub embeds it and CI refuses a difference.
 
 ## Setup
 
 ```
 go mod download
+vp -C web install --frozen-lockfile
 ```

@@ -2,6 +2,9 @@ module github.com/samred-adebayo/logs-aggregator
 
 go 1.27.4
 
+// npm packages can contain Go files; they are not part of this module.
+ignore ./web/node_modules
+
 require (
 	github.com/moby/moby/client v0.6.3
 	google.golang.org/grpc v1.85.0

@@ -1,7 +1,7 @@
-// Package webapi serves stored lines as a read-only JSON API (ADR 0030). It
-// answers only the hub's own page on the same machine: it refuses a Host that
-// is not loopback and requests a browser marks as coming from another origin,
-// and it sends no CORS headers.
+// Package webapi serves the hub's web page (ADR 0031) and, for that page, stored
+// lines as a read-only JSON API (ADR 0030). It answers only on the same machine:
+// it refuses a Host that is not loopback. The API also refuses requests a browser
+// marks as coming from another origin, and sends no CORS headers.
 package webapi
 
 import (
@@ -22,6 +22,7 @@ import (
 
 	"github.com/samred-adebayo/logs-aggregator/internal/logline"
 	"github.com/samred-adebayo/logs-aggregator/internal/store"
+	"github.com/samred-adebayo/logs-aggregator/web"
 )
 
 const (
@@ -58,12 +59,17 @@ type lineJSON struct {
 type handler struct {
 	r      Reader
 	errOut io.Writer
+	page   map[string]pageFile
 }
 
-// NewHandler returns the API handler. Store errors are written to errOut, one
-// line each.
+// NewHandler returns the handler for the page and its API. Store errors are
+// written to errOut, one line each.
 func NewHandler(r Reader, errOut io.Writer) http.Handler {
-	return &handler{r: r, errOut: errOut}
+	page, err := pageFiles(web.Files())
+	if err != nil {
+		panic(err) // the files are inside the binary, so reading them cannot fail
+	}
+	return &handler{r: r, errOut: errOut, page: page}
 }
 
 func (h *handler) reply(w http.ResponseWriter, status int, v any) {
@@ -93,11 +99,9 @@ func isLoopbackHost(hostport string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// ownPage reports whether the request may come from the hub's own page.
+// ownPage reports whether the request, whose Host is already checked, may come
+// from the hub's own page.
 func ownPage(r *http.Request) bool {
-	if !isLoopbackHost(r.Host) {
-		return false
-	}
 	if s := r.Header.Get("Sec-Fetch-Site"); s != "" && s != "same-origin" && s != "none" {
 		return false
 	}
@@ -111,15 +115,23 @@ func ownPage(r *http.Request) bool {
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !ownPage(r) {
+	if !isLoopbackHost(r.Host) {
+		h.fail(w, http.StatusForbidden, "the hub's page answers only on this machine")
+		return
+	}
+	// The page's files hold no log data, so they skip the cross-site check:
+	// with it, following a link to the page from another site would fail.
+	file, isFile := h.page[r.URL.Path]
+	if !isFile && !ownPage(r) {
 		h.fail(w, http.StatusForbidden, "this API answers only the hub's own page on this machine")
 		return
 	}
 	var serve func(http.ResponseWriter, *http.Request, url.Values)
-	switch r.URL.Path {
-	case "/api/containers":
+	switch {
+	case isFile:
+	case r.URL.Path == "/api/containers":
 		serve = h.containers
-	case "/api/lines":
+	case r.URL.Path == "/api/lines":
 		serve = h.lines
 	default:
 		h.fail(w, http.StatusNotFound, "not found")
@@ -128,6 +140,10 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
 		h.fail(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if isFile {
+		h.servePage(w, r, file)
 		return
 	}
 	q, err := url.ParseQuery(r.URL.RawQuery)
@@ -264,7 +280,7 @@ func (h *handler) lines(w http.ResponseWriter, r *http.Request, q url.Values) {
 	h.reply(w, http.StatusOK, map[string]any{"lines": out, "next": next})
 }
 
-// Serve serves the API on lis until ctx is done, then stops within about half
+// Serve serves the page and its API on lis until ctx is done, then stops within about half
 // a second and returns nil. It returns the error if the server fails first.
 func Serve(ctx context.Context, lis net.Listener, r Reader, errOut io.Writer) error {
 	srv := &http.Server{
