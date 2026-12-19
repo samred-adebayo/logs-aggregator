@@ -299,6 +299,38 @@ describe("load older", () => {
     expect(older()).toBeNull();
   });
 
+  test("keeps the lines in view where they were", async () => {
+    open("/?host=vps-1&container=shop-api");
+    await hub.lines(0, [line("d"), line("c")], "1.1");
+    const list = await screen.findByRole("region", { name: "Lines" });
+    // Each line is 500 high, so the list grows when older lines arrive.
+    const height = () => texts().length * 500;
+    let top = 0;
+    Object.defineProperties(list, {
+      clientHeight: { get: () => 400 },
+      scrollHeight: { get: height },
+      scrollTop: {
+        get: () => top,
+        set(to) {
+          top = Math.max(0, Math.min(to, height() - 400));
+        },
+      },
+    });
+    resized();
+    expect(top).toBe(600);
+    fireEvent.scroll(list);
+
+    // The reader scrolls up to the button; line "c" starts 100 above the view.
+    list.scrollTop = 100;
+    fireEvent.scroll(list);
+    fireEvent.click(older()!);
+    await hub.lines(1, [line("b"), line("a")], "1.0");
+    await screen.findByText("a");
+    resized();
+    // Two lines came in above, so the same place is 1000 further down.
+    expect(top).toBe(1100);
+  });
+
   test("is not offered when there is nothing older", async () => {
     open("/?host=vps-1&container=shop-api");
     await hub.lines(0, [line("only")]);
