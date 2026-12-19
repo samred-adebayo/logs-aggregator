@@ -38,7 +38,7 @@ Big or hard-to-undo choices get an ADR in `docs/adr/`, drafted in the plan of th
 1. Push, not pull: an agent on the VPS sends; the hub never logs into the server.
 2. gRPC streaming between agent and hub. See [ADR 0007](adr/0007-stream-lines-to-hub-over-grpc.md).
 3. Docker (the Engine API through the Go SDK) is the first log source. See [ADR 0002](adr/0002-read-logs-through-docker-engine-sdk.md).
-4. The hub serves its own UI: Go templates plus HTMX, no separate frontend app.
+4. The hub serves its own UI: a SolidJS app in `web/`, compiled to static files that are committed and embedded in the hub binary, so only changing the page needs Node. See [ADR 0031](adr/0031-embed-solid-page-in-hub.md).
 5. Go for both agent and hub.
 6. Agent and hub in one repo, sharing the `.proto` contract from `proto/logsv1`. See [ADR 0011](adr/0011-keep-agent-and-hub-in-one-repo.md).
 7. A line is identified by its host and container name, and also carries container ID, image and compose project and service. See [ADR 0018](adr/0018-identify-lines-by-host-and-container-name.md).
@@ -80,7 +80,9 @@ Each phase becomes one or more issues. The factory builds each from a plan I app
 - ADR: storage. Labels are settled in [ADR 0018](adr/0018-identify-lines-by-host-and-container-name.md).
 
 **Phase 5: web UI.** A page that lists and filters stored logs.
-- Learn: `html/template`, HTMX requests and swaps.
+- Built so far: the container list and the chosen container's newest lines. Still to come: time ranges, the details of a line, and the phone layout.
+- Learn: Solid signals and components, Vite, Go's `embed`, Content-Security-Policy.
+- ADR: the page's framework and how it ships, settled in [ADR 0031](adr/0031-embed-solid-page-in-hub.md).
 
 **Phase 6: live tail.** New lines appear in the open page as they arrive, in every open tab.
 - Done when: two browser tabs both show a new line within a second.
@@ -124,7 +126,8 @@ Each phase becomes one or more issues. The factory builds each from a plan I app
 - grpc.io: "Core concepts" (the four kinds of RPC, streaming), and the Go "Basics" tutorial.
 - protobuf.dev: the proto3 language guide.
 - docs.docker.com: Engine API reference, "Get container logs" (and its note on the stream format) and "Monitor events"; "Develop with Docker Engine SDKs".
-- htmx.org: the docs, and the SSE extension.
+- docs.solidjs.com: "Intro to reactivity" and "Control flow"; vite.dev: "Building for Production"; pkg.go.dev: the `embed` package.
+- MDN: "Content Security Policy (CSP)".
 - MDN: "Using server-sent events".
 - sqlite.org: "Write-Ahead Logging" and "FTS5". The BadgerDB README, to compare.
 - Grafana Loki docs: the labels page, for the "index labels, not text" idea.

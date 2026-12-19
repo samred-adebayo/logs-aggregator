@@ -17,6 +17,9 @@
 *.test
 *.out
 
+# npm packages (web/dist is committed: ADR 0031)
+node_modules/
+
 # OS and editors
 .DS_Store
 .idea/

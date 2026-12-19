@@ -18,7 +18,38 @@ jobs:
           go-version-file: go.mod
       - name: Go version
         run: go version
+      - name: Build
+        run: go build ./...
       - name: Vet
         run: go vet ./...
       - name: Test
         run: go test ./...
+
+  # The web page. The hub embeds web/dist as it is committed, so this job proves
+  # that the committed files are what the source builds (ADR 0031).
+  page:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: voidzero-dev/setup-vp@12ac3887d08942687c0a9b09c59b320aacd7bf11 # v1.22.1
+        with:
+          version-file: web/package.json
+          node-version-file: web/package.json
+          run-install: false
+      - name: Install
+        run: vp -C web install --frozen-lockfile
+      - name: Check format, lint and types
+        run: vp -C web check
+      - name: Test
+        run: vp -C web test
+      - name: Build
+        run: vp -C web build
+      - name: web/dist is what the source builds
+        run: |
+          changed=$(git status --porcelain -- web/dist)
+          if [ -n "$changed" ]; then
+            echo "web/dist differs from a fresh build. Run 'vp -C web build' and commit web/dist:"
+            echo "$changed"
+            git diff --stat -- web/dist
+            exit 1
+          fi

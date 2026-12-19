@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -18,6 +21,7 @@ import (
 	"github.com/samred-adebayo/logs-aggregator/internal/logline"
 	"github.com/samred-adebayo/logs-aggregator/internal/logstream"
 	"github.com/samred-adebayo/logs-aggregator/internal/store"
+	"github.com/samred-adebayo/logs-aggregator/web"
 )
 
 type safeBuf struct {
@@ -431,5 +435,181 @@ func TestMethodsAndPaths(t *testing.T) {
 	var e struct{ Error string }
 	if err := json.Unmarshal(rec.Body.Bytes(), &e); rec.Code != 404 || err != nil || e.Error == "" {
 		t.Errorf("/nope: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// ---- the page's files (ADR 0031) ----
+
+func pageHandler(t *testing.T) http.Handler {
+	t.Helper()
+	return NewHandler(newStore(t, mk("a", "web", 0, "x")), &safeBuf{})
+}
+
+func TestPage(t *testing.T) {
+	h := pageHandler(t)
+	index := get(t, h, "/")
+	if index.Code != 200 || !strings.Contains(index.Body.String(), `<div id="root">`) {
+		t.Fatalf("/: %d %s", index.Code, index.Body)
+	}
+	// Every file the page names must be there.
+	refs := regexp.MustCompile(`(?:src|href)="([^"]+)"`).FindAllStringSubmatch(index.Body.String(), -1)
+	if len(refs) < 3 {
+		t.Errorf("index.html names only %d files: %v", len(refs), refs)
+	}
+	for _, r := range refs {
+		if rec := get(t, h, r[1]); rec.Code != 200 || rec.Body.Len() == 0 {
+			t.Errorf("%s: %d, %d bytes", r[1], rec.Code, rec.Body.Len())
+		}
+	}
+	// And every font and other file the styles name.
+	css := get(t, h, "/assets/app.css").Body.String()
+	urls := regexp.MustCompile(`url\(([^)]+)\)`).FindAllStringSubmatch(css, -1)
+	if len(urls) < 3 {
+		t.Errorf("app.css names only %d files: %v", len(urls), urls)
+	}
+	for _, u := range urls {
+		if rec := get(t, h, strings.Trim(u[1], `"'`)); rec.Code != 200 || rec.Body.Len() == 0 {
+			t.Errorf("%s: %d, %d bytes", u[1], rec.Code, rec.Body.Len())
+		}
+	}
+	for p, want := range map[string]string{
+		"/":                                  "text/html; charset=utf-8",
+		"/index.html":                        "text/html; charset=utf-8",
+		"/assets/app.js":                     "text/javascript; charset=utf-8",
+		"/assets/app.css":                    "text/css; charset=utf-8",
+		"/assets/favicon.svg":                "image/svg+xml",
+		"/assets/OpenMono-Regular.woff2":     "font/woff2",
+		"/assets/OpenMono-Medium.woff2":      "font/woff2",
+		"/assets/OpenMonoKinky-Medium.woff2": "font/woff2",
+		"/assets/OFL.txt":                    "text/plain; charset=utf-8",
+	} {
+		if rec := get(t, h, p); rec.Code != 200 || rec.Header().Get("Content-Type") != want {
+			t.Errorf("%s: %d, type %q, want %q", p, rec.Code, rec.Header().Get("Content-Type"), want)
+		}
+	}
+}
+
+// Every compiled file needs a known type: with nosniff, a browser refuses a
+// script or style sheet of the wrong one.
+func TestPageTypesKnown(t *testing.T) {
+	err := fs.WalkDir(web.Files(), ".", func(name string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && contentTypes[path.Ext(name)] == "" {
+			t.Errorf("%s: no content type for %q", name, path.Ext(name))
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPageNotFound(t *testing.T) {
+	h := pageHandler(t)
+	for _, p := range []string{"/assets", "/assets/", "/assets/nope.js", "/nope", "/../go.mod", "/assets/../../embed.go", "/dist/index.html", "//", "/index.html/", "/api", "/api/", "/api/index.html"} {
+		rec := get(t, h, p)
+		var e struct{ Error string }
+		if err := json.Unmarshal(rec.Body.Bytes(), &e); rec.Code != 404 || err != nil || e.Error != "not found" {
+			t.Errorf("%s: %d %s", p, rec.Code, rec.Body)
+		}
+		if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+			t.Errorf("%s: type %q", p, ct)
+		}
+	}
+}
+
+func TestPageHeaders(t *testing.T) {
+	h := pageHandler(t)
+	want := map[string]string{
+		"Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; " +
+			"connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+		"X-Content-Type-Options": "nosniff",
+		"Referrer-Policy":        "no-referrer",
+		"Cache-Control":          "no-cache",
+	}
+	for _, p := range []string{"/", "/assets/app.js", "/assets/app.css", "/assets/OpenMono-Regular.woff2"} {
+		rec := get(t, h, p)
+		for k, v := range want {
+			if got := rec.Header().Get(k); got != v {
+				t.Errorf("%s: %s = %q, want %q", p, k, got, v)
+			}
+		}
+		for k := range rec.Header() {
+			if strings.HasPrefix(k, "Access-Control-") {
+				t.Errorf("%s: header %s", p, k)
+			}
+		}
+	}
+	// API replies keep their own headers: log data is never kept by a cache.
+	rec := get(t, h, "/api/containers")
+	if cc, tag := rec.Header().Get("Cache-Control"), rec.Header().Get("ETag"); cc != "no-store" || tag != "" {
+		t.Errorf("API: Cache-Control %q, ETag %q", cc, tag)
+	}
+}
+
+func TestPageETag(t *testing.T) {
+	h := pageHandler(t)
+	seen := map[string]string{}
+	for _, p := range []string{"/", "/assets/app.js", "/assets/OpenMono-Regular.woff2", "/assets/OpenMono-Medium.woff2"} {
+		tag := get(t, h, p).Header().Get("ETag")
+		if len(tag) < 10 || tag[0] != '"' {
+			t.Fatalf("%s: ETag %q", p, tag)
+		}
+		if other, ok := seen[tag]; ok {
+			t.Errorf("%s and %s share the ETag %s", p, other, tag)
+		}
+		seen[tag] = p
+		if rec := get(t, h, p, "If-None-Match", tag); rec.Code != 304 || rec.Body.Len() != 0 {
+			t.Errorf("%s with its ETag: %d, %d bytes", p, rec.Code, rec.Body.Len())
+		}
+		if rec := get(t, h, p, "If-None-Match", `"another"`); rec.Code != 200 || rec.Body.Len() == 0 {
+			t.Errorf("%s with another ETag: %d, %d bytes", p, rec.Code, rec.Body.Len())
+		}
+	}
+}
+
+func TestPageHost(t *testing.T) {
+	h := pageHandler(t)
+	files := []string{"/", "/assets/app.js", "/assets/app.css", "/assets/OpenMono-Regular.woff2"}
+	for _, p := range files {
+		for _, host := range []string{"evil.example", "evil.example:7071", "192.168.1.2:7071", ""} {
+			if rec := get(t, h, p, "Host", host); rec.Code != 403 || !json.Valid(rec.Body.Bytes()) {
+				t.Errorf("Host %q %s: %d", host, p, rec.Code)
+			}
+		}
+		for _, host := range []string{"localhost:9000", "localhost", "[::1]:7071", "127.0.0.1"} {
+			if rec := get(t, h, p, "Host", host); rec.Code != 200 {
+				t.Errorf("Host %q %s: %d", host, p, rec.Code)
+			}
+		}
+		// Following a link from another site must open the page.
+		if rec := get(t, h, p, "Sec-Fetch-Site", "cross-site"); rec.Code != 200 {
+			t.Errorf("cross-site %s: %d", p, rec.Code)
+		}
+	}
+	// The data, and any path that is not a file, keep the cross-site check.
+	for _, p := range []string{"/api/containers", "/api/lines?container=web", "/nope"} {
+		if rec := get(t, h, p, "Sec-Fetch-Site", "cross-site"); rec.Code != 403 {
+			t.Errorf("cross-site %s: %d", p, rec.Code)
+		}
+	}
+}
+
+func TestPageMethods(t *testing.T) {
+	h := pageHandler(t)
+	for method, want := range map[string]int{"HEAD": 200, "POST": 405, "DELETE": 405, "OPTIONS": 405} {
+		for _, p := range []string{"/", "/assets/app.js"} {
+			req := httptest.NewRequest(method, "http://127.0.0.1:7071"+p, nil)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != want {
+				t.Errorf("%s %s: %d, want %d", method, p, rec.Code, want)
+			}
+			if want == 405 && rec.Header().Get("Allow") != "GET, HEAD" {
+				t.Errorf("%s %s: Allow %q", method, p, rec.Header().Get("Allow"))
+			}
+			if want == 200 && (rec.Body.Len() != 0 || rec.Header().Get("Content-Length") == "") {
+				t.Errorf("%s %s: %d bytes, length %q", method, p, rec.Body.Len(), rec.Header().Get("Content-Length"))
+			}
+		}
 	}
 }

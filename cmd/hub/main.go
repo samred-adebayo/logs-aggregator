@@ -1,4 +1,4 @@
-// Command hub receives log lines from agents over gRPC and stores them, serves them as a JSON API on a
+// Command hub receives log lines from agents over gRPC and stores them, serves a web page to read them on a
 // second loopback address (-web), deletes lines older than -retention (30 days by default) and,
 // with -max-size, the lines stored first once the store is over that size, and
 // `hub query` reads them back. With -tls-file the link is encrypted and only enrolled agents may
@@ -141,7 +141,7 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 		fmt.Fprintln(stderr, "usage: hub revoke [-db path] host")
 	}
 	fs.StringVar(&c.addr, "addr", defaultAddr, "address to listen on for agents; any address with -tls-file, otherwise loopback only")
-	fs.StringVar(&c.web, "web", defaultWeb, "loopback address of the JSON API")
+	fs.StringVar(&c.web, "web", defaultWeb, "loopback address of the web page")
 	fs.StringVar(&c.db, "db", defaultDB, "path of the SQLite store")
 	fs.StringVar(&c.tlsFile, "tls-file", "", "encrypt the link and accept only enrolled agents; the hub's certificate and key live in this file, which it creates if missing")
 	retentionStr := fmt.Sprintf("%dd", int(defaultRetention/(24*time.Hour)))
@@ -269,7 +269,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		st.Close()
 		return 1
 	}
-	fmt.Fprintf(stderr, "hub: listening on %s\nhub: web API on http://%s\n", lis.Addr(), webLis.Addr())
+	fmt.Fprintf(stderr, "hub: listening on %s\nhub: web page on http://%s\n", lis.Addr(), webLis.Addr())
 
 	// Both servers run until ctx is done; if one fails, stop the other.
 	sctx, stopServers := context.WithCancel(ctx)

@@ -1,0 +1,112 @@
+/* Look for class names in src/ only. By default Tailwind also reads dist/, so an
+   old build would leave its classes in the next one. */
+@import "tailwindcss" source(".");
+@import "tw-animate-css";
+
+/* The page's fonts. Kinky is the display cut, for headings. */
+@font-face {
+  font-family: "OpenMono";
+  src: url("./fonts/OpenMono-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-display: swap;
+}
+@font-face {
+  font-family: "OpenMono";
+  src: url("./fonts/OpenMono-Medium.woff2") format("woff2");
+  font-weight: 500;
+  font-display: swap;
+}
+@font-face {
+  font-family: "OpenMono Kinky";
+  src: url("./fonts/OpenMonoKinky-Medium.woff2") format("woff2");
+  font-weight: 500;
+  font-display: swap;
+}
+
+/* The component library's theme, with this page's colours. The names before the
+   blank line are the library's: its components use them. */
+:root {
+  color-scheme: light;
+  --background: #ffffff;
+  --foreground: #1b1f2e;
+  --muted: #f4f6f9;
+  --muted-foreground: #5a6274;
+  --popover: #ffffff;
+  --popover-foreground: #1b1f2e;
+  --border: #e2e5ec;
+  --ring: #285df5;
+  --brand: #285df5;
+  --brand-foreground: #ffffff;
+  --success: oklch(50% 0.14 148);
+  --success-subtle: oklch(96% 0.04 148);
+  --success-border: oklch(88% 0.08 148);
+  --warning: oklch(55% 0.13 78);
+  --warning-subtle: oklch(97% 0.05 78);
+  --warning-border: oklch(88% 0.1 78);
+  --destructive: oklch(0.58 0.24 27.33);
+  --destructive-subtle: oklch(97% 0.03 27);
+  --destructive-border: oklch(88% 0.1 27);
+
+  --page: #f4f6f9;
+  --rule: #eceef2;
+  --field-border: #d5dae4;
+  --table-head: #fafbfd;
+  --tag: #e2e6ee;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-border: var(--border);
+  --color-ring: var(--ring);
+  --color-brand: var(--brand);
+  --color-brand-foreground: var(--brand-foreground);
+  --color-primary: var(--foreground);
+  --color-primary-foreground: var(--background);
+  --color-success: var(--success);
+  --color-success-subtle: var(--success-subtle);
+  --color-success-border: var(--success-border);
+  --color-warning: var(--warning);
+  --color-warning-subtle: var(--warning-subtle);
+  --color-warning-border: var(--warning-border);
+  --color-destructive: var(--destructive);
+  --color-destructive-subtle: var(--destructive-subtle);
+  --color-destructive-border: var(--destructive-border);
+
+  --color-page: var(--page);
+  --color-rule: var(--rule);
+  --color-field-border: var(--field-border);
+  --color-table-head: var(--table-head);
+  --color-tag: var(--tag);
+
+  --font-sans: "OpenMono", ui-monospace, monospace;
+  --font-mono: "OpenMono", ui-monospace, monospace;
+  --font-heading: "OpenMono Kinky", "OpenMono", ui-monospace, monospace;
+
+  /* The page's text is 13px, so the library's small text is too. */
+  --text-sm: 0.8125rem;
+  --text-sm--line-height: 1.5;
+}
+
+/* How the library's components name the states Ark UI sets on them. */
+@custom-variant data-open (&:where([data-state="open"], [data-open]:not([data-open="false"])));
+@custom-variant data-closed (&:where([data-state="closed"], [data-closed]:not([data-closed="false"])));
+@custom-variant data-checked (&:where([data-state="checked"], [data-checked]:not([data-checked="false"])));
+@custom-variant data-unchecked (&:where([data-state="unchecked"], [data-unchecked]:not([data-unchecked="false"])));
+@custom-variant data-selected (&:where([data-selected="true"], [data-selected]:not([data-selected="false"])));
+@custom-variant data-disabled (&:where([data-disabled="true"], [data-disabled]:not([data-disabled="false"])));
+@custom-variant data-active (&:where([data-state="active"], [data-active]:not([data-active="false"])));
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-page font-sans text-sm text-foreground;
+    font-synthesis: none;
+  }
+}

@@ -1,0 +1,3 @@
+# Compiled by `vp -C web build`: hidden in GitHub diffs, and never given other line ends.
+web/dist/** linguist-generated -text
+web/pnpm-lock.yaml linguist-generated

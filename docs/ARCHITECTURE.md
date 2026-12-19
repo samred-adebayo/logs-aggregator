@@ -1,6 +1,6 @@
 # Architecture: what is built today
 
-This file describes what is on `main` today: the agent and the hub, and how one log line gets from an app to the hub's store. The design for v1 (the web UI) is in the [README](../README.md) and [docs/PLAN.md](PLAN.md); parts that are not built are marked here as such.
+This file describes what is on `main` today: the agent, the hub and its web page, and how one log line gets from an app to the hub's store and the browser. The design for v1 is in the [README](../README.md) and [docs/PLAN.md](PLAN.md); parts that are not built are marked here as such.
 
 ## The path of a log line
 
@@ -27,10 +27,11 @@ flowchart LR
     hubserver["internal/hub: Server"]
     storage["internal/store: SQLite file"]
     hubquery["hub query"]
-    webapi["internal/webapi: JSON API"]
-    webui["Web UI (not built)"]
+    webapi["internal/webapi: page files, JSON API"]
+    webui["web: compiled page (web/dist)"]
+    livetail["Live tail (not built)"]
   end
-  browser["Browser (not built)"]
+  browser["Browser: runs the page"]
   enrollpkg["internal/enroll: join token, agent key, hub certificate"]
 
   apps --> engine
@@ -48,13 +49,14 @@ flowchart LR
   hubquery --> storage
   storage --> webapi
   cmdhub --> webapi
-  webapi -.-> webui
-  webui -.-> browser
+  webui -->|"embedded in the binary"| webapi
+  webapi -->|"HTTP on loopback: page files, then JSON"| browser
+  livetail -.-> browser
   hubclient --> enrollpkg
   hubserver --> enrollpkg
 
   classDef notBuilt stroke-dasharray: 5 5
-  class webui,browser notBuilt
+  class livetail notBuilt
 ```
 
 ### One line, hop by hop
@@ -68,6 +70,7 @@ flowchart LR
 7. `hub.Client.Send` calls `hub.ToProto` and keeps the line in memory until the hub confirms it. One goroutine of the client sends the kept lines, oldest first, on the open `Deliver` stream (`stream.Send`). Text travels as bytes, because it may not be valid UTF-8.
 8. On the hub, `Server.Deliver` (on the TLS link, after checking the agent's key) receives it, converts it back with `hub.FromProto`, and hands it to its sink. Once the sink has returned, the hub acknowledges the line, and the client forgets it. Agents that predate acknowledgements use `Server.Push`, which acknowledges nothing.
 9. The hub's sink is `store.Store`, which inserts the line into the SQLite file at `-db`, unless the store already holds that many identical lines (a repeat, ADR 0035). `hub query` reads it back later and prints it with `logline.Format`.
+10. In the browser, the page asks `GET /api/lines` for the chosen container. `internal/webapi` reads the lines from the store and answers with JSON, and the page shows each one as text, in local time.
 
 ### When a container restarts
 
@@ -155,9 +158,10 @@ The agent keeps going when the hub goes away (ADR 0035). `Client` keeps every li
 - **Files:** `internal/store/store.go`, `internal/store/agents.go`, `internal/store/store_test.go`, `internal/store/agents_test.go`.
 - **Worth knowing:** the lines live in one table with one index, `lines_container_host_ts` on `(container, host, ts, id)`, next to the tables `join_tokens` (hash, created, expires, used) and `agents` (key hash, host, enrolled, revoked; one active agent per host); `TestQueryPlans` checks that every statement `Containers`, `Between` and `BetweenNewest` run is a `SEARCH` on it, seeking on `container` and `host` separately. `Containers` jumps from one pair to the next with those seeks instead of reading every line. `Between` with an empty host reads each host's lines in index order and merges them, so up to `n` lines per host are held in memory. The store has one connection, so each result is closed before the next query. A line stored during paging with a time before the cursor is not returned by that run. In the other direction, a line stored during a `BetweenNewest` run that sorts after its cursor (a newer time, or the cursor's time with a higher id) is not returned by that run, and a late line with an older time is. `internal/webapi` calls `Containers`, `Between` and `BetweenNewest`; the hub's clean-up calls `Containers`, `DeleteBefore`, `Used` and `DeleteOldest`. `Used` returns the bytes of the file in use (pages minus free pages, times the page size; the `-wal` file is not counted). `DeleteOldest(ctx, max)` deletes the lines stored first, 1,000 at a time and across all containers, until `Used` is at most `max` or no line is left; it reads the table in rowid order with no index (ADR 0043). Neither delete shrinks the file: SQLite keeps the freed pages and reuses them, so the file levels off near the most it has held at once. To shrink a file that grew large, stop the hub and run SQLite's `VACUUM` on it, which needs free disk for a second copy. Deleted text can stay readable in the file's free pages until new lines overwrite it.
 
-## `internal/webapi`: stored lines as JSON
+## `internal/webapi`: the page's files, and stored lines as JSON
 
-- **Does:** serves a read-only JSON API with `net/http` ([ADR 0030](adr/0030-serve-json-api-over-http.md)). `NewHandler(Reader, errOut)` is the handler; `Serve(ctx, listener, Reader, errOut)` runs it with timeouts and, when `ctx` is done, shuts down within 500 ms and returns nil.
+- **Does:** serves the web page's files ([ADR 0031](adr/0031-embed-solid-page-in-hub.md)) and a read-only JSON API with `net/http` ([ADR 0030](adr/0030-serve-json-api-over-http.md)). `NewHandler(Reader, errOut)` is the handler; `Serve(ctx, listener, Reader, errOut)` runs it with timeouts and, when `ctx` is done, shuts down within 500 ms and returns nil.
+  - `/` gives the page, and a path that names a compiled file, such as `/assets/app.js`, gives that file. Only an exact path matches, so there are no folder listings; anything else is the JSON 404. The files are read from `web.Files()` into memory once, when the handler is made.
   - `GET /api/containers`, optional `host`: `{"containers":[{"host":"vps-1","container":"web"}]}`, ordered by container then host. An empty store gives `[]`.
   - `GET /api/lines`: `container` (required); `host` (optional, empty means every host); `start` and `end` (RFC 3339, optional, `start <= time < end`; write a `+` offset as `%2B`); `limit` (1 to 1000, default 500); `cursor` (the `next` of the previous page, sent with the other parameters unchanged); `order` (`oldest`, the default, or `newest`; case-sensitive, an empty value means the default). Lines come oldest first by default, and newest first with `order=newest` (ADR 0049): then `next` is the position of the oldest line of the page, and the cursor goes back with the other parameters, `order` included, for the lines just before it. A newest-first run does not return a line stored after its first page that sorts after its cursor; start again from the first page to see it. The reply is:
     ```
@@ -170,26 +174,54 @@ The agent keeps going when the hub goes away (ADR 0035). `Client` keeps every li
   - `text` is always valid UTF-8, each invalid byte replaced by `�` (U+FFFD). Only when the stored text is not valid UTF-8, `text_base64` also holds the exact bytes.
   - Errors are `{"error":"..."}`: 400 for a missing container or a bad time, limit, cursor, order or query string; 403 for a refused request; 404 for an unknown path; 405 (with `Allow`) for a method other than GET and HEAD; 500 with `internal error` for a store error (the cause goes to `errOut` as one `hub: ` line).
 - **Receives:** requests from the hub's own page, and `curl`, on the loopback `-web` address; reads from `internal/store` through a `Reader` interface (`Containers`, `Between`, `BetweenNewest`).
-- **Hands on:** JSON. Every response has `Content-Type: application/json`, `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`. No response has an `Access-Control-` header.
-- **Files:** `internal/webapi/webapi.go`, `internal/webapi/webapi_test.go`.
-- **Worth knowing:** a request is refused with 403 when its `Host` (any port) is not `localhost` or a loopback IP, when `Sec-Fetch-Site` is present and is not `same-origin` or `none`, or when `Origin` is present and differs from `Host`. A line stored with no host is listed with `"host":""`, but an empty `host` parameter means every host, so such lines cannot be fetched alone. Nothing logs per request. Reads and agent writes share the store's one connection.
+- **Hands on:** page files and JSON. A page file has its type from a fixed list, a Content-Security-Policy that allows scripts, styles, fonts and connections from the hub only, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and an `ETag` (the SHA-256 of the file) with `Cache-Control: no-cache`: the browser keeps its copy but asks each time, and gets a short 304 while the file is unchanged. Every other response has `Content-Type: application/json`, `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`. No response has an `Access-Control-` header.
+- **Files:** `internal/webapi/webapi.go` (routes, checks and the API), `internal/webapi/page.go` (the page's files), `internal/webapi/webapi_test.go`.
+- **Worth knowing:** a request is refused with 403 when its `Host` (any port) is not `localhost` or a loopback IP, when `Sec-Fetch-Site` is present and is not `same-origin` or `none`, or when `Origin` is present and differs from `Host`. Page files get only the `Host` check: they hold no log data, and with the others a link from another site could not open the page. A line stored with no host is listed with `"host":""`, but an empty `host` parameter means every host, so such lines cannot be fetched alone. Nothing logs per request. Reads and agent writes share the store's one connection.
 
 ## `cmd/hub`: the program that receives
 
-- **Does:** listens for agents on `-addr` (default `127.0.0.1:7070`; any address with `-tls-file`) and serves the `Hub` service (with `-tls-file <path>` over TLS, creating the certificate and key in that one file, mode 0600, on first start and reusing it afterwards; a damaged file exits 1), and serves the JSON API of `internal/webapi` on `-web` (default `127.0.0.1:7071`). When both are bound it writes `hub: listening on <addr>` and `hub: web API on http://<addr>` to stderr in one write. If either server fails, it stops the other and exits 1; it closes the store only after both have returned. It saves every line to a SQLite file at `-db` (default `logs.db`, created with mode 0600), and writes nothing to stdout. It deletes lines older than `-retention` (`30d` by default; `<n>d` or a Go duration such as `36h`; `0` switches deletion off; ages under 1 hour, negative ages, ages over 36500 days and unreadable values exit with code 2) once after the "listening on" message and then every hour, from one goroutine, so two clean-ups never overlap. With `-max-size <size>` (`0` by default, meaning no limit; whole `MiB` or `GiB`, at least `64MiB`, such as `512MiB` or `5GiB`; anything else exits with code 2) it also deletes the lines stored first while the store's used size is over the limit, at start after the age clean-up, then every minute, and after each hourly age clean-up, from the same goroutine. Each check that deletes lines, or fails, writes one line to stderr: `hub: deleted <n> lines from before <time>` for age, `hub: deleted <n> lines to keep the store under <size>` for size, or `hub: clean-up: <error>` (it tries again at the next check), and nothing when it deletes nothing or the hub is stopping. `hub query -container name [-host name] [-since time] [-n count] [-db path]` prints the last N lines (default 100) at or after the time, oldest first. `hub token -tls-file path [-db path]` prints one join token (`lagg1.<secret>.<fingerprint>`) on stdout, works once and for one hour, and says the expiry on stderr; it needs the store and TLS file to exist already and creates neither. `hub revoke [-db path] <host>` shuts that host's agent out from its next connection (an open connection lasts until it ends; restart the hub to end it now).
+- **Does:** listens for agents on `-addr` (default `127.0.0.1:7070`; any address with `-tls-file`) and serves the `Hub` service (with `-tls-file <path>` over TLS, creating the certificate and key in that one file, mode 0600, on first start and reusing it afterwards; a damaged file exits 1), and serves the web page and JSON API of `internal/webapi` on `-web` (default `127.0.0.1:7071`). When both are bound it writes `hub: listening on <addr>` and `hub: web page on http://<addr>` to stderr in one write. If either server fails, it stops the other and exits 1; it closes the store only after both have returned. It saves every line to a SQLite file at `-db` (default `logs.db`, created with mode 0600), and writes nothing to stdout. It deletes lines older than `-retention` (`30d` by default; `<n>d` or a Go duration such as `36h`; `0` switches deletion off; ages under 1 hour, negative ages, ages over 36500 days and unreadable values exit with code 2) once after the "listening on" message and then every hour, from one goroutine, so two clean-ups never overlap. With `-max-size <size>` (`0` by default, meaning no limit; whole `MiB` or `GiB`, at least `64MiB`, such as `512MiB` or `5GiB`; anything else exits with code 2) it also deletes the lines stored first while the store's used size is over the limit, at start after the age clean-up, then every minute, and after each hourly age clean-up, from the same goroutine. Each check that deletes lines, or fails, writes one line to stderr: `hub: deleted <n> lines from before <time>` for age, `hub: deleted <n> lines to keep the store under <size>` for size, or `hub: clean-up: <error>` (it tries again at the next check), and nothing when it deletes nothing or the hub is stopping. `hub query -container name [-host name] [-since time] [-n count] [-db path]` prints the last N lines (default 100) at or after the time, oldest first. `hub token -tls-file path [-db path]` prints one join token (`lagg1.<secret>.<fingerprint>`) on stdout, works once and for one hour, and says the expiry on stderr; it needs the store and TLS file to exist already and creates neither. `hub revoke [-db path] <host>` shuts that host's agent out from its next connection (an open connection lasts until it ends; restart the hub to end it now).
 - **Receives:** the `-addr`, `-web`, `-db`, `-retention`, `-max-size` and `-tls-file` flags, and lines from agents over gRPC.
-- **Hands on:** lines to `internal/store`; `hub query` prints them back through `logline.Format`; the web address serves the JSON API, and the page itself is not built.
+- **Hands on:** lines to `internal/store`; `hub query` prints them back through `logline.Format`; the web address serves the page and its JSON API.
 - **Files:** `cmd/hub/main.go`, `cmd/hub/main_test.go`.
 - **Worth knowing:** without `-tls-file` a non-loopback `-addr` is refused with exit code 2, for the same reason as in the agent. A non-loopback `-web` is refused with exit code 2 too, because the page has no login yet ([ADR 0030](adr/0030-serve-json-api-over-http.md)). **The first start after upgrading deletes every line older than 30 days**, unless `-retention` is longer or `0` ([ADR 0033](adr/0033-delete-lines-by-age.md)). A line can outlive its age by up to about an hour, and an agent with a hub that restarts resends only the last second before the newest line the hub holds of each container (ADR 0053); lines the hub had already deleted come back only for a container all of whose lines were deleted and they stay until the next clean-up.
 
+## `web`: the page
+
+- **Does:** lists the containers that have stored lines, grouped by host, with a search (Cmd+K or Ctrl+K goes to it), and shows the chosen container's newest 500 lines, oldest at the top, scrolled to the newest. "Load older lines" puts the 500 before them on top and keeps the lines you were reading in place; it goes away when there is nothing older. The chosen container is in the address (`/?host=vps-1&container=shop-api`), so a reload keeps it and Back returns to the one before. Times are local; pointing at one shows the exact UTC time with its date.
+- **How it gets into the hub:** three steps.
+  1. `vp -C web build` compiles `web/src` (TypeScript with Solid's JSX, and Tailwind styles) into plain files in `web/dist`: `index.html`, `assets/app.js`, `assets/app.css`, the fonts, and the licences of the fonts and packages. The names are fixed.
+  2. `web/dist` is committed. `web/embed.go` has a `//go:embed dist` line, so `go build` copies those files into the hub binary. Go code reads them through `web.Files()`.
+  3. `internal/webapi` serves them. The browser runs `app.js`, which draws the page and asks the JSON API for data.
+- **So:** building or running the hub needs no Node. Changing the page does, and then `web/dist` must be built and committed again. CI's `page` job rebuilds it and fails if it differs.
+- **Receives:** JSON from `/api/containers` and `/api/lines` (`order=newest`).
+- **Hands on:** nothing; it only reads.
+- **Files:** `web/src/App.tsx` (the layout and the container list's loading), `web/src/components/sidebar.tsx`, `web/src/components/log-view.tsx` (one container's lines), `web/src/components/message.tsx` (plain messages and errors), `web/src/api.ts` (every call to the hub), `web/src/address.ts` (the chosen container in the address), `web/src/time.ts` (UTC to local time), `web/src/styles.css` (fonts, colours, the library's theme), `web/src/components/ui/` and `web/src/lib/utils.ts` (copied from the owner's component library, https://solidui-components.pages.dev), `web/src/fonts/`, `web/embed.go`, `web/vite.config.ts` (build, tests, format and lint), and the tests beside the source.
+- **Worth knowing:** log text is untrusted. Solid writes it as a text node, a lint rule refuses `innerHTML`, and the security policy stops any script that is not the hub's own. Another lint rule refuses `fetch` outside `api.ts`. The policy also blocks `<style>` elements made while the page runs. In a test with Ark UI's splitter and drawer, both worked under it, except that the splitter could not keep its resize cursor once the pointer left the handle. Each choice of a container makes a new `LogView`, which cancels its requests when it goes, so a late answer cannot show under another container. The API cannot ask for lines that have no host name alone, so that entry shows the container's lines from every host, and says so. The page does not update by itself: reload to see new lines.
+
 ## Dependencies
 
-Four direct dependencies, each chosen in an ADR:
+Four direct Go dependencies, each chosen in an ADR:
 
 - `github.com/moby/moby/client` (the Docker SDK): [ADR 0002](adr/0002-read-logs-through-docker-engine-sdk.md).
 - `google.golang.org/grpc`: [ADR 0007](adr/0007-stream-lines-to-hub-over-grpc.md).
 - `google.golang.org/protobuf`: [ADR 0007](adr/0007-stream-lines-to-hub-over-grpc.md).
 - `modernc.org/sqlite` (SQLite translated to Go, no cgo): [ADR 0008](adr/0008-store-lines-in-sqlite.md).
+
+The page has its own npm packages, listed in `web/package.json` with exact versions ([ADR 0031](adr/0031-embed-solid-page-in-hub.md)). They are needed only to change the page. `web/pnpm-workspace.yaml` stops every package from running scripts when it is installed.
+
+| Package | What it is for | Its code is in the compiled page |
+|---|---|---|
+| `solid-js` (1.x) | The framework: components, and updating the page when data changes | Yes |
+| `@ark-ui/solid` | The behaviour under the library's components, such as focus and keys | Yes, the parts used |
+| `lucide-solid` | Icons | Yes, the icons used |
+| `clsx`, `tailwind-merge`, `class-variance-authority` | Put CSS class names together in the library's components | Yes |
+| `tailwindcss`, `@tailwindcss/vite`, `tw-animate-css` | Make the CSS from the class names used in the source | Only the CSS |
+| `vite-plus`, `vite` (the build paired with it) | The `vp` command: build, test, format, lint and the development server | No |
+| `vite-plugin-solid` | Compiles Solid's JSX | No |
+| `typescript` | Type checks | No |
+| `eslint-plugin-solid` | Lint rules for Solid, including the ban on `innerHTML` | No |
+| `jsdom`, `@solidjs/testing-library` | Run the page's tests without a browser | No |
 
 `go.mod` lists 31 indirect modules. Measured with `go mod why -m <module>`: 19 arrive with the Docker SDK, 3 with gRPC (`golang.org/x/net`, `golang.org/x/text`, `google.golang.org/genproto/googleapis/rpc`) and 9 with `modernc.org/sqlite` (`github.com/dustin/go-humanize`, `github.com/google/uuid`, `github.com/mattn/go-isatty`, `github.com/ncruces/go-strftime`, `github.com/remyoudompheng/bigfft`, `golang.org/x/sys`, `modernc.org/libc`, `modernc.org/mathutil`, `modernc.org/memory`). Some are needed by several trees; each is counted once, under the one `go mod why` names. For example `golang.org/x/sys` is also required by several Docker SDK modules.
 
@@ -208,7 +240,7 @@ GOOS=linux go list -deps ./cmd/agent | grep winio
 
 Each item names the roadmap phase in [docs/PLAN.md](PLAN.md) that is meant to build it. None of them is designed here.
 
-- The web UI and live tail in the browser: not built (Phases 5 and 6). The JSON API the page will use is built (`internal/webapi`).
+- In the web page: time ranges, the details of a line, turning wrapping off, and the phone layout (rest of Phase 5), live tail (Phase 6), and the login (Phase 8).
 - Rate limits on the gRPC port, key or certificate rotation, and a command that lists agents: not built. A non-loopback address is accepted only with `-tls-file` and `-key-file`. Where the hub runs and how the agent reaches it are decided in [ADR 0017](adr/0017-deploy-agent-and-hub.md): a second container on the same VPS, deployed in Phase 9.
 - Saving unsent lines or the agent's position on the agent's disk: not built (ADR 0035 keeps lines in memory only).
 - TTY containers: not covered (ADR 0002).
@@ -223,3 +255,5 @@ curl -s http://127.0.0.1:7071/api/containers
 go run ./cmd/agent -hub 127.0.0.1:7070
 go run ./cmd/hub query -container <name> -n 20
 ```
+
+Then open http://127.0.0.1:7071 to read the same lines in the page.

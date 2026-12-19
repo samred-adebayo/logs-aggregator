@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -384,11 +385,11 @@ func TestRunLoopback(t *testing.T) {
 func webAddr(t *testing.T, errb *safeBuf) string {
 	t.Helper()
 	s := errb.String()
-	i := strings.Index(s, "web API on http://")
+	i := strings.Index(s, "web page on http://")
 	if i < 0 {
 		t.Fatalf("no web line in %q", s)
 	}
-	rest := s[i+len("web API on http://"):]
+	rest := s[i+len("web page on http://"):]
 	return strings.TrimSpace(rest[:strings.Index(rest, "\n")])
 }
 
@@ -447,6 +448,65 @@ func TestWebServes(t *testing.T) {
 	cancel()
 	if code := <-codes; code != 0 {
 		t.Errorf("code = %d", code)
+	}
+}
+
+// TestBuiltHubServesPage builds the real program and runs it from an empty
+// folder with no environment: the page must come from inside the binary.
+func TestBuiltHubServesPage(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "hub")
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("go build: %v\n%s", err, out)
+	}
+	var errb safeBuf
+	cmd := exec.Command(bin, "-addr", "127.0.0.1:0", "-web", "127.0.0.1:0", "-db", tempDB(t))
+	cmd.Dir, cmd.Env, cmd.Stderr = t.TempDir(), []string{}, &errb
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	t.Cleanup(func() { cmd.Process.Kill() })
+	for deadline := time.Now().Add(10 * time.Second); strings.Count(errb.String(), "\n") < 2; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("hub never started: %q", errb.String())
+		}
+	}
+	base := "http://" + webAddr(t, &errb)
+	fetch := func(p string) string {
+		resp, err := http.Get(base + p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != 200 || len(body) == 0 {
+			t.Errorf("%s: status %d, %d bytes, err %v", p, resp.StatusCode, len(body), err)
+		}
+		return string(body)
+	}
+	page := fetch("/")
+	for _, want := range []string{"/assets/app.js", "/assets/app.css"} {
+		if !strings.Contains(page, `"`+want+`"`) {
+			t.Errorf("page does not name %s: %s", want, page)
+		}
+		fetch(want)
+	}
+	for _, font := range []string{"OpenMono-Regular", "OpenMono-Medium", "OpenMonoKinky-Medium"} {
+		if body := fetch("/assets/" + font + ".woff2"); !strings.HasPrefix(body, "wOF2") {
+			t.Errorf("%s is not a WOFF2 font", font)
+		}
+	}
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-exited:
+		if err != nil {
+			t.Errorf("exit: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("hub did not stop within 5s")
 	}
 }
 
@@ -534,7 +594,7 @@ func TestWebQuiet(t *testing.T) {
 		t.Errorf("code = %d", code)
 	}
 	s := errb.String()
-	if out.String() != "" || strings.Count(s, "\n") != 2 || !strings.HasPrefix(s, "hub: listening on ") || !strings.Contains(s, "\nhub: web API on http://") {
+	if out.String() != "" || strings.Count(s, "\n") != 2 || !strings.HasPrefix(s, "hub: listening on ") || !strings.Contains(s, "\nhub: web page on http://") {
 		t.Errorf("stdout = %q, stderr = %q", out.String(), s)
 	}
 }
