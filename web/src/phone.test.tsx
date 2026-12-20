@@ -140,6 +140,23 @@ describe("the sheet", () => {
     );
   });
 
+  test("a swipe that began on scrolled text leaves it open", async () => {
+    await fromLink();
+    await openSheet("a");
+    const body = sheet()!.querySelector(
+      "[class*=overflow-y-auto], [class*=overflow-auto]",
+    )!;
+    const text = body.querySelector("*")!;
+    fireEvent.pointerDown(text);
+    expect(body.hasAttribute("data-no-drag")).toBe(false);
+    body.scrollTop = 40;
+    fireEvent.pointerDown(text);
+    expect(body.hasAttribute("data-no-drag")).toBe(true);
+    body.scrollTop = 0;
+    fireEvent.pointerDown(text);
+    expect(body.hasAttribute("data-no-drag")).toBe(false);
+  });
+
   test("opens a tree one level deep", async () => {
     const text = '{"items":[{"sku":"MUG-01"}]}';
     await fromLink(line(text));
@@ -207,6 +224,18 @@ describe("a change of width", () => {
     }
     expect(list()).toBe(before);
     expect(hub.asked).toHaveLength(asked);
+  });
+
+  test("the focus goes from the sheet to its line, or stays in the details", async () => {
+    await fromLink();
+    // It is gone in the wide layout, so the browser can't give the focus back to it.
+    picker().focus();
+    await openSheet("a");
+    await waitFor(() => expect(sheet()!.contains(document.activeElement)).toBe(true));
+    setWidth(1440);
+    await waitFor(() =>
+      expect(document.activeElement).toBe(row("a").querySelector("button")),
+    );
   });
 
   test("keeps a range chosen while the sheet's entry goes away", async () => {

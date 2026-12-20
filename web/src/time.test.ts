@@ -42,6 +42,7 @@ describe("time", () => {
 
 // 18:32 on Friday in Kolkata.
 const NOW = "2026-12-18T13:02:40.500Z";
+const MINUTE = 60_000;
 const at = (time: string) => Date.parse(time);
 
 describe("days", () => {
@@ -74,6 +75,23 @@ describe("ranges", () => {
     expect(toField(lastMinute(range))).toBe("2026-12-18T18:32");
     expect(fromField("2026-12-18T18:32")).toBe(lastMinute(range));
     expect(fromField("")).toBeNaN();
+  });
+
+  test("a field never gives a time past the year 9999", () => {
+    vi.stubEnv("TZ", "America/New_York");
+    try {
+      const last = Date.UTC(9999, 11, 31, 23, 59);
+      // 04:59 UTC on 1 January 10000.
+      expect(fromField("9999-12-31T23:59")).toBe(last);
+      expect(fromField("9999-12-31T18:58")).toBe(last - MINUTE);
+      const range = customRange(
+        fromField("9999-12-31T22:00"),
+        fromField("9999-12-31T23:59"),
+      );
+      expect(readRange(new URLSearchParams(rangeQuery(range)))).toEqual(range);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   test("go to the address and back", () => {

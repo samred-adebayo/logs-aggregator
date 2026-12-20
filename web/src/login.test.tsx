@@ -173,6 +173,7 @@ describe("a login that ends while the page is open", () => {
     await vi.waitFor(() => expect(row("first").matches("[data-chosen]")).toBe(true));
     vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
     hub.loggedIn = false;
+    hub.expired = true;
     fireEvent.click(older()!);
     (await hub.request("/api/lines", 1)).reply(refuse);
     await vi.waitFor(() => expect(field()).toBeTruthy());
@@ -206,6 +207,7 @@ describe("a login that ends while the page is open", () => {
     // The hub was restarted, so it knows no login any more.
     hub.up = true;
     hub.loggedIn = false;
+    hub.expired = true;
     await vi.advanceTimersByTimeAsync(2000);
     (await hub.request("/api/lines", 1)).reply(refuse);
     await vi.waitFor(() => expect(field()).toBeTruthy());
@@ -234,6 +236,7 @@ describe("a login that ends while the page is open", () => {
     fireEvent.click(row("first"));
     await screen.findByRole("dialog");
     hub.loggedIn = false;
+    hub.expired = true;
     (await hub.request("/api/lines", 1)).reply(refuse);
     await vi.waitFor(() => expect(field()).toBeTruthy());
     await vi.waitFor(() =>
@@ -285,14 +288,143 @@ describe("logging out", () => {
     },
   );
 
-  test("that fails says that you are still logged in", async () => {
+  test("that the hub refuses says that you are still logged in", async () => {
     await loggedIn();
-    hub.up = false;
     fireEvent.click(button("Log out")!);
-    expect(await screen.findByText(/You are still logged in/)).toBeTruthy();
+    const answer = { status: 500, body: { error: "internal error" } };
+    (await hub.request("/api/logout")).reply(answer);
+    expect(
+      await screen.findByText("You are still logged in. internal error"),
+    ).toBeTruthy();
     expect(field()).toBeNull();
     expect(texts()).toEqual(["secret line"]);
   });
+
+  test("without any answer does not claim to know", async () => {
+    await loggedIn();
+    hub.up = false;
+    fireEvent.click(button("Log out")!);
+    expect(await screen.findByText(/you may still be logged in/)).toBeTruthy();
+    expect(screen.queryByText(/You are still logged in/)).toBeNull();
+    expect(texts()).toEqual(["secret line"]);
+  });
+
+  test("whose answer was lost still shows the login", async () => {
+    await loggedIn();
+    fireEvent.click(button("Log out")!);
+    const request = await hub.request("/api/logout");
+    hub.loggedIn = false;
+    request.reply({ status: 502, body: "a proxy's page" });
+    await vi.waitFor(() => expect(field()).toBeTruthy());
+    expect(document.body.textContent).not.toContain("secret line");
+  });
+
+  test("can be chosen after the hub failed to say whether there is a login", async () => {
+    const fetch = hub.fetch;
+    let broken = true;
+    vi.stubGlobal("fetch", (input: string, init?: RequestInit) =>
+      broken && input === "/api/session"
+        ? Promise.resolve(Response.json({ error: "internal error" }, { status: 500 }))
+        : fetch(input, init),
+    );
+    hub.loggedIn = true;
+    open(SHOP);
+    await hub.lines(0, [line("secret line")]);
+    await screen.findByText("secret line");
+    fireEvent.click(button("Log out")!);
+    broken = false;
+    hub.password = false;
+    (await hub.request("/api/logout")).reply({ body: { logged_in: false } });
+    // It turns out that there is none, so there is nothing to log in to.
+    await vi.waitFor(() => expect(button("Log out")).toBeNull());
+    expect(field()).toBeNull();
+    expect(texts()).toEqual(["secret line"]);
+  });
+
+  describe("somewhere else", () => {
+    const shown = () => document.body.textContent.includes("secret line");
+    const again = () => document.dispatchEvent(new Event("visibilitychange"));
+    const turn = (type: "pagehide" | "pageshow") =>
+      window.dispatchEvent(new PageTransitionEvent(type, { persisted: true }));
+
+    test("in another tab, drops the lines when this one is shown again", async () => {
+      await loggedIn();
+      again();
+      await vi.waitFor(() => expect(hub.sessions).toBe(2));
+      expect(field()).toBeNull();
+      hub.loggedIn = false;
+      again();
+      await vi.waitFor(() => expect(field()).toBeTruthy());
+      expect(shown()).toBe(false);
+    });
+
+    test("a login that ran out keeps the lines, out of sight", async () => {
+      await loggedIn();
+      hub.loggedIn = false;
+      hub.expired = true;
+      again();
+      await vi.waitFor(() => expect(field()).toBeTruthy());
+      expect(behind()).toBeTruthy();
+      expect(shown()).toBe(true);
+    });
+
+    test("in another tab, drops the lines at once while following", async () => {
+      await loggedIn();
+      fireEvent.click(screen.getByRole("switch"));
+      const stream = await hub.stream();
+      stream.ready();
+      await vi.waitFor(() => expect(screen.getByRole("switch").textContent).toBe("Live"));
+      hub.loggedIn = false;
+      stream.fail();
+      await vi.waitFor(() => expect(field()).toBeTruthy());
+      await vi.waitFor(() => expect(shown()).toBe(false));
+    });
+
+    test("and then Back never shows the lines", async () => {
+      await loggedIn();
+      turn("pagehide");
+      expect(behind()).toBeTruthy();
+      hub.loggedIn = false;
+      turn("pageshow");
+      expect(behind()).toBeTruthy();
+      await vi.waitFor(() => expect(field()).toBeTruthy());
+      expect(shown()).toBe(false);
+    });
+
+    test("Back shows the page as it was when the login still counts", async () => {
+      await loggedIn();
+      turn("pagehide");
+      turn("pageshow");
+      await vi.waitFor(() => expect(behind()).toBeNull());
+      expect(shown()).toBe(true);
+      expect(hub.count("/api/lines")).toBe(1);
+    });
+
+    test("Back without an answer starts again without the lines", async () => {
+      await loggedIn();
+      turn("pagehide");
+      hub.up = false;
+      turn("pageshow");
+      await vi.waitFor(() => expect(behind()).toBeNull());
+      expect(shown()).toBe(false);
+    });
+  });
+});
+
+test("after a login the focus returns to where it was", async () => {
+  hub.loggedIn = true;
+  open(SHOP);
+  await hub.lines(0, [line("second"), line("first")], "1.1");
+  await screen.findByText("second");
+  fireEvent.click(older()!);
+  const find = screen.getByRole("textbox", { name: "Find a container" });
+  find.focus();
+  hub.loggedIn = false;
+  hub.expired = true;
+  (await hub.request("/api/lines", 1)).reply(refuse);
+  await vi.waitFor(() => expect(document.activeElement).toBe(field()));
+  await logIn();
+  await vi.waitFor(() => expect(document.activeElement).toBe(find));
 });
 
 test("a hub without a password shows no login and no “Log out”", async () => {

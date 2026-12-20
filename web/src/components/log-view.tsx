@@ -647,8 +647,9 @@ export function LogView(props: {
         }}
         finalFocusEl={() => {
           if (props.connection.locked()) return loginField();
-          // The list is gone when Back went past it.
-          const line = lastChosen;
+          // Still chosen when the window got wider: the line is open beside the list. The
+          // list is gone when Back went past it.
+          const line = chosen() ?? lastChosen;
           return line && lines()?.includes(line) ? list!.focusable(line) : null;
         }}
         lazyMount

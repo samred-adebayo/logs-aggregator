@@ -73,14 +73,18 @@ export function createConnection(): Connection {
   };
   const startClock = () => {
     if (clock !== undefined) return;
-    const wait = WAITS[Math.min(tries++, WAITS.length - 1)]!;
+    const wait = WAITS[Math.min(tries, WAITS.length - 1)]!;
     // By the time of day: browsers slow down the timers of a tab in the background.
     const due = Date.now() + wait * 1000;
     setSeconds(wait);
     clock = setInterval(() => {
       const left = Math.ceil((due - Date.now()) / 1000);
       if (left > 0) setSeconds(left);
-      else tryNow();
+      else {
+        // Only after a wait that was sat out: “Try now” must not make the next one longer.
+        tries++;
+        tryNow();
+      }
     }, 1000);
   };
   /** The hub answered something, or nobody wants an answer any more. */
