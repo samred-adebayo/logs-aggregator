@@ -168,10 +168,10 @@ With another proxy, look up the four points above in its manual. Some, such as n
 
 ### Example: Cloudflare Tunnel
 
-For a server without open ports. You need a domain at Cloudflare, and `cloudflared` running on the server as a service.
+For a server without open ports. You need a domain at Cloudflare, and `cloudflared` running on the server. Find out first whether yours runs in a container: then `docker ps` lists it.
 
 1. In the dashboard go to **Networking** > **Tunnels** and open your tunnel, or make one.
-2. Under **Routes** choose **Add route**, then **Published application**. The hostname is `logs.example.com`, and the service URL is `http://127.0.0.1:7071`.
+2. Under **Routes** choose **Add route**, then **Published application**. The hostname is `logs.example.com`, and the service URL is `http://127.0.0.1:7071`. If `cloudflared` runs in a container, do [this](#when-your-proxy-runs-in-a-container) first, and the service URL is `http://hub:7071`.
 3. Leave the setting for the HTTP Host header empty. Then `Host` is not replaced.
 4. For the domain, under **SSL/TLS** > **Edge Certificates**, turn on **Always Use HTTPS**. **Enable HSTS** is there too. Both count for the whole domain and not only for this name, so first make sure that everything on it works over HTTPS.
 
@@ -179,7 +179,7 @@ Cloudflare ends an answer after [125 seconds of silence](https://developers.clou
 
 ### When your proxy runs in a container
 
-`127.0.0.1` is then the proxy's own container. Put the proxy in the hub's network instead, and let it connect to `http://hub:7071`. In the proxy's compose file:
+`127.0.0.1` is then the proxy's own container. Put the proxy in the hub's network instead, and let it connect to `http://hub:7071`. Start the hub first, because that makes the network. Then add this to the proxy's compose file, and keep what its service already has:
 
 ```yaml
 services:
@@ -191,6 +191,8 @@ networks:
   logs-aggregator_link:
     external: true
 ```
+
+Then run `docker compose up -d your-proxy` in the proxy's folder, with the name of its service. This replaces its container, so everything behind that proxy is away for a few seconds.
 
 Its container can then also reach the port for agents, which lets nobody in without a key or a token.
 
