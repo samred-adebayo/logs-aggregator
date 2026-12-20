@@ -285,7 +285,7 @@ docker compose run --rm --no-deps hub password -password-file /secrets/login
 docker compose restart hub
 ```
 
-The restart makes the new password count, and logs every browser out. This also helps if you forgot the old one.
+The restart makes the new password count, and logs every browser out. This also helps if you forgot the old one. The agent writes one message about an `unknown stream byte`, because the command ran in a terminal. It is harmless.
 
 ## When something is wrong
 
@@ -308,6 +308,10 @@ The agent's log says why, and it tries again by itself.
 docker compose restart agent
 docker compose logs --tail 5 hub
 ```
+
+### One of your containers is missing
+
+The agent can't read a container that runs with a terminal (`tty: true` in its compose file, or `docker run -t`). It says so once in its own log: `unknown stream byte ... in frame header`. Take the terminal away, if the app doesn't need it. A container that never printed anything is not in the list either.
 
 ### The hub does not start
 
