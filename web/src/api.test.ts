@@ -64,8 +64,8 @@ describe("api", () => {
   });
 
   test("reports a plain message when the answer is not the API's", async () => {
-    answer("<html>Bad gateway</html>", 502);
-    await expect(getContainers()).rejects.toThrow("The hub answered with status 502.");
+    answer("<html>Not found</html>", 404);
+    await expect(getContainers()).rejects.toThrow("The hub answered with status 404.");
     answer("<html>hello</html>", 200);
     await expect(getContainers()).rejects.toThrow("The hub's answer could not be read.");
   });
@@ -73,6 +73,33 @@ describe("api", () => {
   test("says so when the hub cannot be reached", async () => {
     vi.stubGlobal("fetch", () => Promise.reject(new TypeError("Failed to fetch")));
     await expect(getContainers()).rejects.toThrow("The hub could not be reached.");
+  });
+
+  test.each([502, 503, 504, 520, 525, 530])(
+    "a gateway's %i for a hub that is down counts as no answer",
+    async (status) => {
+      for (const body of ["<html>Bad gateway</html>", "", '{"title":"Bad gateway"}']) {
+        answer(body, status);
+        const error = await getContainers().catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(NoAnswerError);
+        expect((error as Error).message).toBe("The hub could not be reached.");
+      }
+    },
+  );
+
+  test.each([
+    [500, "<html>Oops</html>", "The hub answered with status 500."],
+    [501, "", "The hub answered with status 501."],
+    [505, "", "The hub answered with status 505."],
+    [519, "", "The hub answered with status 519."],
+    [531, "", "The hub answered with status 531."],
+    [500, '{"error":"internal error"}', "internal error"],
+    [503, '{"error":"too busy"}', "too busy"],
+  ])("any other error stays one: %i %s", async (status, body, message) => {
+    answer(body, status);
+    const error = await getContainers().catch((e: unknown) => e);
+    expect(error).not.toBeInstanceOf(NoAnswerError);
+    expect((error as Error).message).toBe(message);
   });
 
   describe("a hub that accepts the request and then says nothing", () => {

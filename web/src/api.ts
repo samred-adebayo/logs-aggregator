@@ -36,7 +36,10 @@ const PAGE_SIZE = 500;
 /** How long a request may take, from asking to the last byte of the answer. */
 const TIME_LIMIT = 15_000;
 
-/** The hub gave no answer, so the same request may well succeed later. */
+/**
+ * The hub gave no answer, or a proxy in front of it said so. The same request may well
+ * succeed later.
+ */
 export class NoAnswerError extends Error {}
 
 /** The hub wants a login first, or the one this browser had has ended. */
@@ -86,11 +89,23 @@ async function ask<T>(
   }
 }
 
+/**
+ * Whether a proxy or tunnel answers with this status when it cannot reach the hub. 520 to
+ * 530 are Cloudflare's own.
+ */
+const isGatewayStatus = (status: number) =>
+  (status >= 502 && status <= 504) || (status >= 520 && status <= 530);
+
 /** Reads an answer's JSON, or fails with a message that can be shown. */
 async function readJson<T>(response: Response): Promise<T> {
   if (!response.ok) {
-    const body = (await response.json().catch(() => null)) as { error?: string } | null;
-    throw new Error(body?.error ?? `The hub answered with status ${response.status}.`);
+    const body = (await response.json().catch(() => null)) as { error?: unknown } | null;
+    // Every error of the hub's own has this text, whatever its status.
+    if (typeof body?.error === "string") throw new Error(body.error);
+    if (isGatewayStatus(response.status)) {
+      throw new NoAnswerError("The hub could not be reached.");
+    }
+    throw new Error(`The hub answered with status ${response.status}.`);
   }
   try {
     return (await response.json()) as T;
