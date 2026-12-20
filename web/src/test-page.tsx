@@ -14,12 +14,22 @@ class FakeHub {
 
   /** Whether it can be reached. A stopped hub refuses every request. */
   up = true;
+  /** Whether it accepts requests and then never answers them. */
+  silent = false;
 
   fetch = (input: string, init?: RequestInit) => {
     const url = new URL(input, "http://hub");
     if (!this.up) {
       this.refused.push(url);
       return Promise.reject(new TypeError("Failed to fetch"));
+    }
+    if (this.silent) {
+      this.refused.push(url);
+      return new Promise<Response>((_, fail) => {
+        init!.signal!.addEventListener("abort", () =>
+          fail(init!.signal!.reason as Error),
+        );
+      });
     }
     // It ignores the abort signal on purpose, so that a late answer does arrive.
     return new Promise<Response>((resolve) => {

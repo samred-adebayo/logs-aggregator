@@ -212,7 +212,7 @@ The agent keeps going when the hub goes away (ADR 0035). `Client` keeps every li
   - **One page, three layouts.** Under 760 px, from 760 to 1100 px, and wider, the page draws the same `LogView` and `LineList` in different places. Nothing is loaded again when the width changes, and the open line and your place in the list are kept.
   - **Back and the sheet.** While the sheet is open it has an entry of its own in the browser's history, so Back closes it and not the lines. Closing it another way removes that entry. The browser goes back a moment after it is asked to, so `address.ts` holds other changes to the history until then.
   - **Swiping the sheet.** A swipe down on the header, or on content that is at its top, closes the sheet. A swipe that starts on content you have scrolled down only scrolls: without this, one long swipe back to the top also closed the sheet. The drawer blurs the page behind it; `styles.css` removes the blur and keeps a light shade.
-  - **How the page knows that the hub is gone.** Only from a request that gets no answer, so an idle page shows no banner. An answer that is an error, such as a 500, is shown as that error and is not tried again.
+  - **How the page knows that the hub is gone.** Only from a request that gets no answer, so an idle page shows no banner. A request that takes longer than 15 seconds, from asking to the last byte, counts as one too (`ask` in `api.ts`): a hub that accepts a request and then says nothing would otherwise leave the page waiting for ever. A request that the page cancels itself, such as when you choose another container, counts as neither. An answer that is an error, such as a 500, is shown as that error and is not tried again.
 
 ## Dependencies
 

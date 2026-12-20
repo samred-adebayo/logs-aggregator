@@ -33,22 +33,48 @@ export interface Page {
 
 const PAGE_SIZE = 500;
 
+/** How long a request may take, from asking to the last byte of the answer. */
+const TIME_LIMIT = 15_000;
+
 /** The hub gave no answer, so the same request may well succeed later. */
 export class NoAnswerError extends Error {}
 
-/** Reads one API path. Every failure is an Error whose message can be shown. */
-async function get<T>(
-  path: `/api/${string}`,
-  query: Record<string, string>,
+/**
+ * Makes one request and reads its answer with `read`. A request that takes too long got
+ * no answer. One that `signal` cancelled is neither: it ends with the signal's reason.
+ */
+async function ask<T>(
+  path: string,
+  read: (response: Response) => Promise<T>,
   signal?: AbortSignal,
 ): Promise<T> {
-  const search = new URLSearchParams(query).toString();
-  let response: Response;
+  const request = new AbortController();
+  const cancel = () => request.abort(signal!.reason);
+  if (signal?.aborted) cancel();
+  signal?.addEventListener("abort", cancel);
+  let late = false;
+  const limit = setTimeout(() => {
+    late = true;
+    request.abort();
+  }, TIME_LIMIT);
+  let answered = false;
   try {
-    response = await fetch(search ? `${path}?${search}` : path, { signal });
+    const response = await fetch(path, { signal: request.signal });
+    answered = true;
+    return await read(response);
   } catch (cause) {
-    throw new NoAnswerError("The hub could not be reached.", { cause });
+    if (signal?.aborted) throw signal.reason;
+    if (late) throw new NoAnswerError("The hub took too long to answer.", { cause });
+    if (!answered) throw new NoAnswerError("The hub could not be reached.", { cause });
+    throw cause;
+  } finally {
+    clearTimeout(limit);
+    signal?.removeEventListener("abort", cancel);
   }
+}
+
+/** Reads an answer's JSON, or fails with a message that can be shown. */
+async function readJson<T>(response: Response): Promise<T> {
   if (!response.ok) {
     const body = (await response.json().catch(() => null)) as { error?: string } | null;
     throw new Error(body?.error ?? `The hub answered with status ${response.status}.`);
@@ -62,6 +88,16 @@ async function get<T>(
     }
     throw new Error("The hub's answer could not be read.", { cause });
   }
+}
+
+/** Reads one API path. Every failure is an Error whose message can be shown. */
+function get<T>(
+  path: `/api/${string}`,
+  query: Record<string, string>,
+  signal?: AbortSignal,
+): Promise<T> {
+  const search = new URLSearchParams(query).toString();
+  return ask<T>(search ? `${path}?${search}` : path, readJson, signal);
 }
 
 /** Lists every container that has stored lines. */

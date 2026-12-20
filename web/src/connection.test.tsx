@@ -12,7 +12,7 @@ const tries = () => hub.refused.length;
 beforeEach(() => {
   vi.useFakeTimers({
     now: Date.parse("2026-12-18T13:02:40.500Z"),
-    toFake: ["Date", "setInterval", "clearInterval"],
+    toFake: ["Date", "setInterval", "clearInterval", "setTimeout", "clearTimeout"],
   });
 });
 
@@ -89,6 +89,27 @@ describe("no answer from the hub", () => {
     await hub.lines(1, [line("from the hour")]);
     await screen.findByText("from the hour");
     expect(texts()).toEqual(["from the hour"]);
+    expect(banner()).toBeNull();
+  });
+
+  test("a hub that accepts requests and never answers is treated the same", async () => {
+    await withLines();
+    hub.silent = true;
+    fireEvent.click(older()!);
+    await seconds(14);
+    expect(banner()).toBeNull();
+    await seconds(1);
+    expect(bannerText()).toBe("Can't reach the hub. Trying again in 2 seconds.");
+    fireEvent.click(screen.getByRole("button", { name: "Try now" }));
+    expect(bannerText()).toContain("Trying again now.");
+    await vi.waitFor(() => expect(tries()).toBe(2));
+    // The new try gets no answer either, so "Try now" works again.
+    await seconds(15);
+    expect(bannerText()).toContain("in 4 seconds.");
+    hub.silent = false;
+    fireEvent.click(screen.getByRole("button", { name: "Try now" }));
+    await hub.lines(1, [line("older")]);
+    await screen.findByText("older");
     expect(banner()).toBeNull();
   });
 
