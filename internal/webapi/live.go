@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"sync"
 	"time"
 
@@ -18,8 +19,11 @@ const (
 	// beatTime is how often a stream says something even when no line arrives.
 	// Proxies and tunnels cut a connection that stays quiet, often after a minute.
 	beatTime = 15 * time.Second
-	// sendTime is how long one batch may take to reach the browser.
-	sendTime = 30 * time.Second
+	// sendTime is how long sendBytes, or less, may take on their way to the
+	// browser. A long line goes out in many such pieces: a browser that reads
+	// slowly gets all of it, and one that stopped reading holds up a piece.
+	sendTime  = 30 * time.Second
+	sendBytes = 64 << 10
 )
 
 // stream writes one tab's Server-Sent Events.
@@ -33,7 +37,7 @@ type stream struct {
 
 var errOver = errors.New("the stream is over")
 
-// limit sets how long the next batch may take, in place of the server's limit
+// limit sets how long the next piece may take, in place of the server's limit
 // for a whole answer.
 func (s *stream) limit() error {
 	s.mu.Lock()
@@ -46,7 +50,7 @@ func (s *stream) limit() error {
 	return nil
 }
 
-// stop makes a batch that is being sent fail at once, and every later one.
+// stop makes an event that is being sent fail at once, and every later one.
 func (s *stream) stop() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -61,11 +65,15 @@ func (s *stream) event(name string, v any) error {
 	if err != nil {
 		return err
 	}
-	if err := s.limit(); err != nil {
-		return err
-	}
-	if _, err := fmt.Fprintf(s.w, "event: %s\ndata: %s\n\n", name, data); err != nil {
-		return err
+	for _, part := range [][]byte{[]byte("event: " + name + "\ndata: "), data, []byte("\n\n")} {
+		for piece := range slices.Chunk(part, sendBytes) {
+			if err := s.limit(); err != nil {
+				return err
+			}
+			if _, err := s.w.Write(piece); err != nil {
+				return err
+			}
+		}
 	}
 	return s.rc.Flush()
 }

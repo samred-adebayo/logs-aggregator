@@ -32,6 +32,11 @@ const (
 	maxMissed = 5000
 	maxScan   = 50_000
 	scanStep  = 2000
+
+	// readBytes ends one read of missed lines early, at the line that reaches it.
+	// Until a tab has taken them, its lines stay in memory, and while they are
+	// read, nothing can be stored.
+	readBytes = 1 << 20
 )
 
 // Store is what Tail asks of the hub's store.
@@ -41,8 +46,10 @@ type Store interface {
 	Add(logline.Line) (int64, error)
 	// LastID returns the highest id given so far.
 	LastID() int64
-	// After returns up to n lines with after < id <= upTo, by id.
-	After(ctx context.Context, host, container string, after, upTo int64, n int) ([]logline.Line, error)
+	// After returns lines with after < id <= upTo, by id: up to n, or up to the
+	// one with which their text reaches size bytes. It also returns the id up to
+	// which these are all.
+	After(ctx context.Context, host, container string, after, upTo int64, n, size int) ([]logline.Line, int64, error)
 	// Latest says where an agent can resume. Tail only passes it on.
 	Latest(ctx context.Context, host, container, containerID string) (time.Time, bool, error)
 }
@@ -233,16 +240,12 @@ func (w *Watcher) Missed(ctx context.Context, after Position, send func([]loglin
 	}
 	count := 0
 	for from := after.ID; from < w.start; {
-		to := min(from+scanStep, w.start)
-		lines, err := w.t.store.After(ctx, w.host, w.container, from, to, takeLines)
+		lines, to, err := w.t.store.After(ctx, w.host, w.container, from, min(from+scanStep, w.start), takeLines, readBytes)
 		if err != nil {
 			return false, err
 		}
 		if count += len(lines); count > maxMissed {
 			return false, nil
-		}
-		if len(lines) == takeLines {
-			to = lines[len(lines)-1].ID
 		}
 		from = to
 		for len(lines) > 0 {

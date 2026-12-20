@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -233,9 +234,15 @@ func TestMissed(t *testing.T) {
 	// Large lines go in batches of their own.
 	big := strings.Repeat("x", takeBytes/2+1)
 	send(t, tail, ln("a", "web", 5, big), ln("a", "web", 6, big))
-	late, batches := tail.Join("a", "web"), 0
-	if ok, err := late.Missed(bg, Position{tail.run, 5}, func([]logline.Line, Position) error { batches++; return nil }); !ok || err != nil || batches != 2 {
-		t.Errorf("large lines: %d batches, %t, %v", batches, ok, err)
+	late := tail.Join("a", "web")
+	var places []int64
+	if ok, err := late.Missed(bg, Position{tail.run, 5}, func(_ []logline.Line, p Position) error {
+		places = append(places, p.ID)
+		return nil
+	}); !ok || err != nil || !slices.Equal(places, []int64{6, 7}) {
+		// A first batch that named the place of the second would lose its line, if
+		// the tab went away between them.
+		t.Errorf("large lines: batches up to %v, %t, %v", places, ok, err)
 	}
 	tail.store = failing{tail.store}
 	if _, ok, err := missed(w, 0); ok || err == nil {
@@ -245,8 +252,74 @@ func TestMissed(t *testing.T) {
 
 type failing struct{ Store }
 
-func (failing) After(context.Context, string, string, int64, int64, int) ([]logline.Line, error) {
-	return nil, errors.New("no")
+func (failing) After(context.Context, string, string, int64, int64, int, int) ([]logline.Line, int64, error) {
+	return nil, 0, errors.New("no")
+}
+
+// sized keeps the size of the largest read.
+type sized struct {
+	Store
+	largest int
+}
+
+func (s *sized) After(ctx context.Context, host, container string, after, upTo int64, n, size int) ([]logline.Line, int64, error) {
+	ls, reached, err := s.Store.After(ctx, host, container, after, upTo, n, size)
+	read := 0
+	for _, l := range ls {
+		read += len(l.Text)
+	}
+	s.largest = max(s.largest, read)
+	return ls, reached, err
+}
+
+// However long the lines are, little of them is in memory at once. A tab that
+// goes away after any batch can come back with its place and gets the rest.
+func TestMissedLongLines(t *testing.T) {
+	tail, _ := open(t)
+	store := &sized{Store: tail.store}
+	tail.store = store
+	const long = 400 << 10
+	var want []int64
+	for i := range 24 {
+		container, body := "web", "x"
+		if i%5 == 4 {
+			container = "db"
+		} else {
+			want = append(want, int64(i+1))
+		}
+		if i%3 != 0 {
+			body = strings.Repeat("x", long)
+		}
+		send(t, tail, ln("a", container, i, body))
+	}
+	w := tail.Join("", "web")
+	// from catches up after a place, and returns the lines and where each batch ended.
+	from := func(after int64) (ids, places []int64) {
+		ok, err := w.Missed(bg, Position{tail.run, after}, func(ls []logline.Line, p Position) error {
+			for _, l := range ls {
+				ids = append(ids, l.ID)
+			}
+			places = append(places, p.ID)
+			return nil
+		})
+		if !ok || err != nil {
+			t.Fatalf("after %d: %t, %v", after, ok, err)
+		}
+		return ids, places
+	}
+	ids, places := from(0)
+	if !slices.Equal(ids, want) || places[len(places)-1] != w.start {
+		t.Errorf("lines %v up to %v, want %v up to %d", ids, places, want, w.start)
+	}
+	if store.largest >= readBytes+long {
+		t.Errorf("%d bytes in one read", store.largest)
+	}
+	for _, at := range places {
+		rest := slices.DeleteFunc(slices.Clone(want), func(id int64) bool { return id <= at })
+		if ids, _ := from(at); !slices.Equal(ids, rest) {
+			t.Errorf("coming back at %d: %v, want %v", at, ids, rest)
+		}
+	}
 }
 
 // many is a store with one line of "web" at each id.
@@ -255,13 +328,14 @@ type many struct {
 	reads int
 }
 
-func (m *many) After(_ context.Context, _, _ string, after, upTo int64, n int) ([]logline.Line, error) {
+func (m *many) After(_ context.Context, _, _ string, after, upTo int64, n, _ int) ([]logline.Line, int64, error) {
 	m.reads++
 	var out []logline.Line
 	for id := after + 1; id <= upTo && len(out) < n; id++ {
 		out = append(out, logline.Line{ID: id, Text: "x"})
+		after = id
 	}
-	return out, nil
+	return out, after, nil
 }
 
 func TestTooMuchMissed(t *testing.T) {
@@ -278,6 +352,47 @@ func TestTooMuchMissed(t *testing.T) {
 	m.reads = 0
 	if _, ok, _ := missed(w, w.start-maxScan-1); ok || m.reads != 0 {
 		t.Errorf("too many lines of all containers: %t after %d reads", ok, m.reads)
+	}
+}
+
+// overtaking is a store in which the first line is slow: it has its id, and
+// before Add returns, another agent sends the second line.
+type overtaking struct {
+	Store
+	tail   *Tail
+	second chan error
+	ids    int64
+}
+
+func (o *overtaking) Add(l logline.Line) (int64, error) {
+	o.ids++
+	id := o.ids
+	if id == 1 {
+		send := func() { o.second <- o.tail.Send(ln("a", "web", 2, "2")) }
+		if o.tail.storing.TryLock() {
+			// Nothing holds the second line back, so it goes all the way now.
+			o.tail.storing.Unlock()
+			send()
+		} else {
+			go send()
+		}
+	}
+	return id, nil
+}
+
+// The tabs get lines in the order of their ids, also when two agents send at
+// once. Otherwise a tab would be told that it has line 1 while it is on its way.
+func TestNoLineOvertakes(t *testing.T) {
+	st := &overtaking{second: make(chan error, 1)}
+	tail := &Tail{store: st, run: "run", watchers: map[*Watcher]struct{}{}}
+	st.tail = tail
+	w := tail.Join("", "web")
+	send(t, tail, ln("a", "web", 1, "1"))
+	if err := <-st.second; err != nil {
+		t.Fatal(err)
+	}
+	if got, upTo := drain(w); got != "1 2" || upTo.ID != 2 {
+		t.Errorf("%q up to %v", got, upTo)
 	}
 }
 

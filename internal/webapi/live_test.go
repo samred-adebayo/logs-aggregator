@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"runtime"
 	"strings"
 	"testing"
@@ -388,6 +389,60 @@ func TestLiveStuckBrowser(t *testing.T) {
 	}
 	if n != count {
 		t.Errorf("%d lines after coming back, want %d", n, count)
+	}
+}
+
+// slowClient stands for a connection to a browser that takes rate bytes a
+// second. Its time does not pass: each write uses up some of the time limit that
+// was set last.
+type slowClient struct {
+	http.ResponseWriter
+	rate  int
+	left  time.Duration
+	spent time.Duration
+	got   strings.Builder
+}
+
+func (c *slowClient) SetWriteDeadline(at time.Time) error {
+	c.left = time.Until(at)
+	return nil
+}
+
+func (c *slowClient) Flush() {}
+
+func (c *slowClient) Write(p []byte) (int, error) {
+	takes := time.Duration(len(p)) * time.Second / time.Duration(c.rate)
+	if takes > c.left {
+		c.spent += c.left
+		return 0, os.ErrDeadlineExceeded
+	}
+	c.left -= takes
+	c.spent += takes
+	return c.got.Write(p)
+}
+
+// A line of 4 MB is too long for 30 seconds at 50 kB/s. A browser that keeps
+// reading gets it anyway; one that reads next to nothing is cut after one limit.
+func TestLiveLongLine(t *testing.T) {
+	line := mk("a", "web", 0, strings.Repeat("x", 4_000_000))
+	line.ID = 7
+	upTo := live.Position{Run: "run", ID: 7}
+	write := func(rate int) (*slowClient, error) {
+		c := &slowClient{rate: rate}
+		return c, (&stream{w: c, rc: http.NewResponseController(c)}).lines([]logline.Line{line}, upTo)
+	}
+	c, err := write(50_000)
+	if err != nil {
+		t.Fatalf("cut after %v and %d bytes: %v", c.spent, c.got.Len(), err)
+	}
+	data, ok := strings.CutPrefix(c.got.String(), "event: lines\ndata: ")
+	var e liveEvent
+	if err := json.Unmarshal([]byte(data), &e); !ok || err != nil || !strings.HasSuffix(data, "}\n\n") ||
+		e.Position != "run.7" || len(e.Lines) != 1 || e.Lines[0].Text != line.Text {
+		t.Errorf("%d bytes that are not the line's event: %v", c.got.Len(), err)
+	}
+	if c, err := write(100); err == nil || c.spent > 31*time.Second {
+		t.Errorf("a browser that stopped reading: %v after %v", err, c.spent)
 	}
 }
 

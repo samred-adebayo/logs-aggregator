@@ -435,30 +435,74 @@ type rowLine struct {
 const afterSQL = `SELECT id, host, container, ts, stream, text, container_id, image, compose_project, compose_service
 FROM lines NOT INDEXED WHERE id > ?1 AND id <= ?2 AND container = ?3 AND (?4 = '' OR host = ?4) ORDER BY id LIMIT ?5`
 
-// After returns up to n lines of container whose ids are above after and at
-// most upTo, in the order they were stored. An empty host means every host. It
-// reads past the lines of other containers in between, so keep the two ids close.
-func (s *Store) After(ctx context.Context, host, container string, after, upTo int64, n int) ([]logline.Line, error) {
-	rows, err := s.readLines(ctx, afterSQL, after, upTo, container, host, n)
+// After returns lines of container whose ids are above after and at most upTo,
+// in the order they were stored. It stops after n lines, or after the line with
+// which their text reaches size bytes, so it returns at least one if there is
+// one. It also returns the id up to which the caller now has every line: upTo,
+// or that of the last line when it stopped early. An empty host means every
+// host. It reads past the lines of other containers in between, so keep the two
+// ids close.
+func (s *Store) After(ctx context.Context, host, container string, after, upTo int64, n, size int) ([]logline.Line, int64, error) {
+	rows, err := s.readLines(ctx, size, afterSQL, after, upTo, container, host, n)
 	if err != nil {
-		return nil, err
+		return nil, after, err
+	}
+	reached := upTo
+	if len(rows) > 0 && (len(rows) >= n || textBytes(rows) >= size) {
+		reached = rows[len(rows)-1].id
 	}
 	out := make([]logline.Line, len(rows))
 	for i, r := range rows {
 		out[i] = r.l
 	}
-	return out, nil
+	return out, reached, nil
 }
 
-// betweenHost reads up to n lines of one host after lo: first the rest of
-// lo's timestamp, then later times. Each result is closed before the next
-// query, because the store has one connection.
+// PageBytes ends a page of Between or BetweenNewest early: the line with which
+// the text of the page reaches this size is its last. A line can be almost 4 MiB
+// long, so a number of lines alone does not limit the memory a page takes.
+const PageBytes = 4 << 20
+
+// Full reports whether lines, a page that Between or BetweenNewest gave for n
+// lines, ended because it was full. If it did not, there are no more for now.
+func Full(lines []logline.Line, n int) bool {
+	size := 0
+	for _, l := range lines {
+		size += len(l.Text)
+	}
+	return len(lines) >= n || size >= PageBytes
+}
+
+func textBytes(rows []rowLine) int {
+	size := 0
+	for _, r := range rows {
+		size += len(r.l.Text)
+	}
+	return size
+}
+
+// firstPage cuts the merged lines of several hosts to one page. A host whose own
+// read ended early has filled a page by itself, so the cut comes at or before its
+// last line, and none of the lines it did not read is jumped over.
+func firstPage(all []rowLine, n int) []rowLine {
+	size := 0
+	for i, r := range all {
+		if size += len(r.l.Text); i+1 == n || size >= PageBytes {
+			return all[:i+1]
+		}
+	}
+	return all
+}
+
+// betweenHost reads one page of one host after lo: first the rest of lo's
+// timestamp, then later times. Each result is closed before the next query,
+// because the store has one connection.
 func (s *Store) betweenHost(ctx context.Context, host, container string, lo Cursor, hi int64, n int) ([]rowLine, error) {
 	var out []rowLine
 	from := lo.TS
 	if lo.ID != 0 {
 		var err error
-		if out, err = s.readLines(ctx, betweenTieSQL, container, host, lo.TS, lo.ID, hi, n); err != nil {
+		if out, err = s.readLines(ctx, PageBytes, betweenTieSQL, container, host, lo.TS, lo.ID, hi, n); err != nil {
 			return nil, err
 		}
 		if lo.TS == math.MaxInt64 {
@@ -466,48 +510,52 @@ func (s *Store) betweenHost(ctx context.Context, host, container string, lo Curs
 		}
 		from = lo.TS + 1
 	}
-	if len(out) >= n {
+	size := textBytes(out)
+	if len(out) >= n || size >= PageBytes {
 		return out, nil
 	}
-	rest, err := s.readLines(ctx, betweenRangeSQL, container, host, from, hi, n-len(out))
+	rest, err := s.readLines(ctx, PageBytes-size, betweenRangeSQL, container, host, from, hi, n-len(out))
 	if err != nil {
 		return nil, err
 	}
 	return append(out, rest...), nil
 }
 
-// newestHost reads up to n lines of one host before hi, newest first: first
+// newestHost reads one page of one host before hi, newest first: first
 // the lines of hi's timestamp with a lower id, then earlier times, none before
 // lo. A hi with ID 0 means every line before its timestamp.
 func (s *Store) newestHost(ctx context.Context, host, container string, lo int64, hi Cursor, n int) ([]rowLine, error) {
 	var out []rowLine
 	if hi.ID != 0 {
 		var err error
-		if out, err = s.readLines(ctx, newestTieSQL, container, host, hi.TS, hi.ID, lo, n); err != nil {
+		if out, err = s.readLines(ctx, PageBytes, newestTieSQL, container, host, hi.TS, hi.ID, lo, n); err != nil {
 			return nil, err
 		}
 		if hi.TS == math.MinInt64 {
 			return out, nil
 		}
 	}
-	if len(out) >= n {
+	size := textBytes(out)
+	if len(out) >= n || size >= PageBytes {
 		return out, nil
 	}
-	rest, err := s.readLines(ctx, newestRangeSQL, container, host, lo, hi.TS, n-len(out))
+	rest, err := s.readLines(ctx, PageBytes-size, newestRangeSQL, container, host, lo, hi.TS, n-len(out))
 	if err != nil {
 		return nil, err
 	}
 	return append(out, rest...), nil
 }
 
-func (s *Store) readLines(ctx context.Context, q string, args ...any) ([]rowLine, error) {
+// readLines reads what q finds, up to the line with which the text reaches size
+// bytes. It leaves the rest in the file: SQLite reads row by row.
+func (s *Store) readLines(ctx context.Context, size int, q string, args ...any) ([]rowLine, error) {
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store %s: %w", s.path, err)
 	}
 	defer rows.Close()
 	var out []rowLine
-	for rows.Next() {
+	for size > 0 && rows.Next() {
 		var r rowLine
 		var stream int64
 		var text []byte
@@ -520,6 +568,7 @@ func (s *Store) readLines(ctx context.Context, q string, args ...any) ([]rowLine
 		l.Stream = logstream.Stream(stream)
 		l.Text = string(text)
 		out = append(out, r)
+		size -= len(text)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("store %s: %w", s.path, err)
@@ -528,13 +577,13 @@ func (s *Store) readLines(ctx context.Context, q string, args ...any) ([]rowLine
 }
 
 // Between returns up to n lines of container with start <= time < end, oldest
-// first, ordered by time and then by stored order. An empty host means every
-// host; a zero start or end means no bound. Pass the zero Cursor for the first
-// page, then the Cursor each call returns for the next. The returned cursor
-// is the position of the last line returned, or after unchanged when there is
-// none. Fewer than n lines means there are no more for now; a line stored
-// later with a time before the cursor is not returned by that paging run.
-// A cursor before start is ignored.
+// first, ordered by time and then by stored order, and fewer when they are
+// long (see PageBytes). An empty host means every host; a zero start or end
+// means no bound. Pass the zero Cursor for the first page, then the Cursor each
+// call returns for the next. The returned cursor is the position of the last
+// line returned, or after unchanged when there is none. Full says whether there
+// may be more; a line stored later with a time before the cursor is not
+// returned by that paging run. A cursor before start is ignored.
 func (s *Store) Between(ctx context.Context, host, container string, start, end time.Time, after Cursor, n int) ([]logline.Line, Cursor, error) {
 	if n <= 0 {
 		return nil, after, fmt.Errorf("store %s: n must be at least 1, got %d", s.path, n)
@@ -576,9 +625,7 @@ func (s *Store) Between(ctx context.Context, host, container string, start, end 
 			}
 			return all[i].id < all[j].id
 		})
-		if len(all) > n {
-			all = all[:n]
-		}
+		all = firstPage(all, n)
 	}
 	if len(all) == 0 {
 		return nil, after, nil
@@ -593,13 +640,14 @@ func (s *Store) Between(ctx context.Context, host, container string, start, end 
 
 // BetweenNewest is Between the other way round: up to n lines of container
 // with start <= time < end, newest first, ordered by time and then by stored
-// order, both descending. An empty host means every host; a zero start or end
-// means no bound. Pass the zero Cursor for the first page, then the Cursor each
-// call returns for the next: the position of the last (oldest) line returned,
-// or before unchanged when there is none. Fewer than n lines means there are
-// no more for now; a line stored later that sorts after the cursor, including
-// one with the cursor's exact time, is not returned by that paging run. A
-// cursor at or after end is ignored; one before start gives no lines.
+// order, both descending, and fewer when they are long (see PageBytes). An
+// empty host means every host; a zero start or end means no bound. Pass the
+// zero Cursor for the first page, then the Cursor each call returns for the
+// next: the position of the last (oldest) line returned, or before unchanged
+// when there is none. Full says whether there may be more; a line stored later
+// that sorts after the cursor, including one with the cursor's exact time, is
+// not returned by that paging run. A cursor at or after end is ignored; one
+// before start gives no lines.
 func (s *Store) BetweenNewest(ctx context.Context, host, container string, start, end time.Time, before Cursor, n int) ([]logline.Line, Cursor, error) {
 	if n <= 0 {
 		return nil, before, fmt.Errorf("store %s: n must be at least 1, got %d", s.path, n)
@@ -641,9 +689,7 @@ func (s *Store) BetweenNewest(ctx context.Context, host, container string, start
 			}
 			return all[i].id > all[j].id
 		})
-		if len(all) > n {
-			all = all[:n]
-		}
+		all = firstPage(all, n)
 	}
 	if len(all) == 0 {
 		return nil, before, nil
