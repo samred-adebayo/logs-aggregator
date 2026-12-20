@@ -1,0 +1,15 @@
+# Only what the two programs are compiled from gets into a build. Everything else stays out,
+# so a key, a store or a password file in the folder can't end up in an image.
+*
+!go.mod
+!go.sum
+!cmd
+!internal
+!proto
+!web/embed.go
+!web/dist
+**/*_test.go
+**/*.pem
+**/*.key
+**/*.db*
+**/.env*

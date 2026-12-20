@@ -52,6 +52,7 @@ Big or hard-to-undo choices get an ADR in `docs/adr/`, drafted in the plan of th
 15. Size limit: with `-max-size` (`512MiB`, `5GiB`; off by default; at least 64MiB) the hub deletes the lines stored first, across all containers, when the store's used size passes the limit. It checks at start and every minute. See [ADR 0043](adr/0043-limit-the-store-by-size.md).
 16. UI auth: the login is built into the hub, with one password for one user. Its hash is in a file that `hub password` writes, and the sessions live in the hub's memory. See [ADR 0037](adr/0037-log-in-to-the-hub-with-one-password.md).
 17. Live tail: the hub sends new lines to the page over Server-Sent Events. Storing never waits for a browser: a tab that falls behind is disconnected and catches up from the store. See [ADR 0032](adr/0032-stream-live-lines-over-sse.md).
+18. Images: GitHub builds one image for the hub and one for the agent when a version tag is pushed, and the server pulls them. See [ADR 0038](adr/0038-publish-images-to-github.md).
 
 **Still open (each one an ADR):**
 - **Licence** before going public (MIT, Apache-2.0, AGPL, …). Settled in Phase 11.
@@ -101,6 +102,7 @@ Each phase becomes one or more issues. The factory builds each from a plan I app
 
 **Phase 9: deploy for real.** The agent as a container on my VPS, the hub as a second container on the same VPS ([ADR 0017](adr/0017-deploy-agent-and-hub.md)), its UI reachable through my setup.
 - Done when: I read my real apps' logs from my laptop without SSH.
+- Built: the images, a compose file, and a guide that CI follows, [DEPLOY.md](DEPLOY.md). The deployment itself is done by hand with it.
 - Deployment is decided in [ADR 0017](adr/0017-deploy-agent-and-hub.md).
 
 **Phase 10: retention.** Old lines are deleted on schedule and the store stops growing.

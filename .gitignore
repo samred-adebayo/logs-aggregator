@@ -11,6 +11,10 @@
 *.pem
 *.key
 
+# docs/DEPLOY.md: the password's hash, the join token and a copy of the store
+secrets/
+store-copy/
+
 # Go build and test output
 /bin/
 /dist/
