@@ -45,11 +45,12 @@ Big or hard-to-undo choices get an ADR in `docs/adr/`, drafted in the plan of th
 8. Storage: one SQLite file, through the pure-Go modernc.org/sqlite driver. See [ADR 0008](adr/0008-store-lines-in-sqlite.md).
 9. Deployment: the hub and the agent as two containers on the same VPS, the agent dialling the hub. See [ADR 0017](adr/0017-deploy-agent-and-hub.md).
 10. Retention: the hub deletes lines by age, 30 days unless `-retention` says otherwise (`0` switches it off), in small batches once at start and then every hour, and reuses the freed space. An optional size limit (`-max-size`) is decision 15. See [ADR 0033](adr/0033-delete-lines-by-age.md).
-11. The hub serves stored lines to the page as a JSON API over `net/http`, on a second loopback listener. See [ADR 0030](adr/0030-serve-json-api-over-http.md).
+11. The hub serves stored lines to the page as a JSON API over `net/http`, on a second listener, loopback only unless there is a password (decision 16). See [ADR 0030](adr/0030-serve-json-api-over-http.md).
 12. Agent auth and encryption: the hub makes its own TLS certificate, an agent joins with a one-time token that carries that certificate's fingerprint and swaps it for its own key, and the host name comes from the agent's credential. See [ADR 0036](adr/0036-enrol-agents-with-join-token-and-pinned-certificate.md).
 13. The agent keeps unsent lines in memory (up to 16 MiB), reconnects with a growing wait and resends them, and the hub stores a repeated line once. See [ADR 0035](adr/0035-deliver-lines-at-least-once-store-them-once.md).
 14. The agent, in watch mode and in single-container mode with a hub, asks the hub for each container's newest stored time and resumes reading one second before it. See [ADR 0053](adr/0053-ask-the-hub-where-to-resume-in-both-modes.md).
 15. Size limit: with `-max-size` (`512MiB`, `5GiB`; off by default; at least 64MiB) the hub deletes the lines stored first, across all containers, when the store's used size passes the limit. It checks at start and every minute. See [ADR 0043](adr/0043-limit-the-store-by-size.md).
+16. UI auth: the login is built into the hub, with one password for one user. Its hash is in a file that `hub password` writes, and the sessions live in the hub's memory. See [ADR 0037](adr/0037-log-in-to-the-hub-with-one-password.md).
 
 **Still open (each one an ADR):**
 - **Live tail to the browser:** SSE or WebSocket? Settled in Phase 6.
@@ -80,7 +81,7 @@ Each phase becomes one or more issues. The factory builds each from a plan I app
 - ADR: storage. Labels are settled in [ADR 0018](adr/0018-identify-lines-by-host-and-container-name.md).
 
 **Phase 5: web UI.** A page that lists and filters stored logs.
-- Built: the container list, a container's lines for a time range, the details of a line, the phone layout, and messages for no lines and for a hub that can't be reached. The page opens on a real phone once it has a login (Phase 8).
+- Built: the container list, a container's lines for a time range, the details of a line, the phone layout, and messages for no lines and for a hub that can't be reached. Since the login (Phase 8) it can also be opened from another machine or a phone.
 - Learn: Solid signals and components, Vite, Go's `embed`, Content-Security-Policy.
 - ADR: the page's framework and how it ships, settled in [ADR 0031](adr/0031-embed-solid-page-in-hub.md).
 
@@ -95,7 +96,7 @@ Each phase becomes one or more issues. The factory builds each from a plan I app
 
 **Phase 8: secure it.** Encrypted link, only my agent accepted, UI behind a login.
 - Learn: TLS in Go and gRPC, token or mTLS auth.
-- ADR: UI auth (built-in or in front, such as Cloudflare Access). Agent auth is settled, with the encrypted link: [ADR 0036](adr/0036-enrol-agents-with-join-token-and-pinned-certificate.md).
+- ADR: UI auth is settled, built into the hub: [ADR 0037](adr/0037-log-in-to-the-hub-with-one-password.md). Agent auth is settled, with the encrypted link: [ADR 0036](adr/0036-enrol-agents-with-join-token-and-pinned-certificate.md).
 
 **Phase 9: deploy for real.** The agent as a container on my VPS, the hub as a second container on the same VPS ([ADR 0017](adr/0017-deploy-agent-and-hub.md)), its UI reachable through my setup.
 - Done when: I read my real apps' logs from my laptop without SSH.

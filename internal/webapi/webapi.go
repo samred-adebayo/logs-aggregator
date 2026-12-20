@@ -1,7 +1,9 @@
 // Package webapi serves the hub's web page (ADR 0031) and, for that page, stored
-// lines as a read-only JSON API (ADR 0030). It answers only on the same machine:
-// it refuses a Host that is not loopback. The API also refuses requests a browser
-// marks as coming from another origin, and sends no CORS headers.
+// lines as a read-only JSON API (ADR 0030). With a password (ADR 0037), everything
+// but the page's files and the login itself needs a session. Without one it answers
+// only on the same machine: it refuses a Host that is not loopback. The API also
+// refuses requests a browser marks as coming from another origin, and sends no CORS
+// headers.
 package webapi
 
 import (
@@ -22,6 +24,7 @@ import (
 
 	"github.com/samred-adebayo/logs-aggregator/internal/logline"
 	"github.com/samred-adebayo/logs-aggregator/internal/store"
+	"github.com/samred-adebayo/logs-aggregator/internal/webauth"
 	"github.com/samred-adebayo/logs-aggregator/web"
 )
 
@@ -56,20 +59,49 @@ type lineJSON struct {
 	ComposeService string `json:"compose_service"`
 }
 
-type handler struct {
-	r      Reader
-	errOut io.Writer
-	page   map[string]pageFile
+// route is one path of the API. The zero value of public is the safe one: a
+// route that says nothing about it needs a session.
+type route struct {
+	serve func(http.ResponseWriter, *http.Request, url.Values)
+	// post makes the route take POST instead of GET and HEAD.
+	post bool
+	// public opens the route to visitors who are not logged in.
+	public bool
 }
 
-// NewHandler returns the handler for the page and its API. Store errors are
+type handler struct {
+	r      Reader
+	auth   *webauth.Auth // nil when the hub has no password
+	errOut io.Writer
+	page   map[string]pageFile
+	routes map[string]route
+	// bodyTime is how long a request's body may take.
+	bodyTime time.Duration
+}
+
+// NewHandler returns the handler for the page and its API. With a nil auth
+// there is no login, and only this machine gets an answer. Store errors are
 // written to errOut, one line each.
-func NewHandler(r Reader, errOut io.Writer) http.Handler {
+func NewHandler(r Reader, auth *webauth.Auth, errOut io.Writer) http.Handler {
+	return newHandler(r, auth, errOut)
+}
+
+func newHandler(r Reader, auth *webauth.Auth, errOut io.Writer) *handler {
 	page, err := pageFiles(web.Files())
 	if err != nil {
 		panic(err) // the files are inside the binary, so reading them cannot fail
 	}
-	return &handler{r: r, errOut: errOut, page: page}
+	h := &handler{r: r, auth: auth, errOut: errOut, page: page, bodyTime: bodyTime}
+	h.routes = map[string]route{
+		"/api/containers": {serve: h.containers},
+		"/api/lines":      {serve: h.lines},
+		"/api/session":    {serve: h.session, public: true},
+	}
+	if auth != nil {
+		h.routes["/api/login"] = route{serve: h.login, post: true, public: true}
+		h.routes["/api/logout"] = route{serve: h.logout, post: true, public: true}
+	}
+	return h
 }
 
 func (h *handler) reply(w http.ResponseWriter, status int, v any) {
@@ -99,51 +131,57 @@ func isLoopbackHost(hostport string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// ownPage reports whether the request, whose Host is already checked, may come
-// from the hub's own page.
-func ownPage(r *http.Request) bool {
+// otherSite says why the request, whose Host is already checked, does not come
+// from the hub's own page, or "" when it may.
+func otherSite(r *http.Request) string {
 	if s := r.Header.Get("Sec-Fetch-Site"); s != "" && s != "same-origin" && s != "none" {
-		return false
+		return "this API answers only the hub's own page"
 	}
 	if o := r.Header.Get("Origin"); o != "" {
 		u, err := url.Parse(o)
 		if err != nil || u.Host != r.Host {
-			return false
+			return "this request seems to come from another site; if a proxy stands in front of the hub, it must pass on the Host header unchanged"
 		}
 	}
-	return true
+	return ""
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !isLoopbackHost(r.Host) {
+	h.limitBody(w, r)
+	if h.auth == nil && !isLoopbackHost(r.Host) {
 		h.fail(w, http.StatusForbidden, "the hub's page answers only on this machine")
 		return
 	}
-	// The page's files hold no log data, so they skip the cross-site check:
-	// with it, following a link to the page from another site would fail.
-	file, isFile := h.page[r.URL.Path]
-	if !isFile && !ownPage(r) {
-		h.fail(w, http.StatusForbidden, "this API answers only the hub's own page on this machine")
+	// The page's files hold no log data, so they need no login, and they skip the
+	// cross-site check: with it, following a link to the page from another site
+	// would fail.
+	if file, ok := h.page[r.URL.Path]; ok {
+		if h.allowGet(w, r) {
+			h.servePage(w, r, file)
+		}
 		return
 	}
-	var serve func(http.ResponseWriter, *http.Request, url.Values)
-	switch {
-	case isFile:
-	case r.URL.Path == "/api/containers":
-		serve = h.containers
-	case r.URL.Path == "/api/lines":
-		serve = h.lines
-	default:
+	if why := otherSite(r); why != "" {
+		h.fail(w, http.StatusForbidden, "%s", why)
+		return
+	}
+	// The one check in front of everything else. It comes before the question
+	// whether the path exists, and only a route that says so is let past it.
+	route, ok := h.routes[r.URL.Path]
+	if !route.public && !h.loggedIn(r) {
+		h.fail(w, http.StatusUnauthorized, "log in first")
+		return
+	}
+	if !ok {
 		h.fail(w, http.StatusNotFound, "not found")
 		return
 	}
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD")
-		h.fail(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	if isFile {
-		h.servePage(w, r, file)
+	if route.post {
+		if r.Method != http.MethodPost {
+			h.wrongMethod(w, "POST")
+			return
+		}
+	} else if !h.allowGet(w, r) {
 		return
 	}
 	q, err := url.ParseQuery(r.URL.RawQuery)
@@ -151,7 +189,21 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, http.StatusBadRequest, "bad query string: %v", err)
 		return
 	}
-	serve(w, r, q)
+	route.serve(w, r, q)
+}
+
+// allowGet reports whether the method is GET or HEAD, and answers if it is not.
+func (h *handler) allowGet(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		return true
+	}
+	h.wrongMethod(w, "GET, HEAD")
+	return false
+}
+
+func (h *handler) wrongMethod(w http.ResponseWriter, allow string) {
+	w.Header().Set("Allow", allow)
+	h.fail(w, http.StatusMethodNotAllowed, "method not allowed")
 }
 
 func (h *handler) storeError(w http.ResponseWriter, r *http.Request, err error) {
@@ -282,12 +334,13 @@ func (h *handler) lines(w http.ResponseWriter, r *http.Request, q url.Values) {
 
 // Serve serves the page and its API on lis until ctx is done, then stops within about half
 // a second and returns nil. It returns the error if the server fails first.
-func Serve(ctx context.Context, lis net.Listener, r Reader, errOut io.Writer) error {
+func Serve(ctx context.Context, lis net.Listener, r Reader, auth *webauth.Auth, errOut io.Writer) error {
 	srv := &http.Server{
-		Handler:           NewHandler(r, errOut),
+		Handler:           NewHandler(r, auth, errOut),
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    64 << 10,
 		ErrorLog:          log.New(errOut, "hub: web: ", 0),
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}

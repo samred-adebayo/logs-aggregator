@@ -28,6 +28,7 @@ import { dayOf, LATEST, type Range, zoneName } from "../time";
 import { ConnectionBanner } from "./connection-banner";
 import { LineDetails } from "./line-details";
 import { LineList, type LineListHandle } from "./line-list";
+import { loginField } from "./login";
 import { Failure, Message, pill } from "./message";
 import { PhoneRangeBar, RangeBar } from "./range-bar";
 
@@ -175,7 +176,7 @@ export function LogView(props: {
   };
 
   const onKeyDown = (event: KeyboardEvent) => {
-    if (!chosen() || event.defaultPrevented) return;
+    if (!chosen() || event.defaultPrevented || props.connection.locked()) return;
     if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
     const at = event.target instanceof Element ? event.target : undefined;
     if (event.key === "Escape") {
@@ -189,7 +190,10 @@ export function LogView(props: {
   onMount(() => window.addEventListener("keydown", onKeyDown));
   onCleanup(() => window.removeEventListener("keydown", onKeyDown));
 
-  const inSheet = () => props.phone && chosen() !== undefined;
+  // Closed under the login, because it would lie over it and keep the focus. The line
+  // stays chosen, so the sheet opens again afterwards.
+  const inSheet = () =>
+    props.phone && chosen() !== undefined && !props.connection.locked();
   // In an effect: the sheet's entry in the history follows from what is shown.
   createEffect(() => props.onSheet(inSheet() ? close : undefined));
   onCleanup(() => props.onSheet(undefined));
@@ -334,6 +338,7 @@ export function LogView(props: {
           if (!open && inSheet()) close();
         }}
         finalFocusEl={() => {
+          if (props.connection.locked()) return loginField();
           // The list is gone when Back went past it.
           const line = lastChosen;
           return line && lines()?.includes(line) ? list!.focusable(line) : null;

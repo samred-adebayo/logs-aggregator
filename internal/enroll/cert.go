@@ -66,7 +66,7 @@ func LoadOrCreateCert(path string) (tls.Certificate, string, error) {
 	}
 	data := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	data = append(data, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})...)
-	if err := writeFile0600(path, data); err != nil {
+	if err := WriteFile0600(path, data); err != nil {
 		return tls.Certificate{}, "", fmt.Errorf("TLS file %s: %w", path, err)
 	}
 	return LoadCert(path)

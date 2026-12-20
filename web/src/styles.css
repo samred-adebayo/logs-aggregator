@@ -60,6 +60,7 @@
   --lost: #fff3e0;
   --lost-border: #f3d9b1;
   --lost-foreground: #6b3a00;
+  --wrong: #a32014;
 
   /* The JSON tree. Text is blue and not red, so it doesn't look like an error. */
   --json-tree-string: #1f4fd1;
@@ -106,6 +107,7 @@
   --color-lost: var(--lost);
   --color-lost-border: var(--lost-border);
   --color-lost-foreground: var(--lost-foreground);
+  --color-wrong: var(--wrong);
 
   --font-sans: "OpenMono", ui-monospace, monospace;
   --font-mono: "OpenMono", ui-monospace, monospace;

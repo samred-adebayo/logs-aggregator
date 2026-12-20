@@ -108,7 +108,7 @@ func getLines(t *testing.T, h http.Handler, target string) linesResp {
 }
 
 func TestContainers(t *testing.T) {
-	h := NewHandler(newStore(t), &safeBuf{})
+	h := NewHandler(newStore(t), nil, &safeBuf{})
 	rec := get(t, h, "/api/containers")
 	if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != `{"containers":[]}` {
 		t.Errorf("empty = %d %q", rec.Code, rec.Body)
@@ -117,7 +117,7 @@ func TestContainers(t *testing.T) {
 		t.Errorf("content type = %q", ct)
 	}
 	h = NewHandler(newStore(t,
-		mk("a", "web", 0, "x"), mk("a", "web", 1, "y"), mk("b", "web", 2, "z"), mk("a", "db", 3, "w")), &safeBuf{})
+		mk("a", "web", 0, "x"), mk("a", "web", 1, "y"), mk("b", "web", 2, "z"), mk("a", "db", 3, "w")), nil, &safeBuf{})
 	rec = get(t, h, "/api/containers")
 	want := `{"containers":[{"host":"a","container":"db"},{"host":"a","container":"web"},{"host":"b","container":"web"}]}`
 	if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != want {
@@ -134,7 +134,7 @@ func TestLinesFields(t *testing.T) {
 	l := logline.Line{Time: base.Add(1), Host: "vps-1", Container: "web", Stream: logstream.Stderr, Text: "hi",
 		ContainerID: "abc", Image: "myapp:1.4", ComposeProject: "shop", ComposeService: "web"}
 	whole := mk("vps-1", "web", time.Hour, "whole")
-	h := NewHandler(newStore(t, l, whole), &safeBuf{})
+	h := NewHandler(newStore(t, l, whole), nil, &safeBuf{})
 	rec := get(t, h, "/api/lines?container=web")
 	want := `{"lines":[{"time":"2026-12-06T14:00:00.000000001Z","host":"vps-1","container":"web","stream":"stderr","text":"hi",` +
 		`"container_id":"abc","image":"myapp:1.4","compose_project":"shop","compose_service":"web"},` +
@@ -156,7 +156,7 @@ func TestLinesPages(t *testing.T) {
 		for i := 0; i < n; i++ {
 			lines = append(lines, mk("a", "web", time.Duration(i/3)*time.Second, fmt.Sprint(i)))
 		}
-		h := NewHandler(newStore(t, lines...), &safeBuf{})
+		h := NewHandler(newStore(t, lines...), nil, &safeBuf{})
 		var sizes []int
 		seen := map[string]bool{}
 		target := "/api/lines?container=web&limit=10"
@@ -188,7 +188,7 @@ func TestLinesPages(t *testing.T) {
 }
 
 func TestLinesBounds(t *testing.T) {
-	h := NewHandler(newStore(t, mk("a", "web", 0, "0"), mk("a", "web", time.Hour, "1"), mk("a", "web", 2*time.Hour, "2")), &safeBuf{})
+	h := NewHandler(newStore(t, mk("a", "web", 0, "0"), mk("a", "web", time.Hour, "1"), mk("a", "web", 2*time.Hour, "2")), nil, &safeBuf{})
 	texts := func(q string) string {
 		r := getLines(t, h, "/api/lines?container=web"+q)
 		var s []string
@@ -224,7 +224,7 @@ func TestLinesInvalidUTF8(t *testing.T) {
 	for i, s := range texts {
 		lines = append(lines, mk("a", "web", time.Duration(i), s))
 	}
-	h := NewHandler(newStore(t, lines...), &safeBuf{})
+	h := NewHandler(newStore(t, lines...), nil, &safeBuf{})
 	r := getLines(t, h, "/api/lines?container=web")
 	if len(r.Lines) != len(texts) {
 		t.Fatalf("got %d lines", len(r.Lines))
@@ -248,7 +248,7 @@ func TestLinesInvalidUTF8(t *testing.T) {
 }
 
 func TestLinesBadRequest(t *testing.T) {
-	h := NewHandler(newStore(t, mk("a", "web", 0, "x")), &safeBuf{})
+	h := NewHandler(newStore(t, mk("a", "web", 0, "x")), nil, &safeBuf{})
 	for _, q := range []string{
 		"", "?container=", "?host=a", "?container=web&start=yesterday", "?container=web&end=1",
 		"?container=web&limit=0", "?container=web&limit=-1", "?container=web&limit=1001", "?container=web&limit=x",
@@ -274,7 +274,7 @@ func TestLinesNewestPages(t *testing.T) {
 	for i := 1; i <= 5; i++ {
 		ls = append(ls, mk("a", "web", time.Duration(i)*time.Second, fmt.Sprint(i)))
 	}
-	h := NewHandler(newStore(t, ls...), &safeBuf{})
+	h := NewHandler(newStore(t, ls...), nil, &safeBuf{})
 	target := "/api/lines?container=web&order=newest&limit=2"
 	var got [][]string
 	var nexts []*string
@@ -308,7 +308,7 @@ func TestLinesNewestPages(t *testing.T) {
 		}
 		gs = append(gs, mk(host, "web", time.Duration(i/3)*time.Second, fmt.Sprint(i)))
 	}
-	h = NewHandler(newStore(t, gs...), &safeBuf{})
+	h = NewHandler(newStore(t, gs...), nil, &safeBuf{})
 	target = "/api/lines?container=web&order=newest&limit=2"
 	var all []string
 	for i := 0; i < 10; i++ {
@@ -329,7 +329,7 @@ func TestLinesNewestPages(t *testing.T) {
 func TestLinesOrderDefault(t *testing.T) {
 	l := logline.Line{Time: base.Add(1), Host: "vps-1", Container: "web", Stream: logstream.Stderr, Text: "hi",
 		ContainerID: "abc", Image: "myapp:1.4", ComposeProject: "shop", ComposeService: "web"}
-	h := NewHandler(newStore(t, l, mk("vps-1", "web", time.Hour, "whole")), &safeBuf{})
+	h := NewHandler(newStore(t, l, mk("vps-1", "web", time.Hour, "whole")), nil, &safeBuf{})
 	a := get(t, h, "/api/lines?container=web").Body.String()
 	for _, q := range []string{"&order=oldest", "&order="} {
 		if b := get(t, h, "/api/lines?container=web"+q).Body.String(); a != b {
@@ -339,7 +339,7 @@ func TestLinesOrderDefault(t *testing.T) {
 }
 
 func TestLinesNone(t *testing.T) {
-	h := NewHandler(newStore(t, mk("a", "web", 0, "x")), &safeBuf{})
+	h := NewHandler(newStore(t, mk("a", "web", 0, "x")), nil, &safeBuf{})
 	for _, q := range []string{"?container=nothere", "?container=web&start=2030-01-01T00:00:00Z"} {
 		rec := get(t, h, "/api/lines"+q)
 		if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != `{"lines":[],"next":null}` {
@@ -349,7 +349,7 @@ func TestLinesNone(t *testing.T) {
 }
 
 func TestOwnPageOnly(t *testing.T) {
-	h := NewHandler(newStore(t, mk("a", "web", 0, "x")), &safeBuf{})
+	h := NewHandler(newStore(t, mk("a", "web", 0, "x")), nil, &safeBuf{})
 	refused := [][]string{
 		{"Host", "evil.example"},
 		{"Host", "evil.example:7071"},
@@ -409,7 +409,7 @@ func (failing) BetweenNewest(context.Context, string, string, time.Time, time.Ti
 
 func TestStoreError(t *testing.T) {
 	var errb safeBuf
-	h := NewHandler(failing{}, &errb)
+	h := NewHandler(failing{}, nil, &errb)
 	for _, p := range []string{"/api/containers", "/api/lines?container=web", "/api/lines?container=web&order=newest"} {
 		rec := get(t, h, p)
 		if rec.Code != 500 || strings.Contains(rec.Body.String(), "secret") || !strings.Contains(rec.Body.String(), "internal error") {
@@ -423,7 +423,7 @@ func TestStoreError(t *testing.T) {
 }
 
 func TestMethodsAndPaths(t *testing.T) {
-	h := NewHandler(newStore(t), &safeBuf{})
+	h := NewHandler(newStore(t), nil, &safeBuf{})
 	req := httptest.NewRequest("POST", "http://127.0.0.1:7071/api/containers", nil)
 	req.Host = "127.0.0.1:7071"
 	rec := httptest.NewRecorder()
@@ -442,7 +442,7 @@ func TestMethodsAndPaths(t *testing.T) {
 
 func pageHandler(t *testing.T) http.Handler {
 	t.Helper()
-	return NewHandler(newStore(t, mk("a", "web", 0, "x")), &safeBuf{})
+	return NewHandler(newStore(t, mk("a", "web", 0, "x")), nil, &safeBuf{})
 }
 
 func TestPage(t *testing.T) {

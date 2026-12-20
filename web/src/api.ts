@@ -33,22 +33,61 @@ export interface Page {
 
 const PAGE_SIZE = 500;
 
+/** How long a request may take, from asking to the last byte of the answer. */
+const TIME_LIMIT = 15_000;
+
 /** The hub gave no answer, so the same request may well succeed later. */
 export class NoAnswerError extends Error {}
 
-/** Reads one API path. Every failure is an Error whose message can be shown. */
-async function get<T>(
-  path: `/api/${string}`,
-  query: Record<string, string>,
-  signal?: AbortSignal,
-): Promise<T> {
-  const search = new URLSearchParams(query).toString();
-  let response: Response;
-  try {
-    response = await fetch(search ? `${path}?${search}` : path, { signal });
-  } catch (cause) {
-    throw new NoAnswerError("The hub could not be reached.", { cause });
+/** The hub wants a login first, or the one this browser had has ended. */
+export class LoggedOutError extends Error {}
+
+export class WrongPasswordError extends Error {}
+
+/** After too many wrong passwords the hub looks at none for a while. */
+export class TooManyTriesError extends Error {
+  constructor(readonly seconds: number) {
+    super("Too many wrong tries.");
   }
+}
+
+/**
+ * Makes one request and reads its answer with `read`. A request that takes too long got
+ * no answer. One that `signal` cancelled is neither: it ends with the signal's reason.
+ */
+async function ask<T>(
+  path: string,
+  read: (response: Response) => Promise<T>,
+  signal?: AbortSignal,
+  init?: RequestInit,
+): Promise<T> {
+  const request = new AbortController();
+  const cancel = () => request.abort(signal!.reason);
+  if (signal?.aborted) cancel();
+  signal?.addEventListener("abort", cancel);
+  let late = false;
+  const limit = setTimeout(() => {
+    late = true;
+    request.abort();
+  }, TIME_LIMIT);
+  let answered = false;
+  try {
+    const response = await fetch(path, { ...init, signal: request.signal });
+    answered = true;
+    return await read(response);
+  } catch (cause) {
+    if (signal?.aborted) throw signal.reason;
+    if (late) throw new NoAnswerError("The hub took too long to answer.", { cause });
+    if (!answered) throw new NoAnswerError("The hub could not be reached.", { cause });
+    throw cause;
+  } finally {
+    clearTimeout(limit);
+    signal?.removeEventListener("abort", cancel);
+  }
+}
+
+/** Reads an answer's JSON, or fails with a message that can be shown. */
+async function readJson<T>(response: Response): Promise<T> {
   if (!response.ok) {
     const body = (await response.json().catch(() => null)) as { error?: string } | null;
     throw new Error(body?.error ?? `The hub answered with status ${response.status}.`);
@@ -62,6 +101,72 @@ async function get<T>(
     }
     throw new Error("The hub's answer could not be read.", { cause });
   }
+}
+
+/**
+ * Reads one API path. A LoggedOutError is for `connection.ts`; every other failure is an
+ * Error whose message can be shown.
+ */
+function get<T>(
+  path: `/api/${string}`,
+  query: Record<string, string>,
+  signal?: AbortSignal,
+): Promise<T> {
+  const search = new URLSearchParams(query).toString();
+  return ask<T>(
+    search ? `${path}?${search}` : path,
+    (response) => {
+      if (response.status === 401) throw new LoggedOutError("Log in first.");
+      return readJson<T>(response);
+    },
+    signal,
+  );
+}
+
+export interface Session {
+  /** Whether the hub has a password. Without one there is no login at all. */
+  password: boolean;
+  logged_in: boolean;
+}
+
+/** Asks whether this browser is logged in. The hub answers this without a login. */
+export function getSession(signal?: AbortSignal): Promise<Session> {
+  return get<Session>("/api/session", {}, signal);
+}
+
+/**
+ * Logs this browser in. The hub answers with a cookie that no script can read, this one
+ * included; the browser sends it along by itself from then on.
+ */
+export async function logIn(password: string, signal?: AbortSignal): Promise<void> {
+  await ask(
+    "/api/login",
+    (response) => {
+      if (response.status === 401) throw new WrongPasswordError("Wrong password.");
+      if (response.status === 429) {
+        throw new TooManyTriesError(Number(response.headers.get("Retry-After")) || 1);
+      }
+      return readJson(response);
+    },
+    signal,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password }),
+    },
+  );
+  // Over plain HTTP from another machine the browser throws the cookie away, and the
+  // login would only come back, without a word.
+  if (!(await getSession(signal)).logged_in) {
+    throw new Error(
+      "The password is right, but the browser did not keep the login. Open this page over HTTPS.",
+    );
+  }
+}
+
+/** Ends this browser's login, in the hub too. */
+export async function logOut(signal?: AbortSignal): Promise<void> {
+  await ask("/api/logout", readJson, signal, { method: "POST" });
 }
 
 /** Lists every container that has stored lines. */

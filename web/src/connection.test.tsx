@@ -12,7 +12,7 @@ const tries = () => hub.refused.length;
 beforeEach(() => {
   vi.useFakeTimers({
     now: Date.parse("2026-12-18T13:02:40.500Z"),
-    toFake: ["Date", "setInterval", "clearInterval"],
+    toFake: ["Date", "setInterval", "clearInterval", "setTimeout", "clearTimeout"],
   });
 });
 
@@ -92,6 +92,27 @@ describe("no answer from the hub", () => {
     expect(banner()).toBeNull();
   });
 
+  test("a hub that accepts requests and never answers is treated the same", async () => {
+    await withLines();
+    hub.silent = true;
+    fireEvent.click(older()!);
+    await seconds(14);
+    expect(banner()).toBeNull();
+    await seconds(1);
+    expect(bannerText()).toBe("Can't reach the hub. Trying again in 2 seconds.");
+    fireEvent.click(screen.getByRole("button", { name: "Try now" }));
+    expect(bannerText()).toContain("Trying again now.");
+    await vi.waitFor(() => expect(tries()).toBe(2));
+    // The new try gets no answer either, so "Try now" works again.
+    await seconds(15);
+    expect(bannerText()).toContain("in 4 seconds.");
+    hub.silent = false;
+    fireEvent.click(screen.getByRole("button", { name: "Try now" }));
+    await hub.lines(1, [line("older")]);
+    await screen.findByText("older");
+    expect(banner()).toBeNull();
+  });
+
   test("an error from the hub is an error, not a lost connection", async () => {
     await withLines();
     await lose();
@@ -118,10 +139,11 @@ describe("no answer from the hub", () => {
     expect([tries(), hub.count("/api/lines")]).toEqual([asked, 2]);
   });
 
-  test("covers the containers too, with one banner for both requests", async () => {
+  test("covers every request of a new page with one banner", async () => {
     hub.up = false;
     open(SHOP);
-    await vi.waitFor(() => expect(tries()).toBe(2));
+    // Is a login needed, the containers, and the lines.
+    await vi.waitFor(() => expect(tries()).toBe(3));
     await vi.waitFor(() => expect(banner()).toBeTruthy());
     expect(document.querySelectorAll("[data-slot=connection-banner]")).toHaveLength(1);
     hub.up = true;

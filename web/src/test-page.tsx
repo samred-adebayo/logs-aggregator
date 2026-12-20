@@ -5,29 +5,57 @@ import { afterEach, beforeEach, vi } from "vite-plus/test";
 import type { Container, Line } from "./api";
 import { App } from "./App";
 
-type Reply = { status?: number; body: unknown };
+type Reply = { status?: number; body: unknown; headers?: Record<string, string> };
 
 /** A hub whose every answer the test gives by hand. */
 class FakeHub {
   refused: URL[] = [];
-  asked: { url: URL; signal: AbortSignal; reply: (r: Reply) => void }[] = [];
+  asked: {
+    url: URL;
+    init: RequestInit;
+    signal: AbortSignal;
+    reply: (r: Reply) => void;
+  }[] = [];
 
   /** Whether it can be reached. A stopped hub refuses every request. */
   up = true;
+  /** Whether it accepts requests and then never answers them. */
+  silent = false;
+
+  /** Whether it has a password, and whether this browser is logged in. */
+  password = false;
+  loggedIn = true;
+  /** How often the page asked about that. The answer comes by itself. */
+  sessions = 0;
 
   fetch = (input: string, init?: RequestInit) => {
     const url = new URL(input, "http://hub");
+    if (this.up && url.pathname === "/api/session") {
+      this.sessions++;
+      return Promise.resolve(
+        Response.json({ password: this.password, logged_in: this.loggedIn }),
+      );
+    }
     if (!this.up) {
       this.refused.push(url);
       return Promise.reject(new TypeError("Failed to fetch"));
+    }
+    if (this.silent) {
+      this.refused.push(url);
+      return new Promise<Response>((_, fail) => {
+        init!.signal!.addEventListener("abort", () =>
+          fail(init!.signal!.reason as Error),
+        );
+      });
     }
     // It ignores the abort signal on purpose, so that a late answer does arrive.
     return new Promise<Response>((resolve) => {
       this.asked.push({
         url,
+        init: init!,
         signal: init!.signal!,
-        reply: ({ status = 200, body }) =>
-          resolve(new Response(JSON.stringify(body), { status })),
+        reply: ({ status = 200, body, headers }) =>
+          resolve(new Response(JSON.stringify(body), { status, headers })),
       });
     });
   };
