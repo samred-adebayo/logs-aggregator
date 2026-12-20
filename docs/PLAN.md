@@ -51,9 +51,9 @@ Big or hard-to-undo choices get an ADR in `docs/adr/`, drafted in the plan of th
 14. The agent, in watch mode and in single-container mode with a hub, asks the hub for each container's newest stored time and resumes reading one second before it. See [ADR 0053](adr/0053-ask-the-hub-where-to-resume-in-both-modes.md).
 15. Size limit: with `-max-size` (`512MiB`, `5GiB`; off by default; at least 64MiB) the hub deletes the lines stored first, across all containers, when the store's used size passes the limit. It checks at start and every minute. See [ADR 0043](adr/0043-limit-the-store-by-size.md).
 16. UI auth: the login is built into the hub, with one password for one user. Its hash is in a file that `hub password` writes, and the sessions live in the hub's memory. See [ADR 0037](adr/0037-log-in-to-the-hub-with-one-password.md).
+17. Live tail: the hub sends new lines to the page over Server-Sent Events. Storing never waits for a browser: a tab that falls behind is disconnected and catches up from the store. See [ADR 0032](adr/0032-stream-live-lines-over-sse.md).
 
 **Still open (each one an ADR):**
-- **Live tail to the browser:** SSE or WebSocket? Settled in Phase 6.
 - **Licence** before going public (MIT, Apache-2.0, AGPL, …). Settled in Phase 11.
 
 ## Roadmap
@@ -87,8 +87,9 @@ Each phase becomes one or more issues. The factory builds each from a plan I app
 
 **Phase 6: live tail.** New lines appear in the open page as they arrive, in every open tab.
 - Done when: two browser tabs both show a new line within a second.
+- Built: a "Go live" switch that follows the chosen container, pauses while you read, and catches up after a lost connection.
 - Learn: SSE or WebSocket, fan-out to many watchers, what to do with a slow watcher.
-- ADR: SSE vs WebSocket.
+- ADR: SSE vs WebSocket, settled in [ADR 0032](adr/0032-stream-live-lines-over-sse.md).
 
 **Phase 7: don't lose lines.** Kill the link or the hub for a minute; when it comes back, the lines from that minute arrive.
 - Learn: reconnecting with backoff, buffering, at-least-once delivery, duplicates.

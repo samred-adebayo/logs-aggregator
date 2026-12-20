@@ -201,19 +201,25 @@ func batch(lines []logline.Line) (n, size int) {
 
 // Take returns the lines that wait, at most one batch of them, and the place up
 // to which the watcher then has everything. If more wait, Ready says so again.
-// After Gone is closed the place means nothing.
-func (w *Watcher) Take() ([]logline.Line, Position) {
+// It reports false when the watcher was dropped: its lines are gone, and a place
+// would skip them.
+func (w *Watcher) Take() ([]logline.Line, Position, bool) {
 	w.t.mu.Lock()
 	defer w.t.mu.Unlock()
+	select {
+	case <-w.gone:
+		return nil, Position{}, false
+	default:
+	}
 	n, size := batch(w.queue)
 	lines := w.queue[:n:n]
 	w.queue, w.bytes = w.queue[n:], w.bytes-size
 	if len(w.queue) > 0 {
 		w.wake()
-		return lines, Position{Run: w.t.run, ID: lines[n-1].ID}
+		return lines, Position{Run: w.t.run, ID: lines[n-1].ID}, true
 	}
 	w.queue = nil // give the memory back
-	return lines, Position{Run: w.t.run, ID: w.t.last}
+	return lines, Position{Run: w.t.run, ID: w.t.last}, true
 }
 
 // Missed reads from the store what a tab missed between after, which it has

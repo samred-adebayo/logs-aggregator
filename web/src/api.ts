@@ -10,6 +10,8 @@ export interface Container {
 }
 
 export interface Line {
+  /** Its place among the container's lines, `<time>.<id>`. No two lines share one. */
+  cursor: string;
   /** UTC with nanoseconds. Keep it a string: a number would round it. */
   time: string;
   host: string;
@@ -29,6 +31,8 @@ export interface Page {
   lines: Line[];
   /** Where the next older page starts, or null when there is none. */
   next: string | null;
+  /** Every line that the hub stored up to here was there to be read. */
+  position: string;
 }
 
 const PAGE_SIZE = 500;
@@ -142,6 +146,11 @@ export interface Session {
   /** Whether the hub has a password. Without one there is no login at all. */
   password: boolean;
   logged_in: boolean;
+  /**
+   * The browser still has a login that no longer counts: it ran out, or the hub was
+   * restarted. After logging out it has none.
+   */
+  expired: boolean;
 }
 
 /** Asks whether this browser is logged in. The hub answers this without a login. */
@@ -219,4 +228,91 @@ export function getNewestLines(
     },
     signal,
   );
+}
+
+/** What a live stream says. Each kind says up to which position the page now knows all. */
+export type News =
+  /** New lines in the order they were stored, or none, as a sign of life. */
+  | { kind: "lines"; lines: Line[]; position: string }
+  /** The hub can't say what the page missed, so it has to load its lines again. */
+  | { kind: "reset"; reason: "restart" | "missed"; position: string };
+
+/** The hub says something every 15 seconds. After this long, the connection is dead. */
+const SILENCE = 40_000;
+
+/**
+ * Opens the stream of a container's new lines, after those up to `after`. It is there
+ * once the hub has really answered; `cut` then says when it ended, for whatever reason.
+ * Without an answer it fails like any other request.
+ */
+export async function openLive(
+  of: Container,
+  after: string,
+  hear: (news: News) => void,
+  signal: AbortSignal,
+): Promise<{ cut: Promise<void> }> {
+  signal.throwIfAborted();
+  const query = new URLSearchParams({
+    ...(of.host ? { host: of.host } : {}),
+    container: of.container,
+    after,
+  });
+  const source = new EventSource(`/api/live?${query.toString()}`);
+  let heard = Date.now();
+  let limit = TIME_LIMIT;
+  // It would try again by itself, at its own pace and without a word about why.
+  const cut = new Promise<void>((done) => {
+    const close = () => {
+      source.close();
+      clearInterval(watch);
+      signal.removeEventListener("abort", close);
+      done();
+    };
+    // By the time of day: a phone that was asleep must notice at once.
+    const watch = setInterval(() => {
+      if (Date.now() - heard >= limit) close();
+    }, 1000);
+    source.addEventListener("error", close);
+    signal.addEventListener("abort", close);
+  });
+  const on = <T>(name: string, listen: (data: T) => void) =>
+    source.addEventListener(name, (event: MessageEvent<string>) => {
+      heard = Date.now();
+      listen(JSON.parse(event.data) as T);
+    });
+  const ready = new Promise<boolean>((yes) => {
+    on("ready", () => {
+      limit = SILENCE;
+      yes(true);
+    });
+  });
+  on<{ lines: Line[]; position: string }>("lines", (data) =>
+    hear({ kind: "lines", ...data }),
+  );
+  on<{ position: string }>("beat", (data) => hear({ kind: "lines", lines: [], ...data }));
+  on<{ reason: "restart" | "missed"; position: string }>("reset", (data) =>
+    hear({ kind: "reset", ...data }),
+  );
+
+  if (!(await Promise.race([ready, cut.then(() => false)]))) {
+    signal.throwIfAborted();
+    throw await whyCut(signal);
+  }
+  return { cut };
+}
+
+/** Why a stream failed. The browser does not tell, so this asks the hub. */
+export async function whyCut(signal: AbortSignal): Promise<Error> {
+  let session: Session;
+  try {
+    session = await getSession(signal);
+  } catch (cause) {
+    if (signal.aborted) throw cause;
+    return cause instanceof NoAnswerError
+      ? cause
+      : new NoAnswerError("The live connection failed.", { cause });
+  }
+  if (!session.logged_in) return new LoggedOutError("Log in first.");
+  // The hub is there, but something between it and the page cuts the stream.
+  return new NoAnswerError("The live connection was cut.");
 }

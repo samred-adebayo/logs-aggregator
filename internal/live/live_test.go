@@ -55,7 +55,7 @@ func text(ls []logline.Line) string {
 func drain(w *Watcher) (string, Position) {
 	var all []logline.Line
 	for {
-		ls, upTo := w.Take()
+		ls, upTo, _ := w.Take()
 		all = append(all, ls...)
 		if len(ls) == 0 {
 			return text(all), upTo
@@ -122,7 +122,7 @@ func TestSlowTab(t *testing.T) {
 			got := 0
 			for i := range tc.lines {
 				send(t, tail, ln("a", "web", i, body))
-				ls, _ := quick.Take()
+				ls, _, _ := quick.Take()
 				got += len(ls)
 			}
 			if got != tc.lines {
@@ -132,6 +132,10 @@ func TestSlowTab(t *testing.T) {
 			case <-slow.Gone():
 			default:
 				t.Error("not dropped")
+			}
+			// Its place would say that the tab has the lines it was dropped for.
+			if ls, upTo, ok := slow.Take(); ok || ls != nil || upTo != (Position{}) {
+				t.Errorf("after being dropped: %d lines up to %v, %v", len(ls), upTo, ok)
 			}
 			select {
 			case <-quick.Gone():
@@ -154,7 +158,7 @@ func TestOneLargeLine(t *testing.T) {
 	tail, _ := open(t)
 	w := tail.Join("", "web")
 	send(t, tail, ln("a", "web", 0, strings.Repeat("x", maxWaitingBytes+1)))
-	if ls, _ := w.Take(); len(ls) != 1 {
+	if ls, _, _ := w.Take(); len(ls) != 1 {
 		t.Error("a line over the limit must still get through alone")
 	}
 }
@@ -166,7 +170,7 @@ func TestTakeInBatches(t *testing.T) {
 		send(t, tail, ln("a", "web", i, "x"))
 	}
 	<-w.Ready()
-	if ls, upTo := w.Take(); len(ls) != takeLines || upTo.ID != takeLines {
+	if ls, upTo, _ := w.Take(); len(ls) != takeLines || upTo.ID != takeLines {
 		t.Errorf("first batch: %d lines up to %v", len(ls), upTo)
 	}
 	select {
@@ -174,7 +178,7 @@ func TestTakeInBatches(t *testing.T) {
 	default:
 		t.Fatal("not ready for the rest")
 	}
-	if ls, upTo := w.Take(); len(ls) != 1 || upTo.ID != takeLines+1 {
+	if ls, upTo, _ := w.Take(); len(ls) != 1 || upTo.ID != takeLines+1 {
 		t.Errorf("the rest: %d lines up to %v", len(ls), upTo)
 	}
 }
@@ -316,7 +320,8 @@ func TestJoinWhileLinesArrive(t *testing.T) {
 				for range 3 {
 					select {
 					case <-w.Ready():
-						got(w.Take())
+						ls, upTo, _ := w.Take()
+						got(ls, upTo)
 					case <-time.After(5 * time.Millisecond):
 					}
 				}

@@ -1,0 +1,533 @@
+import { fireEvent, screen } from "@solidjs/testing-library";
+import { beforeEach, describe, expect, test, vi } from "vite-plus/test";
+
+import type { Line } from "./api";
+import { addLines, KEEP } from "./live";
+import {
+  hub,
+  layOut,
+  line,
+  older,
+  open,
+  resized,
+  row,
+  setWidth,
+  texts,
+} from "./test-page";
+
+// jsdom needs half a minute for 5,000 rows.
+vi.mock(import("./live"), async (original) => ({
+  ...(await original()),
+  KEEP: 50 as never,
+}));
+
+const SHOP = "/?host=vps-1&container=shop-api";
+const banner = () => document.querySelector("[data-slot=connection-banner]");
+const theSwitch = () => screen.getByRole("switch");
+const says = () => theSwitch().textContent;
+const press = () => fireEvent.click(theSwitch());
+const newLines = () =>
+  screen.queryByRole("button", { name: /new lines?$|newest lines$/ });
+const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+const drawn = () => pass(200);
+const list = () => screen.getByRole("region", { name: "Lines" });
+const after = (n: number) => hub.streams[n]!.url.searchParams.get("after");
+
+let hidden = false;
+const setHidden = (to: boolean) => {
+  hidden = to;
+  document.dispatchEvent(new Event("visibilitychange"));
+};
+
+beforeEach(() => {
+  hidden = false;
+  vi.spyOn(document, "hidden", "get").mockImplementation(() => hidden);
+  vi.useFakeTimers({
+    now: Date.parse("2026-12-18T13:02:40.500Z"),
+    toFake: ["Date", "setInterval", "clearInterval", "setTimeout", "clearTimeout"],
+  });
+});
+
+/** Opens a container with lines `a` and `b`, up to position run.1. */
+async function page(next: string | null = null, address = SHOP) {
+  open(address);
+  await hub.containers(["vps-1", "shop-api"], ["vps-1", "redis"]);
+  const [a, b] = [line("a"), line("b")];
+  await hub.lines(0, [b, a], next);
+  await screen.findByText("b");
+}
+/** The same, and follows. */
+async function live(next: string | null = null) {
+  await page(next);
+  press();
+  const stream = await hub.stream();
+  stream.ready();
+  await vi.waitFor(() => expect(says()).toBe("Live"));
+  return stream;
+}
+/** Gives each of the lines a height of 100, in a list of 150 that is at the bottom. */
+function layout() {
+  layOut(
+    list(),
+    () => 150,
+    (r) => (r.hasAttribute("data-line") ? 100 : 0),
+  );
+  resized();
+  fireEvent.scroll(list());
+}
+const scrollTo = (top: number) => {
+  list().scrollTop = top;
+  fireEvent.scroll(list());
+};
+
+describe("the switch", () => {
+  test("is off at first, and opens no stream", async () => {
+    await page();
+    expect(says()).toBe("Go live");
+    expect(theSwitch().getAttribute("aria-checked")).toBe("false");
+    expect(hub.streams).toHaveLength(0);
+  });
+
+  test("says “Live” only once the hub has answered", async () => {
+    await page();
+    press();
+    const stream = await hub.stream();
+    expect(stream.url.pathname).toBe("/api/live");
+    expect(Object.fromEntries(stream.url.searchParams)).toEqual({
+      host: "vps-1",
+      container: "shop-api",
+      after: "run.1",
+    });
+    expect(says()).toBe("Go live");
+    await pass(600);
+    expect(says()).toBe("Reconnecting");
+    stream.ready();
+    await vi.waitFor(() => expect(says()).toBe("Live"));
+    expect(theSwitch().getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByText("Following. New lines appear at the bottom.")).toBeTruthy();
+  });
+
+  test("off closes the stream, and on again goes on from there", async () => {
+    const stream = await live();
+    stream.lines("run.2", line("c"));
+    await drawn();
+    press();
+    expect(stream.closed).toBe(true);
+    expect(says()).toBe("Go live");
+    press();
+    await hub.stream(1);
+    expect(after(1)).toBe("run.2");
+  });
+
+  test("stays on when another container is chosen, with one stream", async () => {
+    const stream = await live();
+    fireEvent.click(screen.getByRole("link", { name: "redis" }));
+    expect(stream.closed).toBe(true);
+    await hub.lines(1, [line("from redis")], null, "run.7");
+    const second = await hub.stream(1);
+    expect(second.url.searchParams.get("container")).toBe("redis");
+    expect(after(1)).toBe("run.7");
+    expect(hub.streams).toHaveLength(2);
+  });
+
+  test("a range with an end moves to Latest, and choosing one switches it off", async () => {
+    await page(null, `${SHOP}&range=custom&from=2026-12-17T01:00Z&to=2026-12-17T02:00Z`);
+    press();
+    expect(location.search).not.toContain("range");
+    const { url } = await hub.lines(1, [line("newest")], null, "run.9");
+    expect(url.searchParams.has("end")).toBe(false);
+    await screen.findByText("newest");
+    const stream = hub.streams.at(-1)!;
+    expect(stream.url.searchParams.get("after")).toBe("run.9");
+    stream.ready();
+    await vi.waitFor(() => expect(says()).toBe("Live"));
+    expect(hub.streams.filter((s) => !s.closed)).toHaveLength(1);
+    fireEvent.click(screen.getByRole("radio", { name: "Custom" }));
+    await vi.waitFor(() => expect(stream.closed).toBe(true));
+    expect(theSwitch().getAttribute("aria-checked")).toBe("false");
+  });
+
+  test("is beside the range on a phone", async () => {
+    setWidth(390);
+    await page();
+    const picker = screen.getByRole("combobox", { name: "Time range" });
+    expect(picker.parentElement!.contains(theSwitch())).toBe(true);
+  });
+
+  test("leaves no stream behind when the page goes", async () => {
+    const stream = await live();
+    const { cleanup } = await import("@solidjs/testing-library");
+    cleanup();
+    expect(stream.closed).toBe(true);
+    await pass(60_000);
+    expect(hub.streams).toHaveLength(1);
+  });
+});
+
+describe("new lines", () => {
+  test("show at the bottom, once each, and as text", async () => {
+    const stream = await live();
+    const c = line("<b>c</b>");
+    stream.lines("run.2", c);
+    stream.lines("run.3", c, line("d"));
+    await drawn();
+    expect(texts()).toEqual(["a", "b", "<b>c</b>", "d"]);
+    expect(document.querySelector("tbody b")).toBeNull();
+  });
+
+  test("a late one goes to its place by time", async () => {
+    await page();
+    press();
+    const stream = await hub.stream();
+    stream.ready();
+    stream.lines("run.2", line("late", { time: "2026-12-18T13:02:12.500000000Z" }));
+    stream.lines("run.3", line("later", { time: "2026-12-18T13:02:13.000000000Z" }));
+    stream.lines("run.4", line("latest", { time: "2026-12-18T13:02:12.000000000Z" }));
+    await drawn();
+    expect(texts()).toEqual(["a", "b", "latest", "late", "later"]);
+  });
+
+  test("older than the list wait for “Load older lines”", async () => {
+    const stream = await live("1.1");
+    const old = line("old", { time: "2026-12-18T13:00:00.000000000Z" });
+    stream.lines("run.2", old);
+    await drawn();
+    expect(texts()).toEqual(["a", "b"]);
+    fireEvent.click(older()!);
+    await hub.lines(1, [old]);
+    await screen.findByText("old");
+    expect(texts()).toEqual(["old", "a", "b"]);
+  });
+
+  test("that the page of older lines just missed still show, and only once", async () => {
+    const stream = await live("1.1");
+    fireEvent.click(older()!);
+    const at = (second: number) => ({ time: `2026-12-18T13:00:0${second}.000000000Z` });
+    const [one, two, three] = [line("1", at(1)), line("2", at(2)), line("3", at(3))];
+    // The hub read its page before `two` was stored, and after `three`.
+    stream.lines("run.2", two, three);
+    await drawn();
+    expect(texts()).toEqual(["a", "b"]);
+    await hub.lines(1, [three, one]);
+    await screen.findByText("1");
+    expect(texts()).toEqual(["1", "2", "3", "a", "b"]);
+  });
+
+  test("before the range do not show", async () => {
+    await page(null, `${SHOP}&range=15m`);
+    press();
+    const stream = await hub.stream();
+    stream.ready();
+    stream.lines(
+      "run.2",
+      line("too old", { time: "2026-12-18T12:00:00.000000000Z" }),
+      line("c"),
+    );
+    await drawn();
+    expect(texts()).toEqual(["a", "b", "c"]);
+  });
+
+  test("fill a list that had none", async () => {
+    open(SHOP);
+    await hub.lines(0, []);
+    await screen.findByText(/has no lines from this container/);
+    press();
+    const stream = await hub.stream();
+    stream.ready();
+    stream.lines("run.2", line("first"));
+    await drawn();
+    expect(texts()).toEqual(["first"]);
+  });
+
+  test("keep only the newest, and the rest can be loaded", async () => {
+    const stream = await live();
+    const many = Array.from({ length: KEEP }, (_, i) => line(`n${i}`));
+    stream.lines("run.2", ...many);
+    await drawn();
+    expect(texts()).toHaveLength(KEEP);
+    expect(texts()[0]).toBe("n0");
+    fireEvent.click(older()!);
+    const { url } = await hub.lines(1, [line("b"), line("a")]);
+    expect(url.searchParams.get("cursor")).toBe(many[0]!.cursor);
+  });
+});
+
+describe("pausing", () => {
+  test("by scrolling up counts the lines, and the button goes to them", async () => {
+    const stream = await live();
+    layout();
+    scrollTo(0);
+    expect(says()).toBe("Paused");
+    expect(newLines()).toBeNull();
+    expect(
+      screen.getByText("Paused while you read. The hub is still storing new lines."),
+    ).toBeTruthy();
+    stream.lines("run.2", line("c"));
+    await drawn();
+    expect(newLines()!.textContent).toBe("1 new line");
+    stream.lines("run.3", line("d"));
+    await drawn();
+    expect(newLines()!.textContent).toBe("2 new lines");
+    expect(texts()).toEqual(["a", "b"]);
+    expect(list().scrollTop).toBe(0);
+    fireEvent.click(newLines()!);
+    expect(texts()).toEqual(["a", "b", "c", "d"]);
+    expect(says()).toBe("Live");
+    expect(newLines()).toBeNull();
+    expect(list().scrollTop).toBe(400 - 150);
+    expect(document.activeElement).toBe(theSwitch());
+    stream.lines("run.4", line("e"));
+    await drawn();
+    expect(texts()).toHaveLength(5);
+  });
+
+  test("holds even when the browser has not yet reported the scroll", async () => {
+    const stream = await live();
+    layout();
+    stream.lines("run.2", line("c"));
+    list().scrollTop = 0;
+    await drawn();
+    expect(says()).toBe("Paused");
+    expect(list().scrollTop).toBe(0);
+    expect(texts()).toEqual(["a", "b"]);
+    expect(newLines()!.textContent).toBe("1 new line");
+  });
+
+  test("by opening a line, and the switch goes on", async () => {
+    const stream = await live();
+    fireEvent.click(row("a"));
+    expect(says()).toBe("Paused");
+    stream.lines("run.2", line("c"));
+    await drawn();
+    expect(texts()).toEqual(["a", "b"]);
+    press();
+    expect(texts()).toEqual(["a", "b", "c"]);
+    expect(says()).toBe("Live");
+    expect(screen.queryByRole("region", { name: "Line details" })).toBeNull();
+  });
+
+  test("drops nothing that the reader is looking at, however much arrives", async () => {
+    const stream = await live();
+    fireEvent.click(row("a"));
+    for (let i = 0; i < 3; i++) {
+      const many = Array.from({ length: KEEP }, (_, n) => line(`${i}-${n}`));
+      stream.lines(`run.${i + 2}`, ...many);
+      await drawn();
+    }
+    expect(texts()).toEqual(["a", "b"]);
+    expect(newLines()!.textContent).toBe("150 new lines");
+    fireEvent.click(newLines()!);
+    expect(texts()).toHaveLength(KEEP);
+    expect([texts()[0], texts().at(-1)]).toEqual(["2-0", `2-${KEEP - 1}`]);
+    expect(older()).toBeTruthy();
+  });
+
+  test("and switching off and on again loses no line", async () => {
+    const stream = await live();
+    fireEvent.click(row("a"));
+    stream.lines("run.2", line("c"));
+    await drawn();
+    // Lost while paused, so that the switch turns it off.
+    hub.up = false;
+    stream.fail();
+    await vi.waitFor(() => expect(says()).toBe("Reconnecting"));
+    press();
+    hub.up = true;
+    press();
+    await vi.waitFor(() => expect(hub.streams.at(-1)!.closed).toBe(false));
+    expect(hub.streams.at(-1)!.url.searchParams.get("after")).toBe("run.1");
+  });
+});
+
+describe("a lost connection", () => {
+  test("says so, tries again, and goes on after the last line heard", async () => {
+    const stream = await live();
+    stream.lines("run.5", line("c"));
+    await pass(10_000);
+    hub.up = false;
+    stream.fail();
+    await vi.waitFor(() => expect(banner()).toBeTruthy());
+    expect(says()).toBe("Reconnecting");
+    expect(banner()!.textContent).toContain(
+      "Lines stored in the meantime will load when it's back.",
+    );
+    expect(document.querySelectorAll("[data-slot=connection-banner]")).toHaveLength(1);
+    expect(texts()).toEqual(["a", "b", "c"]);
+    hub.up = true;
+    await pass(2000);
+    const second = hub.streams.at(-1)!;
+    expect(second.url.searchParams.get("after")).toBe("run.5");
+    second.ready();
+    second.lines("run.6", line("d"));
+    await drawn();
+    expect(says()).toBe("Live");
+    expect(banner()).toBeNull();
+    expect(texts()).toEqual(["a", "b", "c", "d"]);
+  });
+
+  test("shares the wait with the other requests", async () => {
+    const stream = await live("1.1");
+    await pass(10_000);
+    hub.up = false;
+    stream.fail();
+    await vi.waitFor(() => expect(banner()).toBeTruthy());
+    fireEvent.click(older()!);
+    await pass(0);
+    expect(document.querySelectorAll("[data-slot=connection-banner]")).toHaveLength(1);
+    const before = [
+      hub.streams.length,
+      hub.refused.filter((u) => u.pathname === "/api/lines").length,
+    ];
+    await pass(2000);
+    expect([
+      hub.streams.length,
+      hub.refused.filter((u) => u.pathname === "/api/lines").length,
+    ]).toEqual([before[0]! + 1, before[1]! + 1]);
+  });
+
+  test("a proxy that says the hub is down is one too", async () => {
+    const stream = await live();
+    await pass(10_000);
+    hub.up = false;
+    hub.proxy = 502;
+    stream.fail();
+    await vi.waitFor(() => expect(banner()).toBeTruthy());
+    expect(says()).toBe("Reconnecting");
+  });
+
+  test("is noticed when the hub says nothing for too long", async () => {
+    const stream = await live();
+    for (let i = 0; i < 4; i++) {
+      await pass(15_000);
+      stream.say("beat", { position: "run.1" });
+    }
+    expect(stream.closed).toBe(false);
+    await pass(39_000);
+    expect(stream.closed).toBe(false);
+    await pass(2000);
+    expect(stream.closed).toBe(true);
+    await vi.waitFor(() => expect(hub.streams).toHaveLength(2));
+  });
+
+  test("a stream that is cut at once again and again is not asked for without a pause", async () => {
+    const stream = await live();
+    stream.fail();
+    await vi.waitFor(() => expect(banner()).toBeTruthy());
+    expect(hub.streams).toHaveLength(1);
+    await pass(2000);
+    expect(hub.streams).toHaveLength(2);
+  });
+
+  test("with a hub that wants a login shows the login, and goes on after it", async () => {
+    hub.password = true;
+    const stream = await live();
+    stream.lines("run.5", line("c"));
+    await pass(10_000);
+    hub.loggedIn = false;
+    hub.expired = true;
+    stream.fail();
+    // The browser hides the 401 from the page.
+    const refused = await hub.stream(1);
+    refused.fail();
+    const field = await screen.findByLabelText("Password");
+    expect(banner()).toBeNull();
+    fireEvent.input(field, { target: { value: "made-up" } });
+    fireEvent.submit((field as HTMLInputElement).form!);
+    hub.loggedIn = true;
+    (await hub.request("/api/login")).reply({ body: { logged_in: true } });
+    await hub.stream(2);
+    expect(after(2)).toBe("run.5");
+    expect(texts()).toEqual(["a", "b", "c"]);
+  });
+});
+
+describe("when the hub can't say what was missed", () => {
+  test.each([
+    ["restart", "The hub was restarted. These are its newest lines."],
+    ["missed", "Too many lines arrived meanwhile to add them all. These are the newest."],
+  ])("after a %s the newest lines load again, and it says so", async (reason, text) => {
+    const stream = await live();
+    stream.say("reset", { position: "new.3", reason });
+    expect(texts()).toEqual(["a", "b"]);
+    const [y, z] = [line("y"), line("z")];
+    await hub.lines(1, [z, y], null, "new.4");
+    await screen.findByText("z");
+    expect(texts()).toEqual(["y", "z"]);
+    expect(screen.getByText(text)).toBeTruthy();
+    const second = await hub.stream(1);
+    expect(after(1)).toBe("new.4");
+    second.ready();
+    await vi.waitFor(() => expect(says()).toBe("Live"));
+    fireEvent.click(screen.getByRole("button", { name: "Close this message" }));
+    expect(screen.queryByText(text)).toBeNull();
+  });
+
+  test("a paused reader keeps their lines until they ask", async () => {
+    const stream = await live();
+    fireEvent.click(row("a"));
+    stream.say("reset", { position: "new.3", reason: "restart" });
+    stream.lines("new.4", line("z"));
+    await drawn();
+    expect(texts()).toEqual(["a", "b"]);
+    expect(hub.count("/api/lines")).toBe(1);
+    expect(newLines()!.textContent).toBe("Show the newest lines");
+    fireEvent.click(newLines()!);
+    await hub.lines(1, [line("z")], null, "new.5");
+    await screen.findByText("z");
+    expect(texts()).toEqual(["z"]);
+    await hub.stream(1);
+    expect(after(1)).toBe("new.5");
+  });
+
+  test("a reader who pauses while they load keeps their lines too", async () => {
+    const stream = await live();
+    stream.say("reset", { position: "new.3", reason: "restart" });
+    fireEvent.click(row("a"));
+    await hub.lines(1, [line("z")], null, "new.4");
+    await vi.waitFor(() => expect(newLines()).toBeTruthy());
+    expect(texts()).toEqual(["a", "b"]);
+    await hub.stream(1);
+    expect(after(1)).toBe("new.4");
+  });
+});
+
+describe("a tab out of sight", () => {
+  test("lets go after a minute, and catches up when it is back", async () => {
+    const stream = await live();
+    stream.lines("run.5", line("c"));
+    setHidden(true);
+    await pass(59_000 - 20_000);
+    stream.say("beat", { position: "run.6" });
+    await pass(20_000);
+    expect(stream.closed).toBe(false);
+    await pass(2000);
+    expect(stream.closed).toBe(true);
+    await pass(60_000);
+    expect(hub.streams).toHaveLength(1);
+    expect(banner()).toBeNull();
+    setHidden(false);
+    const second = await hub.stream(1);
+    expect(after(1)).toBe("run.6");
+    second.ready();
+    second.lines("run.7", line("d"));
+    await drawn();
+    expect(texts()).toEqual(["a", "b", "c", "d"]);
+  });
+
+  test("stays connected when it is back sooner", async () => {
+    const stream = await live();
+    setHidden(true);
+    await pass(30_000);
+    stream.say("beat", { position: "run.1" });
+    setHidden(false);
+    await pass(35_000);
+    expect(stream.closed).toBe(false);
+  });
+});
+
+test("lines with the same time are in the order they were stored", () => {
+  const cursor = (id: number): Partial<Line> => ({ cursor: `1.${id}` });
+  const [nine, ten, hundred] = [9, 10, 100].map((id) => line(`${id}`, cursor(id)));
+  const all = addLines([ten!], [hundred!, nine!, ten!]);
+  expect(all.map((l) => l.text)).toEqual(["9", "10", "100"]);
+});

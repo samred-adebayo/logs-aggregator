@@ -1,4 +1,4 @@
-import { batch, createEffect, createSignal, onCleanup, Show } from "solid-js";
+import { batch, createEffect, createSignal, on, onCleanup, Show } from "solid-js";
 
 import { cn } from "@/lib/utils";
 
@@ -12,6 +12,7 @@ import { NoLogs } from "./components/no-logs";
 import { Sidebar } from "./components/sidebar";
 import { type Connection, createConnection } from "./connection";
 import { createMinWidth } from "./media";
+import { LATEST } from "./time";
 
 /**
  * The logs, and the login in front of them when the hub wants one. Without a login the
@@ -97,6 +98,18 @@ function Logs(props: {
   const connection = props.connection;
   // Here, and not in LogView, so that it survives a change of container.
   const [wrap, setWrap] = createSignal(true);
+  const [live, setLive] = createSignal(false);
+  const goLive = (on: boolean) =>
+    batch(() => {
+      // A range that has an end gets no new lines.
+      if (on && range().end !== undefined) address.chooseRange(LATEST);
+      setLive(on);
+    });
+  createEffect(
+    on(range, ({ end }) => {
+      if (end !== undefined) setLive(false);
+    }),
+  );
   const [containers, setContainers] = createSignal<Container[]>();
   const [error, setError] = createSignal<string>();
 
@@ -199,6 +212,8 @@ function Logs(props: {
               onRange={address.chooseRange}
               wrap={wrap()}
               onWrap={setWrap}
+              live={live()}
+              onLive={goLive}
               connection={connection}
               phone={phone()}
               onBack={address.showContainers}

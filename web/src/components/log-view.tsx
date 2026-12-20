@@ -1,4 +1,5 @@
 import ChevronLeftIcon from "lucide-solid/icons/chevron-left";
+import XIcon from "lucide-solid/icons/x";
 import {
   batch,
   createEffect,
@@ -21,13 +22,15 @@ import {
 import { cn } from "@/lib/utils";
 
 import { LIST_ADDRESS } from "../address";
-import { type Container, getNewestLines, type Line } from "../api";
+import { type Container, getNewestLines, type Line, type News } from "../api";
 import type { Connection } from "../connection";
+import { addLines, compare, follow, has, KEEP } from "../live";
 import { createMinWidth } from "../media";
 import { dayOf, LATEST, type Range, zoneName } from "../time";
 import { ConnectionBanner } from "./connection-banner";
 import { LineDetails } from "./line-details";
 import { LineList, type LineListHandle } from "./line-list";
+import { type LiveState, LiveSwitch, NewLines } from "./live-switch";
 import { loginField } from "./login";
 import { Failure, Message, pill } from "./message";
 import { PhoneRangeBar, RangeBar } from "./range-bar";
@@ -37,6 +40,18 @@ const USES_ARROWS =
   "input:not([type=checkbox]), textarea, select, [role=tree], [role=separator]";
 /** What has a use of its own for Esc. */
 const USES_ESCAPE = "input:not([type=checkbox], [type=radio]), textarea, select";
+
+/** How long new lines are collected before they are drawn together, in milliseconds. */
+const DRAW_EVERY = 150;
+/** How long a tab out of sight stays connected. */
+const HIDDEN_FOR = 60_000;
+/** How long the first answer may take before the switch says that it is not there. */
+const PATIENCE = 500;
+
+const RELOADED = {
+  restart: "The hub was restarted. These are its newest lines.",
+  missed: "Too many lines arrived meanwhile to add them all. These are the newest.",
+};
 
 /**
  * One container's lines, and the details of one of them. It belongs to the container
@@ -49,6 +64,9 @@ export function LogView(props: {
   onRange: (range: Range) => void;
   wrap: boolean;
   onWrap: (wrap: boolean) => void;
+  /** Whether new lines are to show by themselves. */
+  live: boolean;
+  onLive: (live: boolean) => void;
   connection: Connection;
   /** The whole screen of a phone: the range at the bottom, the details in a sheet. */
   phone: boolean;
@@ -76,8 +94,57 @@ export function LogView(props: {
   let wanted = new AbortController();
   onCleanup(() => wanted.abort());
 
+  // Following. `position` is up to where the hub's lines are on the screen, and `heard`
+  // up to where the page has them at all. The stream goes on from `heard`.
+  let position = "";
+  let heard = "";
+  let stream: AbortController | undefined;
+  const [connected, setConnected] = createSignal(false);
+  /** Not connected, and for longer than it takes to connect. */
+  const [late, setLate] = createSignal(false);
+  /** The reader scrolled up or opened a line, so the list stands still. */
+  const [paused, setPaused] = createSignal(false);
+  /** Arrived, and not drawn yet. */
+  let incoming: Line[] = [];
+  /** Arrived while the list is paused: the newest of them, and how many in all. */
+  let held: Line[] = [];
+  const [arrived, setArrived] = createSignal(0);
+  /** The hub can't say what came after the lines shown, so they can't be added to. */
+  const [gap, setGap] = createSignal<keyof typeof RELOADED>();
+  /** Why the newest lines are to be loaded again, while they are. */
+  let again: keyof typeof RELOADED | undefined;
+  const [notice, setNotice] = createSignal<string>();
+  /** Older than the list, and stored while a page of older lines was on its way. */
+  let below: Line[] = [];
+  let drawing: ReturnType<typeof setTimeout> | undefined;
+  let patience: ReturnType<typeof setTimeout> | undefined;
+  let switchButton: HTMLButtonElement | undefined;
+
+  const forgetNew = () => {
+    clearTimeout(drawing);
+    drawing = undefined;
+    incoming = [];
+    held = [];
+    batch(() => {
+      setPaused(false);
+      setArrived(0);
+      setGap(undefined);
+    });
+  };
+  const stopStream = () => {
+    stream?.abort();
+    stream = undefined;
+    setConnected(false);
+  };
+  onCleanup(() => {
+    stopStream();
+    clearTimeout(drawing);
+    clearTimeout(patience);
+  });
+
   const dropLines = () => {
     list = undefined;
+    forgetNew();
     setChosen(undefined);
     setLines(undefined);
     setStale(false);
@@ -88,10 +155,11 @@ export function LogView(props: {
   const load = async () => {
     if (loading()) return;
     const { signal } = wanted;
-    const first = stale() || !lines();
+    const first = again !== undefined || stale() || !lines();
     // Asked for again as they are now, however long the hub is away.
     const { container, range } = props;
-    const cursor = next();
+    const cursor = first ? null : next();
+    below = [];
     batch(() => {
       setLoading(true);
       setError(undefined);
@@ -102,18 +170,45 @@ export function LogView(props: {
         signal,
       );
       if (signal.aborted) return;
+      if (again && paused()) {
+        // The reader began to read meanwhile. Wait until they ask for the newest lines.
+        const why = again;
+        again = undefined;
+        heard = page.position;
+        batch(() => {
+          setGap(why);
+          setLoading(false);
+        });
+        startStream();
+        return;
+      }
       const show = () =>
         batch(() => {
-          if (first) dropLines();
-          setLines((shown) => [...page.lines.toReversed(), ...(shown ?? [])]);
+          if (first) {
+            dropLines();
+            position = heard = page.position;
+            setNotice(again && RELOADED[again]);
+            again = undefined;
+          }
+          const older = page.lines.toReversed();
+          const all = [...older, ...(lines() ?? [])];
+          // The hub read the page before it stored these. Those that are older still
+          // come with the next page.
+          const missing = below.filter(
+            (line) => page.next === null || (older[0] && compare(older[0], line) < 0),
+          );
+          below = [];
+          setLines(missing.length > 0 ? addLines(all, missing) : all);
           setImage((shown) => lines()!.at(-1)?.image || shown);
           setNext(page.next);
           setLoading(false);
         });
       if (first || !list) show();
       else list.addAbove(show);
+      if (first) startStream();
     } catch (e) {
       if (signal.aborted) return;
+      again = undefined;
       batch(() => {
         if (first) dropLines();
         setError((e as Error).message);
@@ -121,13 +216,188 @@ export function LogView(props: {
       });
     }
   };
+
+  /** Cancels what is being loaded. */
+  const cancelLoad = () => {
+    wanted.abort();
+    wanted = new AbortController();
+    setLoading(false);
+  };
+  /** Loads the newest lines again, in place of those shown, which stay until then. */
+  const reload = (why: keyof typeof RELOADED) => {
+    stopStream();
+    cancelLoad();
+    forgetNew();
+    again = why;
+    void load();
+  };
+
+  /** Puts new lines in the list, and drops the oldest when it gets too long. */
+  const show = (added: Line[], goTo: "relayout" | "toNewest") => {
+    const change = () =>
+      batch(() => {
+        if (goTo === "toNewest") setChosen(undefined);
+        if (added.length === 0) return;
+        const all = addLines(lines()!, added);
+        // Not while older lines are on their way: they would no longer fit on top.
+        const extra = loading() ? 0 : Math.max(0, all.length - KEEP);
+        if (extra > 0) setNext(all[extra]!.cursor);
+        setLines(extra > 0 ? all.slice(extra) : all);
+        setImage((shown) => all.at(-1)!.image || shown);
+      });
+    if (list) list[goTo](change);
+    else change();
+    position = heard;
+  };
+
+  /** Whether a line that arrived belongs in the list, and is not there yet. */
+  const belongs = (line: Line) => {
+    const { start } = props.range;
+    if (start !== undefined && Date.parse(line.time) < start) return false;
+    const shown = lines()!;
+    if (next() !== null && shown[0] && compare(line, shown[0]) < 0) {
+      // “Load older lines” brings it, unless that page has been read already.
+      if (loading()) below.push(line);
+      return false;
+    }
+    return !has(shown, line);
+  };
+  const draw = () => {
+    drawing = undefined;
+    const added = incoming.filter(belongs);
+    incoming = [];
+    // Otherwise lines that keep arriving would pull a reader who scrolls up back down.
+    list?.noteScroll();
+    if (!paused()) {
+      show(added, "relayout");
+      return;
+    }
+    setArrived((n) => n + added.length);
+    held.push(...added);
+    // Only the newest would stay in the list anyway.
+    if (held.length > 2 * KEEP) held = held.sort(compare).slice(-KEEP);
+  };
+
+  const hear = (news: News) => {
+    heard = news.position;
+    if (news.kind === "reset") {
+      if (!paused()) return reload(news.reason);
+      // The reader keeps the lines they are reading until they ask for the newest.
+      clearTimeout(drawing);
+      drawing = undefined;
+      incoming = [];
+      held = [];
+      setGap(news.reason);
+    } else if (news.lines.length > 0 && !gap()) {
+      incoming.push(...news.lines);
+      drawing ??= setTimeout(draw, DRAW_EVERY);
+    } else if (!paused() && drawing === undefined) position = heard;
+  };
+
+  let asleep = false;
+  const startStream = () => {
+    if (!props.live || asleep || stream || !heard || again || stale() || !lines()) return;
+    stream = new AbortController();
+    void follow({
+      container: props.container,
+      connection: props.connection,
+      after: () => heard,
+      hear,
+      onConnected: (is) =>
+        batch(() => {
+          setConnected(is);
+          if (!is) setLate(true);
+        }),
+      signal: stream.signal,
+    });
+  };
+  const bePatient = () => {
+    clearTimeout(patience);
+    setLate(false);
+    patience = setTimeout(() => setLate(true), PATIENCE);
+  };
+
+  /** Follows again after a pause, with the lines that arrived during it. */
+  const resume = () => {
+    const missed = gap();
+    if (missed) {
+      setChosen(undefined);
+      reload(missed);
+    } else {
+      // A page of older lines would no longer fit on top if the oldest are dropped.
+      cancelLoad();
+      const added = [...held, ...incoming.filter(belongs)];
+      forgetNew();
+      show(added, "toNewest");
+    }
+    // The button that was pressed may be gone.
+    switchButton?.focus({ preventScroll: true });
+  };
+
+  createEffect(
+    on(
+      () => props.live,
+      (live) => {
+        if (live) {
+          bePatient();
+          if (lines() && !stale()) show([], "toNewest");
+          startStream();
+        } else {
+          stopStream();
+          forgetNew();
+          setNotice(undefined);
+          // What was heard and not shown is asked for again next time.
+          heard = position;
+        }
+      },
+      { defer: true },
+    ),
+  );
+
+  // Browsers open only about six connections to one site. Tabs that nobody looks at
+  // would use them up.
+  let sleep: ReturnType<typeof setTimeout> | undefined;
+  const onVisible = () => {
+    clearTimeout(sleep);
+    if (document.hidden) {
+      sleep = setTimeout(() => {
+        asleep = true;
+        stopStream();
+      }, HIDDEN_FOR);
+    } else if (asleep) {
+      asleep = false;
+      bePatient();
+      startStream();
+    }
+  };
+  onMount(onVisible);
+  document.addEventListener("visibilitychange", onVisible);
+  onCleanup(() => {
+    clearTimeout(sleep);
+    document.removeEventListener("visibilitychange", onVisible);
+  });
+
+  const liveState = (): LiveState => {
+    if (!props.live) return "off";
+    if (connected()) return paused() ? "paused" : "live";
+    return late() || props.connection.lost() ? "lost" : "off";
+  };
+  const onSwitch = () => {
+    if (liveState() === "paused") resume();
+    else props.onLive(!props.live);
+  };
+
   createEffect(
     on(
       () => props.range,
       () => {
-        wanted.abort();
-        wanted = new AbortController();
+        stopStream();
+        cancelLoad();
+        again = undefined;
+        bePatient();
         batch(() => {
+          forgetNew();
+          setNotice(undefined);
           if (lines()?.length) {
             setChosen(undefined);
             setStale(true);
@@ -145,11 +415,12 @@ export function LogView(props: {
   const clock = setInterval(() => setToday(dayOf()), 60_000);
   onCleanup(() => clearInterval(clock));
 
-  const position = createMemo(() => {
+  const chosenAt = createMemo(() => {
     const line = chosen();
     return line ? lines()!.indexOf(line) : -1;
   });
   const choose = (line: Line) => {
+    if (props.live) setPaused(true);
     list!.show(line, () => setChosen(line));
     // Keep the focus on the chosen line if it was in the list, and don't lose it
     // with a button that is now disabled.
@@ -169,7 +440,7 @@ export function LogView(props: {
   let lastChosen: Line | undefined;
   /** The line before or after the chosen one, when there is one. */
   const neighbour = (by: 1 | -1) =>
-    position() < 0 ? undefined : lines()![position() + by];
+    chosenAt() < 0 ? undefined : lines()![chosenAt() + by];
   const move = (by: 1 | -1) => {
     const line = neighbour(by);
     if (line) choose(line);
@@ -206,6 +477,16 @@ export function LogView(props: {
   /** Old lines show only once it is clear that the new ones don't come. */
   const showsLines = () => lines() !== undefined && (!stale() || lost());
   const chooseRange = (range: Range) => props.onRange(range);
+  const footText = () => {
+    switch (liveState()) {
+      case "live":
+        return "Following. New lines appear at the bottom.";
+      case "paused":
+        return "Paused while you read. The hub is still storing new lines.";
+      default:
+        return countText(lines()!.length, lost());
+    }
+  };
 
   return (
     <SplitterRootProvider value={panels.splitter}>
@@ -214,15 +495,22 @@ export function LogView(props: {
           when={props.phone}
           fallback={
             <>
-              <header class="flex-none px-5 pt-4 pb-3.5">
-                <h1 class="truncate font-heading text-[22px] leading-tight font-medium tracking-[-0.02em]">
-                  {props.container.container}
-                </h1>
-                {/* The space keeps the row's height until the image is known. */}
-                <div class="truncate text-muted-foreground">{image() || "\u00a0"}</div>
-                <Show when={!props.container.host}>
-                  <NoHostNote />
-                </Show>
+              <header class="flex flex-none flex-wrap items-center gap-x-4 gap-y-3 px-5 pt-4 pb-3.5">
+                <div class="min-w-0 flex-[1_1_200px]">
+                  <h1 class="truncate font-heading text-[22px] leading-tight font-medium tracking-[-0.02em]">
+                    {props.container.container}
+                  </h1>
+                  {/* The space keeps the row's height until the image is known. */}
+                  <div class="truncate text-muted-foreground">{image() || "\u00a0"}</div>
+                  <Show when={!props.container.host}>
+                    <NoHostNote />
+                  </Show>
+                </div>
+                <LiveSwitch
+                  ref={(button) => (switchButton = button)}
+                  state={liveState()}
+                  onClick={onSwitch}
+                />
               </header>
               <RangeBar
                 range={props.range}
@@ -240,7 +528,10 @@ export function LogView(props: {
         >
           <PhoneHeader container={props.container} onBack={() => props.onBack()} />
         </Show>
-        <ConnectionBanner connection={props.connection} />
+        <ConnectionBanner connection={props.connection} live={props.live} />
+        <Show when={notice()}>
+          {(text) => <Notice onClose={() => setNotice(undefined)}>{text()}</Notice>}
+        </Show>
         <Show when={!showsLines()}>
           <Show
             when={error()}
@@ -282,18 +573,35 @@ export function LogView(props: {
                 loading={loading()}
                 error={error()}
                 onLoadOlder={load}
+                onLeave={() => {
+                  if (props.live) setPaused(true);
+                }}
               />
+            </Show>
+            <Show when={props.live && paused() && (arrived() > 0 || gap())}>
+              <NewLines count={gap() ? undefined : arrived()} onClick={resume} />
             </Show>
             <Show when={!props.phone}>
               <footer class="flex min-h-13.75 flex-none flex-wrap items-center justify-between gap-x-3.5 gap-y-2 border-t border-rule px-5 py-2.5 text-muted-foreground">
-                <span>{countText(lines()!.length, lost())}</span>
+                <span>{footText()}</span>
                 <Zones lines={lines()!} range={props.range} />
               </footer>
             </Show>
           </div>
         </Show>
         <Show when={props.phone}>
-          <PhoneRangeBar range={props.range} onRange={chooseRange}>
+          <PhoneRangeBar
+            range={props.range}
+            onRange={chooseRange}
+            beside={
+              <LiveSwitch
+                ref={(button) => (switchButton = button)}
+                state={liveState()}
+                onClick={onSwitch}
+                phone
+              />
+            }
+          >
             <Show when={lost() && lines()?.length}>
               {(count) => <p class="text-muted-foreground">{countText(count(), true)}</p>}
             </Show>
@@ -364,6 +672,25 @@ export function LogView(props: {
         </DrawerContent>
       </Drawer>
     </SplitterRootProvider>
+  );
+}
+
+/** Says once what the page did by itself. */
+function Notice(props: { children: string; onClose: () => void }) {
+  return (
+    <div class="flex flex-none items-center gap-3 border-b border-rule bg-table-head py-1 pr-3 pl-5 text-muted-foreground max-md:pr-1 max-md:pl-3">
+      <p role="status" class="min-w-0 flex-1 py-1">
+        {props.children}
+      </p>
+      <Button
+        variant="ghost"
+        aria-label="Close this message"
+        onClick={() => props.onClose()}
+        class="size-8 flex-none rounded-lg p-0 hover:bg-rule max-md:size-11"
+      >
+        <XIcon aria-hidden="true" class="size-4" />
+      </Button>
+    </div>
   );
 }
 

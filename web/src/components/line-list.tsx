@@ -21,6 +21,10 @@ export interface LineListHandle {
   addAbove: (change: () => void) => void;
   /** Runs a change that makes rows taller or shorter, and keeps the reader's place. */
   relayout: (change: () => void) => void;
+  /** Notes where the reader has scrolled to, when the browser has not yet said so. */
+  noteScroll: () => void;
+  /** Runs a change, and goes to the newest line, where the list then stays. */
+  toNewest: (change: () => void) => void;
   /** Runs the change that chooses a line, and brings that line into view. */
   show: (line: Line, change: () => void) => void;
   /**
@@ -49,6 +53,8 @@ export function LineList(props: {
   loading: boolean;
   error: string | undefined;
   onLoadOlder: () => void;
+  /** The reader scrolled up, away from the newest line. */
+  onLeave: () => void;
 }) {
   let scroller!: HTMLElement;
   let table!: HTMLTableElement;
@@ -155,14 +161,30 @@ export function LineList(props: {
     lastTop = scroller.scrollTop;
   };
 
-  const onScroll = () => {
+  const noteScroll = () => {
     const top = scroller.scrollTop;
     // Only a move up means the reader left the bottom: when the list grows, a scroll
     // that is reported late also finds itself above it, without having moved up.
     if (isAtBottom()) atBottom = true;
-    else if (top < lastTop) atBottom = false;
+    else if (top < lastTop) {
+      if (atBottom) props.onLeave();
+      atBottom = false;
+    }
     lastTop = top;
     notePlace();
+  };
+
+  /** Runs a change of the rows and goes back to the reader's place. */
+  const changeRows = (change: () => void) => {
+    const focused = scroller.contains(document.activeElement);
+    change();
+    settle();
+    // The line with the focus may be gone, or the one that Tab goes to.
+    if (focused && !scroller.contains(document.activeElement)) {
+      scroller.focus({ preventScroll: true });
+    }
+    const stop = tabStop();
+    if (stop && !rows.get(stop)?.isConnected) setTabStop(lineToFocus());
   };
 
   onMount(() => {
@@ -185,8 +207,12 @@ export function LineList(props: {
       },
       relayout(change) {
         notePlace();
-        change();
-        settle();
+        changeRows(change);
+      },
+      noteScroll,
+      toNewest(change) {
+        atBottom = true;
+        changeRows(change);
       },
       show(line, change) {
         notePlace(line);
@@ -253,7 +279,7 @@ export function LineList(props: {
       // oxlint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- arrow keys scroll it
       tabindex="0"
       aria-label="Lines"
-      onScroll={onScroll}
+      onScroll={noteScroll}
       onFocusIn={onFocusIn}
       class="relative min-h-0 flex-1 overflow-auto outline-none [overflow-anchor:none] focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
     >

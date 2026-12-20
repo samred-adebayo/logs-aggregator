@@ -95,6 +95,8 @@ export function PhoneRangeBar(props: {
   onRange: (range: Range) => void;
   /** Shown above the controls. */
   children: JSX.Element;
+  /** Shown beside the range. */
+  beside: JSX.Element;
 }) {
   return (
     <footer class="flex flex-none flex-col gap-2.5 border-t border-border bg-background px-3 pt-2.5 pb-[max(1.75rem,env(safe-area-inset-bottom))]">
@@ -106,22 +108,25 @@ export function PhoneRangeBar(props: {
           phone
         />
       </Show>
-      <select
-        aria-label="Time range"
-        value={props.range.choice}
-        onChange={(event) =>
-          props.onRange(rangeFor(event.currentTarget.value as Range["choice"]))
-        }
-        class="h-11.5 w-full min-w-0 rounded-[10px] border border-field-border bg-background px-2.5 text-[16px] outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/20"
-      >
-        <For each={CHOICES}>
-          {([choice, , label]) => (
-            <option value={choice} selected={props.range.choice === choice}>
-              {label}
-            </option>
-          )}
-        </For>
-      </select>
+      <div class="flex gap-2.5">
+        <select
+          aria-label="Time range"
+          value={props.range.choice}
+          onChange={(event) =>
+            props.onRange(rangeFor(event.currentTarget.value as Range["choice"]))
+          }
+          class="h-11.5 min-w-0 flex-1 rounded-[10px] border border-field-border bg-background px-2.5 text-[16px] outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/20"
+        >
+          <For each={CHOICES}>
+            {([choice, , label]) => (
+              <option value={choice} selected={props.range.choice === choice}>
+                {label}
+              </option>
+            )}
+          </For>
+        </select>
+        {props.beside}
+      </div>
     </footer>
   );
 }

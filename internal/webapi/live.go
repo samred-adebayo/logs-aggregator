@@ -190,11 +190,9 @@ func (h *handler) live(w http.ResponseWriter, r *http.Request, q url.Values) {
 			}
 			quiet = true
 		}
-		lines, upTo := watcher.Take()
-		select {
-		case <-watcher.Gone(): // its lines are gone too, so upTo would skip them
+		lines, upTo, ok := watcher.Take()
+		if !ok {
 			return
-		default:
 		}
 		var err error
 		if len(lines) > 0 {
