@@ -40,6 +40,10 @@ type Line struct {
 	// container's log, 2 for the second, and so on. 0 means unknown; the store
 	// then keeps the line without looking for a repeat. It is not stored.
 	Occurrence uint32
+	// ID is the line's number in the hub's store (Store.Add), on lines read
+	// from it or just added to it. 0 means not stored. It does not travel on
+	// the wire, and the store ignores it on a line it is given.
+	ID int64
 }
 
 // ContainerInfo is what the agent knows about one container: its name and

@@ -58,8 +58,34 @@ describe("no answer from the hub", () => {
     await screen.findByText("older");
     expect(texts()).toEqual(["older", "loaded"]);
     expect(banner()).toBeNull();
-    // The next time starts at 2 seconds again.
     expect(screen.getByText("2 lines, oldest first")).toBeTruthy();
+  });
+
+  test("starts at 2 seconds again after the hub was back", async () => {
+    await withLines();
+    await lose();
+    await seconds(2 + 4);
+    expect(bannerText()).toContain("in 8 seconds.");
+    hub.up = true;
+    await seconds(8);
+    await hub.lines(1, [line("older")], "1.0");
+    await screen.findByText("older");
+    expect(banner()).toBeNull();
+    await lose();
+    expect(bannerText()).toContain("in 2 seconds.");
+  });
+
+  test("“Try now” again and again does not make the next wait longer", async () => {
+    await withLines();
+    await lose();
+    await seconds(2);
+    expect(bannerText()).toContain("in 4 seconds.");
+    for (let i = 0; i < 5; i++) {
+      const before = tries();
+      fireEvent.click(screen.getByRole("button", { name: "Try now" }));
+      await vi.waitFor(() => expect(tries()).toBe(before + 1));
+      await vi.waitFor(() => expect(bannerText()).toContain("in 4 seconds."));
+    }
   });
 
   test("“Try now” asks at once", async () => {
@@ -103,9 +129,10 @@ describe("no answer from the hub", () => {
     fireEvent.click(screen.getByRole("button", { name: "Try now" }));
     expect(bannerText()).toContain("Trying again now.");
     await vi.waitFor(() => expect(tries()).toBe(2));
-    // The new try gets no answer either, so "Try now" works again.
+    // The new try gets no answer either, so "Try now" works again. It was the reader's
+    // own, so the next wait is no longer than it was.
     await seconds(15);
-    expect(bannerText()).toContain("in 4 seconds.");
+    expect(bannerText()).toContain("in 2 seconds.");
     hub.silent = false;
     fireEvent.click(screen.getByRole("button", { name: "Try now" }));
     await hub.lines(1, [line("older")]);

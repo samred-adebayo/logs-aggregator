@@ -70,7 +70,10 @@ func TestRoundTripFields(t *testing.T) {
 			if !g.Time.Equal(tt.l.Time) || g.Time.UnixNano() != tt.l.Time.UnixNano() {
 				t.Errorf("time = %v, want %v", g.Time, tt.l.Time)
 			}
-			g.Time, tt.l.Time = time.Time{}, time.Time{}
+			if g.ID != 1 {
+				t.Errorf("id = %d, want 1", g.ID)
+			}
+			g.ID, g.Time, tt.l.Time = 0, time.Time{}, time.Time{}
 			if g != tt.l {
 				t.Errorf("line = %+v, want %+v", g, tt.l)
 			}
@@ -598,6 +601,7 @@ func TestBetweenFields(t *testing.T) {
 	l := logline.Line{Time: t0.Add(5), Container: "web", Stream: logstream.Stderr, Text: "\xff\xfe raw",
 		Host: "h", ContainerID: "cid", Image: "img:1", ComposeProject: "p", ComposeService: "svc"}
 	s.Append(l)
+	l.ID = 1
 	got, cur, err := s.Between(bg, "", "web", time.Time{}, time.Time{}, Cursor{}, 5)
 	if err != nil || len(got) != 1 || got[0] != l || !got[0].Time.Equal(l.Time) {
 		t.Fatalf("got %+v, %v", got, err)
@@ -642,7 +646,7 @@ func TestQueryPlans(t *testing.T) {
 		{"betweenRange", betweenRangeSQL, []any{"c", "h", int64(0), int64(5), 10}, []string{"container=?", "host=?", "ts>?", "ts<?"}},
 		{"newestTie", newestTieSQL, []any{"c", "h", int64(5), int64(10), int64(0), 10}, []string{"container=?", "host=?", "ts=?", "id<?"}},
 		{"newestRange", newestRangeSQL, []any{"c", "h", int64(0), int64(5), 10}, []string{"container=?", "host=?", "ts>?", "ts<?"}},
-		{"insertRepeat", insertSQL, []any{"h", "c", int64(5), 1, []byte("x"), "id", "", "", "", 1}, []string{"container=?", "host=?", "ts=?"}},
+		{"insertRepeat", insertSQL, []any{"h", "c", int64(5), 1, []byte("x"), "id", "", "", "", 1, 1}, []string{"container=?", "host=?", "ts=?"}},
 		{"latest", latestSQL, []any{"c", "h"}, []string{"container=? AND host=?"}},
 		{"delete", deleteSQL, []any{"c", "h", int64(5), 10}, []string{"container=?", "host=?", "ts<?", "SEARCH lines USING INTEGER PRIMARY KEY"}},
 	}
@@ -1054,7 +1058,7 @@ func TestDeleteBeforeExistingFile(t *testing.T) {
 	}
 	cut := t0
 	for i, ts := range []time.Time{cut.Add(-time.Hour), cut.Add(time.Hour)} {
-		if _, err := db.Exec(insertSQL, "h", "web", ts.UnixNano(), int(logstream.Stdout), []byte(fmt.Sprint("l", i)), "", "", "", "", 0); err != nil {
+		if _, err := db.Exec(insertSQL, "h", "web", ts.UnixNano(), int(logstream.Stdout), []byte(fmt.Sprint("l", i)), "", "", "", "", 0, 1); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1785,5 +1789,116 @@ func TestFileSizeLevelsOffBySize(t *testing.T) {
 	t.Logf("file size: after round 4 = %d, after round 8 = %d", after4, after8)
 	if float64(after8) > 1.1*float64(after4) {
 		t.Errorf("file kept growing: %d then %d", after4, after8)
+	}
+}
+
+// ---- Add, LastID and After (ADR 0032) ----
+
+func add(t *testing.T, s *Store, l logline.Line) int64 {
+	t.Helper()
+	id, err := s.Add(l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func TestAddSaysWhatItStored(t *testing.T) {
+	s, _ := openTemp(t)
+	if got := s.LastID(); got != 0 {
+		t.Errorf("LastID of an empty store = %d", got)
+	}
+	first := rl(1, nil)
+	if id := add(t, s, first); id != 1 {
+		t.Errorf("first line: id %d", id)
+	}
+	if id := add(t, s, first); id != 0 || s.LastID() != 1 {
+		t.Errorf("a repeat: id %d, last %d; want 0 and 1", id, s.LastID())
+	}
+	if id := add(t, s, rl(2, nil)); id != 2 || s.LastID() != 2 {
+		t.Errorf("its twin: id %d, last %d; want 2 and 2", id, s.LastID())
+	}
+	bad := first
+	bad.Time = time.Time{}
+	if id, err := s.Add(bad); id != 0 || !errors.Is(err, logline.ErrRefused) || s.LastID() != 2 {
+		t.Errorf("a refused line: id %d, %v, last %d", id, err, s.LastID())
+	}
+}
+
+// SQLite gives the id of a deleted newest line to the next one. A page that
+// follows would take the new line for the old one.
+func TestIDsAreNotReused(t *testing.T) {
+	s, path := openTemp(t)
+	for i := range 3 {
+		add(t, s, ln("h", "web", t0.Add(time.Duration(i)), "old"))
+	}
+	empty := func(s *Store) {
+		t.Helper()
+		if _, err := s.DeleteBefore(bg, t0.Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	empty(s)
+	if id := add(t, s, ln("h", "web", t0, "new")); id != 4 {
+		t.Errorf("id after deleting 1 to 3 = %d, want 4", id)
+	}
+	// The same for lines that were there when the store was opened.
+	s.Close()
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	empty(s)
+	if last, id := s.LastID(), add(t, s, ln("h", "web", t0, "newer")); last != 4 || id != 5 {
+		t.Errorf("after opening again: last %d, id %d; want 4 and 5", last, id)
+	}
+}
+
+func TestAfter(t *testing.T) {
+	s, _ := openTemp(t)
+	// Stored in this order; their times go the other way.
+	for i, l := range []logline.Line{
+		ln("a", "web", t0.Add(9), "1"), ln("b", "web", t0.Add(8), "2"), ln("a", "db", t0.Add(7), "3"),
+		ln("a", "web", t0.Add(6), "4"), ln("a", "web", t0.Add(5), "5"),
+	} {
+		if id := add(t, s, l); id != int64(i+1) {
+			t.Fatalf("id = %d", id)
+		}
+	}
+	for _, tc := range []struct {
+		host        string
+		after, upTo int64
+		n           int
+		want        string
+	}{
+		{"", 0, 5, 10, "[1 2 4 5]"},
+		{"a", 0, 5, 10, "[1 4 5]"},
+		{"", 1, 4, 10, "[2 4]"},
+		{"", 0, 5, 2, "[1 2]"},
+		{"", 5, 5, 10, "[]"},
+		{"none", 0, 5, 10, "[]"},
+	} {
+		got, err := s.After(bg, tc.host, "web", tc.after, tc.upTo, tc.n)
+		if err != nil || fmt.Sprint(texts(got)) != tc.want {
+			t.Errorf("%+v: %v, %v", tc, texts(got), err)
+		}
+		for _, l := range got {
+			if fmt.Sprint(l.ID) != l.Text {
+				t.Errorf("line %s has id %d", l.Text, l.ID)
+			}
+		}
+	}
+}
+
+func TestAfterPlan(t *testing.T) {
+	s, _ := openTemp(t)
+	var a, b, c int
+	var plan string
+	if err := s.db.QueryRow("EXPLAIN QUERY PLAN "+afterSQL, 0, 10, "web", "", 5).Scan(&a, &b, &c, &plan); err != nil {
+		t.Fatal(err)
+	}
+	if plan != "SEARCH lines USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)" {
+		t.Errorf("plan = %s", plan)
 	}
 }

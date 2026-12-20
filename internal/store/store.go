@@ -1,7 +1,8 @@
 // Package store keeps log lines, join tokens and enrolled agents in one SQLite
 // file (ADR 0008, ADR 0036). It is the only importer of the SQLite driver. Send
 // is safe from several goroutines. Latest says where an agent can resume
-// reading a container (ADR 0046). Used and DeleteOldest keep the file under a
+// reading a container (ADR 0046). After reads what was stored after a given
+// line, for the live tail (ADR 0032). Used and DeleteOldest keep the file under a
 // size by deleting the lines stored first (ADR 0043).
 package store
 
@@ -16,6 +17,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite" // registers the "sqlite" driver
@@ -62,16 +64,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS agents_active_host ON agents(host) WHERE revok
 
 // insertSQL stores a line unless it is a repeat (ADR 0035): occurrence (?10)
 // is 0, or fewer identical lines than that are stored. The count uses the
-// index on (container, host, ts).
-const insertSQL = `INSERT INTO lines (host, container, ts, stream, text, container_id, image, compose_project, compose_service)
-SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
+// index on (container, host, ts). The id is ?11 or higher: left to itself,
+// SQLite gives a new line the id of the newest one if that was deleted.
+const insertSQL = `INSERT INTO lines (id, host, container, ts, stream, text, container_id, image, compose_project, compose_service)
+SELECT MAX(?11, (SELECT IFNULL(MAX(id), 0) + 1 FROM lines)), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
 WHERE ?10 = 0 OR (SELECT COUNT(*) FROM lines
 	WHERE container = ?2 AND host = ?1 AND ts = ?3 AND container_id = ?6 AND stream = ?4 AND text = ?5) < ?10`
 
-const lastAnyHostSQL = `SELECT host, container, ts, stream, text, container_id, image, compose_project, compose_service
+const lastAnyHostSQL = `SELECT id, host, container, ts, stream, text, container_id, image, compose_project, compose_service
 FROM lines WHERE container = ? AND ts >= ? ORDER BY ts DESC, id DESC LIMIT ?`
 
-const lastOneHostSQL = `SELECT host, container, ts, stream, text, container_id, image, compose_project, compose_service
+const lastOneHostSQL = `SELECT id, host, container, ts, stream, text, container_id, image, compose_project, compose_service
 FROM lines WHERE container = ? AND ts >= ? AND host = ? ORDER BY ts DESC, id DESC LIMIT ?`
 
 // latestSQL finds the newest line of one container on one host with one seek
@@ -87,6 +90,11 @@ var (
 type Store struct {
 	db   *sql.DB
 	path string
+
+	// adding is held while lines are stored, and guards last: the highest id
+	// that any line has had since the store was opened, deleted ones included.
+	adding sync.Mutex
+	last   int64
 }
 
 // Open opens the store at path, creating the file (mode 0600) and the schema
@@ -125,6 +133,10 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		db.Close()
 		return nil, err
+	}
+	if err := db.QueryRow("SELECT IFNULL(MAX(id), 0) FROM lines").Scan(&s.last); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("store %s: %w", path, err)
 	}
 	return s, nil
 }
@@ -167,39 +179,77 @@ func (s *Store) init() error {
 // above 0 is skipped when the store already holds that many lines with the
 // same host, container, container ID, time, stream and text (ADR 0035).
 func (s *Store) Append(lines ...logline.Line) error {
+	_, err := s.add(lines)
+	return err
+}
+
+// Add stores one line and returns its id, or 0 if it is a repeat and was not
+// stored (see Append). Ids go up in the order in which lines are stored. While
+// the store is open no id is given twice, also not that of a deleted line; a
+// store that is opened again may do so.
+func (s *Store) Add(l logline.Line) (int64, error) {
+	ids, err := s.add([]logline.Line{l})
+	if err != nil {
+		return 0, err
+	}
+	return ids[0], nil
+}
+
+// LastID returns the highest id given so far, or 0 for a store that is empty.
+func (s *Store) LastID() int64 {
+	s.adding.Lock()
+	defer s.adding.Unlock()
+	return s.last
+}
+
+func (s *Store) add(lines []logline.Line) ([]int64, error) {
 	for _, l := range lines {
 		if l.Time.Before(minTime) || !l.Time.Before(maxTime) {
-			return fmt.Errorf("store %s: time %s is outside 1678..2262: %w", s.path, l.Time.UTC().Format(time.RFC3339Nano), logline.ErrRefused)
+			return nil, fmt.Errorf("store %s: time %s is outside 1678..2262: %w", s.path, l.Time.UTC().Format(time.RFC3339Nano), logline.ErrRefused)
 		}
 		if l.Stream != logstream.Stdout && l.Stream != logstream.Stderr {
-			return fmt.Errorf("store %s: unknown stream %d: %w", s.path, l.Stream, logline.ErrRefused)
+			return nil, fmt.Errorf("store %s: unknown stream %d: %w", s.path, l.Stream, logline.ErrRefused)
 		}
 	}
+	s.adding.Lock()
+	defer s.adding.Unlock()
+	last, ids := s.last, make([]int64, len(lines))
 	ctx := context.Background()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("store %s: %w", s.path, err)
+		return nil, fmt.Errorf("store %s: %w", s.path, err)
 	}
 	defer tx.Rollback()
 	stmt, err := tx.PrepareContext(ctx, insertSQL)
 	if err != nil {
-		return fmt.Errorf("store %s: %w", s.path, err)
+		return nil, fmt.Errorf("store %s: %w", s.path, err)
 	}
 	defer stmt.Close()
-	for _, l := range lines {
+	for i, l := range lines {
 		text := []byte(l.Text)
 		if text == nil {
 			text = []byte{}
 		}
-		if _, err := stmt.ExecContext(ctx, l.Host, l.Container, l.Time.UnixNano(), int64(l.Stream), text,
-			l.ContainerID, l.Image, l.ComposeProject, l.ComposeService, int64(l.Occurrence)); err != nil {
-			return fmt.Errorf("store %s: %w", s.path, err)
+		res, err := stmt.ExecContext(ctx, l.Host, l.Container, l.Time.UnixNano(), int64(l.Stream), text,
+			l.ContainerID, l.Image, l.ComposeProject, l.ComposeService, int64(l.Occurrence), last+1)
+		if err != nil {
+			return nil, fmt.Errorf("store %s: %w", s.path, err)
 		}
+		if n, err := res.RowsAffected(); err != nil {
+			return nil, fmt.Errorf("store %s: %w", s.path, err)
+		} else if n == 0 {
+			continue
+		}
+		if last, err = res.LastInsertId(); err != nil {
+			return nil, fmt.Errorf("store %s: %w", s.path, err)
+		}
+		ids[i] = last
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("store %s: %w", s.path, err)
+		return nil, fmt.Errorf("store %s: %w", s.path, err)
 	}
-	return nil
+	s.last = last
+	return ids, nil
 }
 
 // Send stores one line, unless it is a repeat (see Append). It makes Store a logline.Sink.
@@ -233,7 +283,7 @@ func (s *Store) Last(ctx context.Context, host, container string, since time.Tim
 		var l logline.Line
 		var ts, stream int64
 		var text []byte
-		if err := rows.Scan(&l.Host, &l.Container, &ts, &stream, &text, &l.ContainerID, &l.Image, &l.ComposeProject, &l.ComposeService); err != nil {
+		if err := rows.Scan(&l.ID, &l.Host, &l.Container, &ts, &stream, &text, &l.ContainerID, &l.Image, &l.ComposeProject, &l.ComposeService); err != nil {
 			return nil, fmt.Errorf("store %s: %w", s.path, err)
 		}
 		l.Time = time.Unix(0, ts).UTC()
@@ -379,6 +429,27 @@ type rowLine struct {
 	l  logline.Line
 }
 
+// afterSQL reads lines in the order they were stored, between two ids. NOT
+// INDEXED keeps the planner on the table, whose order that is, so the cost is
+// bounded by the distance between the ids (see TestAfterPlan).
+const afterSQL = `SELECT id, host, container, ts, stream, text, container_id, image, compose_project, compose_service
+FROM lines NOT INDEXED WHERE id > ?1 AND id <= ?2 AND container = ?3 AND (?4 = '' OR host = ?4) ORDER BY id LIMIT ?5`
+
+// After returns up to n lines of container whose ids are above after and at
+// most upTo, in the order they were stored. An empty host means every host. It
+// reads past the lines of other containers in between, so keep the two ids close.
+func (s *Store) After(ctx context.Context, host, container string, after, upTo int64, n int) ([]logline.Line, error) {
+	rows, err := s.readLines(ctx, afterSQL, after, upTo, container, host, n)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]logline.Line, len(rows))
+	for i, r := range rows {
+		out[i] = r.l
+	}
+	return out, nil
+}
+
 // betweenHost reads up to n lines of one host after lo: first the rest of
 // lo's timestamp, then later times. Each result is closed before the next
 // query, because the store has one connection.
@@ -444,6 +515,7 @@ func (s *Store) readLines(ctx context.Context, q string, args ...any) ([]rowLine
 		if err := rows.Scan(&r.id, &l.Host, &l.Container, &r.ts, &stream, &text, &l.ContainerID, &l.Image, &l.ComposeProject, &l.ComposeService); err != nil {
 			return nil, fmt.Errorf("store %s: %w", s.path, err)
 		}
+		l.ID = r.id
 		l.Time = time.Unix(0, r.ts).UTC()
 		l.Stream = logstream.Stream(stream)
 		l.Text = string(text)

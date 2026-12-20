@@ -7,6 +7,30 @@ import { App } from "./App";
 
 type Reply = { status?: number; body: unknown; headers?: Record<string, string> };
 
+/** One live stream. Like a browser's, it says nothing about why it failed. */
+export class FakeStream extends EventTarget {
+  closed = false;
+  url: URL;
+  constructor(url: string) {
+    super();
+    this.url = new URL(url, "http://hub");
+    hub.streams.push(this);
+    if (!hub.up) queueMicrotask(() => this.fail());
+  }
+  close() {
+    this.closed = true;
+  }
+  say(event: "ready" | "lines" | "beat" | "reset", data: unknown) {
+    if (this.closed) return;
+    this.dispatchEvent(new MessageEvent(event, { data: JSON.stringify(data) }));
+  }
+  ready = () => this.say("ready", { position: this.url.searchParams.get("after") });
+  lines = (position: string, ...lines: Line[]) => this.say("lines", { position, lines });
+  fail() {
+    if (!this.closed) this.dispatchEvent(new Event("error"));
+  }
+}
+
 /** A hub whose every answer the test gives by hand. */
 class FakeHub {
   refused: URL[] = [];
@@ -27,6 +51,8 @@ class FakeHub {
   /** Whether it has a password, and whether this browser is logged in. */
   password = false;
   loggedIn = true;
+  /** Whether the browser still sends a login that no longer counts. */
+  expired = false;
   /** How often the page asked about that. The answer comes by itself. */
   sessions = 0;
 
@@ -35,7 +61,11 @@ class FakeHub {
     if (this.up && url.pathname === "/api/session") {
       this.sessions++;
       return Promise.resolve(
-        Response.json({ password: this.password, logged_in: this.loggedIn }),
+        Response.json({
+          password: this.password,
+          logged_in: this.loggedIn,
+          expired: this.expired,
+        }),
       );
     }
     if (!this.up) {
@@ -87,16 +117,36 @@ class FakeHub {
   }
 
   /** Answers the n-th lines request. The API gives the newest line first. */
-  async lines(n: number, newestFirst: Line[], next: string | null = null) {
+  async lines(
+    n: number,
+    newestFirst: Line[],
+    next: string | null = null,
+    position = "run.1",
+  ) {
     const request = await this.request("/api/lines", n);
-    request.reply({ body: { lines: newestFirst, next } });
+    request.reply({ body: { lines: newestFirst, next, position } });
     return request;
   }
+
+  /** The live streams that the page opened. The test says what comes out of them. */
+  streams: FakeStream[] = [];
+  /** The n-th stream, once the page opened it. */
+  stream = (n = 0) =>
+    vi.waitFor(() => {
+      const found = this.streams[n];
+      if (!found) throw new Error(`no stream ${n}`);
+      return found;
+    });
 }
 
+let lastId = 0;
+/** A line that the hub stored after those made before it. */
 export function line(text: string, more: Partial<Line> = {}): Line {
+  const time = more.time ?? "2026-12-18T13:02:11.204000000Z";
   return {
-    time: "2026-12-18T13:02:11.204000000Z",
+    // As the hub writes it: nanoseconds since 1970, and the line's number.
+    cursor: `${Date.parse(time)}000000.${++lastId}`,
+    time,
     host: "vps-1",
     container: "shop-api",
     stream: "stdout",
@@ -141,6 +191,7 @@ export const older = () => screen.queryByRole("button", { name: "Load older line
 beforeEach(() => {
   hub = new FakeHub();
   vi.stubGlobal("fetch", hub.fetch);
+  vi.stubGlobal("EventSource", FakeStream);
   // jsdom has no layout, so a test that needs sizes sets them by hand.
   const observers = new Set<() => void>();
   resized = () => observers.forEach((callback) => callback());

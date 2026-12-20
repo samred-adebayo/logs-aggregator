@@ -42,7 +42,7 @@ func (c *clock) add(d time.Duration) {
 func locked(t *testing.T) (*handler, *clock) {
 	t.Helper()
 	c := &clock{t: base}
-	return newHandler(newStore(t, mk("a", "web", 0, "x")), webauth.New(rightHash(), c.now), &safeBuf{}), c
+	return handle(newStore(t, mk("a", "web", 0, "x")), webauth.New(rightHash(), c.now), &safeBuf{}), c
 }
 
 // send makes one request to http://<host><path>, as the hub behind a tunnel sees it.
@@ -91,7 +91,11 @@ func TestEveryRoute(t *testing.T) {
 			if path == "/api/login" || path == "/api/logout" {
 				continue // each has tests of its own
 			}
-			rec := send(h, methodOf(r), public, path+"?container=web", "", "Cookie", cookie)
+			method := methodOf(r)
+			if path == "/api/live" {
+				method = "HEAD" // the answer to GET has no end
+			}
+			rec := send(h, method, public, path+"?container=web", "", "Cookie", cookie)
 			if got := rec.Code == 200; got != want(path) || (!got && rec.Code != 401) {
 				t.Errorf("%s: %s = %d %s", when, path, rec.Code, rec.Body)
 			}
@@ -168,23 +172,23 @@ func TestSessionRoute(t *testing.T) {
 	ask := func(cookie string) string {
 		return strings.TrimSpace(send(h, "GET", public, "/api/session", "", "Cookie", cookie).Body.String())
 	}
-	if got := ask(""); got != `{"logged_in":false,"password":true}` {
+	if got := ask(""); got != `{"expired":false,"logged_in":false,"password":true}` {
 		t.Errorf("logged out: %s", got)
 	}
 	cookie := cookieOf(t, h)
-	if got := ask(cookie); got != `{"logged_in":true,"password":true}` {
+	if got := ask(cookie); got != `{"expired":false,"logged_in":true,"password":true}` {
 		t.Errorf("logged in: %s", got)
 	}
 	c.add(webauth.SessionLife)
-	if got := ask(cookie); got != `{"logged_in":false,"password":true}` {
+	if got := ask(cookie); got != `{"expired":true,"logged_in":false,"password":true}` {
 		t.Errorf("after 30 days: %s", got)
 	}
 }
 
 func TestNoPassword(t *testing.T) {
-	h := newHandler(newStore(t), nil, &safeBuf{})
+	h := handle(newStore(t), nil, &safeBuf{})
 	rec := get(t, h, "/api/session")
-	if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != `{"logged_in":true,"password":false}` {
+	if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != `{"expired":false,"logged_in":true,"password":false}` {
 		t.Errorf("session: %d %s", rec.Code, rec.Body)
 	}
 	for _, path := range []string{"/api/login", "/api/logout"} {

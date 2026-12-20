@@ -79,7 +79,7 @@ export function Sidebar(props: SidebarProps) {
     try {
       await props.onLogOut!();
     } catch (e) {
-      setStayed(`You are still logged in. ${(e as Error).message}`);
+      setStayed((e as Error).message);
     } finally {
       setLeaving(false);
     }

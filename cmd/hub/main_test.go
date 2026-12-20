@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -170,7 +171,7 @@ func TestServeStores(t *testing.T) {
 		t.Fatalf("stored %d lines", len(got))
 	}
 	for i := range got {
-		if got[i] != (logline.Line{Time: want[i].Time, Container: "web", Stream: logstream.Stdout, Text: "hello"}) {
+		if got[i] != (logline.Line{Time: want[i].Time, Container: "web", Stream: logstream.Stdout, Text: "hello", ID: int64(i + 1)}) {
 			t.Errorf("line %d = %+v", i, got[i])
 		}
 	}
@@ -1200,5 +1201,154 @@ func TestMaxSizeOn(t *testing.T) {
 	got, err := st.Last(context.Background(), "", "web", time.Time{}, 1)
 	if err != nil || len(got) != 1 || !strings.HasPrefix(got[0].Text, fmt.Sprintf("%07d", total-1)) {
 		t.Errorf("last = %v, %v", got, err)
+	}
+}
+
+// ---- live tail (ADR 0032) ----
+
+// follow opens a tab's stream and returns the texts that arrive. The channel
+// closes when the hub ends it.
+func follow(t *testing.T, web, container string) <-chan string {
+	t.Helper()
+	resp, err := http.Get("http://" + web + "/api/live?container=" + container)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { resp.Body.Close() })
+	in := bufio.NewReader(resp.Body)
+	if s, err := in.ReadString('\n'); err != nil || s != "event: ready\n" {
+		t.Fatalf("stream starts with %q, %v", s, err)
+	}
+	texts := make(chan string, 1000)
+	go func() {
+		defer close(texts)
+		for {
+			s, err := in.ReadString('\n')
+			if err != nil {
+				return
+			}
+			data, ok := strings.CutPrefix(s, "data: ")
+			if !ok {
+				continue
+			}
+			var r webLines
+			if err := json.Unmarshal([]byte(data), &r); err != nil {
+				t.Error(err)
+			}
+			for _, l := range r.Lines {
+				texts <- l.Text
+			}
+		}
+	}()
+	return texts
+}
+
+func nextText(t *testing.T, texts <-chan string) string {
+	t.Helper()
+	select {
+	case s, ok := <-texts:
+		if !ok {
+			t.Fatal("the stream ended")
+		}
+		return s
+	case <-time.After(time.Second):
+		t.Fatal("no line within a second")
+	}
+	return ""
+}
+
+// The tail stands between the link and the store. An agent that restarts must
+// still hear where it was, on both links, and what it sends again reaches no tab.
+func TestLiveKeepsResume(t *testing.T) {
+	for _, link := range []string{"plain", "tls"} {
+		t.Run(link, func(t *testing.T) {
+			pem, db := tlsFiles(t)
+			var out, errb safeBuf
+			var args []string
+			if link == "tls" {
+				args = []string{"-tls-file", pem}
+			}
+			addr, cancel, codes := startHub(t, db, &out, &errb, args...)
+			dial := func() *hub.Client { return hub.Dial(context.Background(), addr, io.Discard) }
+			if link == "tls" {
+				secret, fp, err := enroll.ParseToken(makeToken(t, pem, db))
+				if err != nil {
+					t.Fatal(err)
+				}
+				key, err := hub.Enroll(context.Background(), addr, fp, secret, "h")
+				if err != nil {
+					t.Fatal(err)
+				}
+				dial = func() *hub.Client {
+					return hub.DialTLS(context.Background(), addr, fp, key, io.Discard, func() {})
+				}
+			}
+			texts := follow(t, webAddr(t, &errb), "web")
+			at := time.Date(2026, 12, 20, 12, 0, 0, 5, time.UTC)
+			l := func(n int) logline.Line {
+				return logline.Line{Time: at.Add(time.Duration(n)), Container: "web", Host: "h", ContainerID: "id", Stream: logstream.Stdout, Text: fmt.Sprint(n), Occurrence: 1}
+			}
+			ctx, stop := context.WithTimeout(context.Background(), 10*time.Second)
+			defer stop()
+			say := func(c *hub.Client, ls ...logline.Line) {
+				t.Helper()
+				for _, l := range ls {
+					if err := c.Send(l); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := c.Drain(ctx); err != nil {
+					t.Fatal(err)
+				}
+				c.Close()
+			}
+			say(dial(), l(1), l(2))
+
+			again := dial()
+			if got, err := again.Resume(ctx, "h", "web", "id"); err != nil || !got.Equal(at.Add(2)) {
+				t.Errorf("resume = %v, %v; want %v", got, err, at.Add(2))
+			}
+			say(again, l(1), l(2), l(3))
+			for _, want := range []string{"1", "2", "3"} {
+				if got := nextText(t, texts); got != want {
+					t.Errorf("the tab got %q, want %q", got, want)
+				}
+			}
+			stopHub(t, cancel, codes)
+			if rest, ok := <-texts; ok {
+				t.Errorf("the tab also got %q", rest)
+			}
+		})
+	}
+}
+
+func TestStopsWithTabsOpen(t *testing.T) {
+	var out, errb safeBuf
+	addr, cancel, codes := startHub(t, tempDB(t), &out, &errb)
+	web := webAddr(t, &errb)
+	one, two := follow(t, web, "web"), follow(t, web, "web")
+	// And one that never reads.
+	conn, err := net.Dial("tcp", web)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	fmt.Fprintf(conn, "GET /api/live?container=web HTTP/1.1\r\nHost: %s\r\n\r\n", web)
+	sendVia(t, addr, logline.Line{Time: time.Now(), Container: "web", Stream: logstream.Stdout, Text: "x"})
+	nextText(t, one)
+	nextText(t, two)
+	began := time.Now()
+	cancel()
+	select {
+	case code := <-codes:
+		if code != 0 {
+			t.Errorf("code = %d", code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the hub did not stop within 1s")
+	}
+	t.Logf("stopped in %v", time.Since(began))
+	if s := errb.String(); out.String() != "" || strings.Count(s, "\n") != 2 {
+		t.Errorf("the hub printed %q and %q", out.String(), s)
 	}
 }

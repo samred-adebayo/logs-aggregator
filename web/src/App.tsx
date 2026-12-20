@@ -1,9 +1,9 @@
-import { batch, createEffect, createSignal, onCleanup, Show } from "solid-js";
+import { batch, createEffect, createSignal, on, onCleanup, Show } from "solid-js";
 
 import { cn } from "@/lib/utils";
 
 import { createAddress } from "./address";
-import { type Container, getContainers, getSession, logOut } from "./api";
+import { type Container, getContainers, getSession, logOut, type Session } from "./api";
 import { ConnectionBanner, ConnectionStatus } from "./components/connection-banner";
 import { LogView } from "./components/log-view";
 import { Login } from "./components/login";
@@ -12,6 +12,7 @@ import { NoLogs } from "./components/no-logs";
 import { Sidebar } from "./components/sidebar";
 import { type Connection, createConnection } from "./connection";
 import { createMinWidth } from "./media";
+import { LATEST } from "./time";
 
 /**
  * The logs, and the login in front of them when the hub wants one. Without a login the
@@ -22,6 +23,14 @@ export function App() {
   // Undefined until the hub has said.
   const [hasPassword, setHasPassword] = createSignal<boolean>();
   const [left, setLeft] = createSignal(false);
+  // The browser keeps a page that was left, and shows it again as it was on Back.
+  const [covered, setCovered] = createSignal(false);
+  /** Counts the logins here, so that an answer from before one is not believed. */
+  let logins = 0;
+  /** Whether this browser was logged in, as far as the page knows. */
+  let wasIn = false;
+  /** Whether the hub has said if there is a password. */
+  let sure = false;
   const roomy = createMinWidth(760);
 
   const gone = new AbortController();
@@ -31,39 +40,114 @@ export function App() {
       const session = await connection.run(() => getSession(gone.signal), gone.signal);
       if (gone.signal.aborted) return;
       batch(() => {
+        sure = true;
         setHasPassword(session.password);
-        if (!session.logged_in) connection.lock();
+        if (session.logged_in) wasIn = true;
+        else connection.lock();
       });
     } catch {
-      // The requests for the data fail the same way, and they say so.
-      setHasPassword((known) => known ?? false);
+      // The requests for the data fail the same way, and they say so. There may be a
+      // password, so “Log out” shows.
+      wasIn = true;
+      setHasPassword((known) => known ?? true);
     }
   };
   void askSession();
+
+  /** The hub says that this browser is no longer logged in. */
+  const noLongerIn = (session: Session) =>
+    batch(() => {
+      // Logged out, perhaps in another tab: nobody may find the lines here. A login that
+      // ran out keeps them for after the next one.
+      if (!session.expired) setLeft(true);
+      connection.lock();
+    });
+  /** Asks once whether this browser is still logged in. No answer changes nothing. */
+  const askAgain = async () => {
+    if (!hasPassword() || !wasIn || left()) return;
+    const before = logins;
+    const session = await getSession(gone.signal).catch(() => undefined);
+    if (session && !session.logged_in && before === logins && !gone.signal.aborted) {
+      noLongerIn(session);
+    }
+  };
+  createEffect(
+    on(connection.locked, (locked) => {
+      if (locked) void askAgain();
+    }),
+  );
+  const onVisible = () => {
+    if (!document.hidden) void askAgain();
+  };
+  document.addEventListener("visibilitychange", onVisible);
+
+  const onPageHide = (event: PageTransitionEvent) => {
+    if (event.persisted && hasPassword() !== false) setCovered(true);
+  };
+  const onPageShow = async (event: PageTransitionEvent) => {
+    if (!event.persisted || !covered()) return;
+    const session = await getSession(gone.signal).catch(() => undefined);
+    batch(() => {
+      if (!session) {
+        // Nobody can say whether the lines may be seen. Start again without them.
+        remount((n) => n + 1);
+      } else if (!session.logged_in) noLongerIn(session);
+      setCovered(false);
+    });
+  };
+  const [mounts, remount] = createSignal(1);
+  const onShow = (event: PageTransitionEvent) => void onPageShow(event);
+  window.addEventListener("pagehide", onPageHide);
+  window.addEventListener("pageshow", onShow);
+  onCleanup(() => {
+    document.removeEventListener("visibilitychange", onVisible);
+    window.removeEventListener("pagehide", onPageHide);
+    window.removeEventListener("pageshow", onShow);
+  });
+
+  const endLogin = async () => {
+    const failed = await logOut().then(
+      () => undefined,
+      (error: Error) => error,
+    );
+    // The answer may have been lost, and not the request. And “Log out” also shows when
+    // the hub has not said whether there is a password.
+    if (failed || !sure) {
+      const session = await getSession(gone.signal).catch(() => undefined);
+      if (session && !session.password) {
+        setHasPassword(false);
+        return;
+      }
+      if (failed && !session) {
+        throw new Error(
+          "The hub did not answer, so you may still be logged in. Try again.",
+        );
+      }
+      if (failed && session?.logged_in) {
+        throw new Error(`You are still logged in. ${failed.message}`);
+      }
+    }
+    batch(() => {
+      setLeft(true);
+      connection.lock();
+    });
+  };
 
   return (
     <>
       {/* Logging out drops the lines. A login that ran out keeps them, with all that was
           chosen, for after the next one. */}
-      <Show when={!left()}>
+      <Show when={!left() && mounts()} keyed>
         <Logs
           connection={connection}
           roomy={roomy()}
           // Nothing shows until it is clear which screen comes first.
           hidden={
-            connection.locked() || (hasPassword() === undefined && !connection.lost())
+            connection.locked() ||
+            covered() ||
+            (hasPassword() === undefined && !connection.lost())
           }
-          onLogOut={
-            hasPassword()
-              ? async () => {
-                  await logOut();
-                  batch(() => {
-                    setLeft(true);
-                    connection.lock();
-                  });
-                }
-              : undefined
-          }
+          onLogOut={hasPassword() ? endLogin : undefined}
         />
       </Show>
       <Show when={connection.locked()}>
@@ -71,6 +155,8 @@ export function App() {
           phone={!roomy()}
           onDone={() =>
             batch(() => {
+              logins++;
+              wasIn = sure = true;
               setHasPassword(true);
               setLeft(false);
               connection.unlock();
@@ -97,6 +183,18 @@ function Logs(props: {
   const connection = props.connection;
   // Here, and not in LogView, so that it survives a change of container.
   const [wrap, setWrap] = createSignal(true);
+  const [live, setLive] = createSignal(false);
+  const goLive = (on: boolean) =>
+    batch(() => {
+      // A range that has an end gets no new lines.
+      if (on && range().end !== undefined) address.chooseRange(LATEST);
+      setLive(on);
+    });
+  createEffect(
+    on(range, ({ end }) => {
+      if (end !== undefined) setLive(false);
+    }),
+  );
   const [containers, setContainers] = createSignal<Container[]>();
   const [error, setError] = createSignal<string>();
 
@@ -199,6 +297,8 @@ function Logs(props: {
               onRange={address.chooseRange}
               wrap={wrap()}
               onWrap={setWrap}
+              live={live()}
+              onLive={goLive}
               connection={connection}
               phone={phone()}
               onBack={address.showContainers}

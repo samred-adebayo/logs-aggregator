@@ -57,6 +57,8 @@
   --segments-dark: #e6e9f0;
   --segment: #4a5165;
   --grip: #a9b1c1;
+  --live-off: #8f97a8;
+  --live-lost: #b25e00;
   --lost: #fff3e0;
   --lost-border: #f3d9b1;
   --lost-foreground: #6b3a00;
@@ -104,6 +106,8 @@
   --color-segments-dark: var(--segments-dark);
   --color-segment: var(--segment);
   --color-grip: var(--grip);
+  --color-live-off: var(--live-off);
+  --color-live-lost: var(--live-lost);
   --color-lost: var(--lost);
   --color-lost-border: var(--lost-border);
   --color-lost-foreground: var(--lost-foreground);

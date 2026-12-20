@@ -8,7 +8,11 @@ import type { Connection } from "../connection";
 import { pill } from "./message";
 
 /** Says that the hub does not answer, and when the page asks it again. */
-export function ConnectionBanner(props: { connection: Connection }) {
+export function ConnectionBanner(props: {
+  connection: Connection;
+  /** The page follows, so it also gets the lines that it misses now. */
+  live?: boolean;
+}) {
   const next = () => {
     const seconds = props.connection.seconds();
     if (seconds === 0) return "Trying again now.";
@@ -23,6 +27,7 @@ export function ConnectionBanner(props: { connection: Connection }) {
         <TriangleAlertIcon aria-hidden="true" class="size-4 flex-none" />
         <span class="min-w-0 flex-1">
           <strong class="font-medium">Can't reach the hub.</strong> {next()}
+          {props.live && " Lines stored in the meantime will load when it's back."}
         </span>
         <Button
           variant="outline"
