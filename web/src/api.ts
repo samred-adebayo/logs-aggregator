@@ -1,3 +1,4 @@
+import { isExposed } from "./address";
 import { LAST_MINUTE, type Range } from "./time";
 
 // The only file that talks to the hub: a lint rule refuses `fetch` elsewhere.
@@ -185,6 +186,8 @@ export function getSession(signal?: AbortSignal): Promise<Session> {
  * included; the browser sends it along by itself from then on.
  */
 export async function logIn(password: string, signal?: AbortSignal): Promise<void> {
+  // The form can't be used then either. This is the last place before it leaves.
+  if (isExposed(location)) throw new Error("Open this page over HTTPS to log in.");
   await ask(
     "/api/login",
     (response) => {

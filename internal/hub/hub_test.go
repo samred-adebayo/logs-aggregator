@@ -896,6 +896,9 @@ func TestClientMessages(t *testing.T) {
 		if got := len(col.get()); got != 50 {
 			t.Errorf("stored %d lines, want 50", got)
 		}
+		// The last line is confirmed just before "is back" is written, so drain
+		// can return first. Close waits for the goroutine that writes it.
+		c.Close()
 		lines := strings.Split(strings.TrimSuffix(msgs.String(), "\n"), "\n")
 		if len(lines) != 2 || !strings.Contains(lines[0], "lost connection to hub at "+addr) || !strings.Contains(lines[1], "is back") {
 			t.Errorf("messages = %q, want one lost and one back", msgs.String())

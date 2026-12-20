@@ -1,6 +1,8 @@
 import { fireEvent, screen, within } from "@solidjs/testing-library";
-import { beforeEach, describe, expect, test, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vite-plus/test";
 
+import { isExposed } from "./address";
+import { logIn as sendPassword } from "./api";
 import { hub, line, older, open, row, setWidth, texts } from "./test-page";
 
 const SHOP = "/?host=vps-1&container=shop-api&range=1h";
@@ -155,6 +157,49 @@ describe("the login", () => {
     (await hub.request("/api/login")).reply({ body: { logged_in: true } });
     expect(await screen.findByText(/did not keep the login.*HTTPS/)).toBeTruthy();
     expect(field()).toBeTruthy();
+  });
+});
+
+describe("over plain http://", () => {
+  // Vitest's jsdom environment puts its own instance here.
+  const { jsdom } = globalThis as unknown as {
+    jsdom: { reconfigure: (to: { url: string }) => void };
+  };
+  const home = location.href;
+  afterEach(() => jsdom.reconfigure({ url: home }));
+
+  test.each([
+    ["http://logs.example.com", true],
+    ["http://192.168.1.20:7071", true],
+    ["http://127.0.0.1.example.com", true],
+    ["http://localhost.example.com", true],
+    ["https://logs.example.com", false],
+    ["http://localhost:7071", false],
+    ["http://127.0.0.1:7071", false],
+    ["http://[::1]:7071", false],
+  ])("%s: the password could be read is %s", (address, exposed) => {
+    expect(isExposed(new URL(address))).toBe(exposed);
+  });
+
+  test("from another machine, no password is taken or sent", async () => {
+    jsdom.reconfigure({ url: "http://logs.example.com/" });
+    open();
+    await vi.waitFor(() => expect(field()).toBeTruthy());
+    const why = screen.getByText(/came over plain http/);
+    expect(why.closest("[role=alert]")).toBeTruthy();
+    expect(field()!.disabled).toBe(true);
+    expect((button("Log in") as HTMLButtonElement).disabled).toBe(true);
+    type(PASSWORD);
+    await expect(sendPassword(PASSWORD)).rejects.toThrow(/HTTPS/);
+    expect(logins()).toBe(0);
+  });
+
+  test("over HTTPS the login works", async () => {
+    jsdom.reconfigure({ url: "https://logs.example.com/" });
+    open();
+    await vi.waitFor(() => expect(field()).toBeTruthy());
+    expect(screen.queryByText(/came over plain http/)).toBeNull();
+    await logIn();
   });
 });
 

@@ -21,6 +21,7 @@ import (
 	"github.com/samred-adebayo/logs-aggregator/internal/follow"
 	"github.com/samred-adebayo/logs-aggregator/internal/hub"
 	"github.com/samred-adebayo/logs-aggregator/internal/logline"
+	"github.com/samred-adebayo/logs-aggregator/internal/version"
 	"github.com/samred-adebayo/logs-aggregator/internal/watch"
 )
 
@@ -103,13 +104,19 @@ func run(ctx context.Context, args []string, src source, stdout, stderr io.Write
 	fs.SetOutput(stderr)
 	fs.Usage = func() {
 		fmt.Fprintln(stderr, "usage: agent [-hub address [-key-file path [-token-file path]]] [-host name] [container-name-or-id]")
+		fmt.Fprintln(stderr, "usage: agent -version")
 	}
 	hubAddr := fs.String("hub", "", "send lines to the hub at this address instead of printing them; without -key-file it must be a loopback address")
 	keyFile := fs.String("key-file", "", "encrypt the link and keep this agent's key in this file; the first run enrols with a join token")
 	tokenFile := fs.String("token-file", "", "file holding the join token for the first run (or set "+tokenEnv+")")
 	hostName := fs.String("host", "", "name of this Docker host, sent on every line (default: the Docker daemon's name)")
+	showVersion := fs.Bool("version", false, "print the version and stop")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	if *showVersion {
+		fmt.Fprintln(stdout, version.String())
+		return 0
 	}
 	if fs.NArg() > 1 {
 		fs.Usage()
