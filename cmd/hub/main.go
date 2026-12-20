@@ -1,4 +1,4 @@
-// Command hub receives log lines from agents over gRPC and stores them, serves a web page to read them on a
+// Command hub receives log lines from agents over gRPC and stores them, serves a web page to read them, also live, on a
 // second address (-web; loopback only, unless -password-file puts a login in front of it), deletes lines older than -retention (30 days by default) and,
 // with -max-size, the lines stored first once the store is over that size, and
 // `hub query` reads them back. With -tls-file the link is encrypted and only enrolled agents may
@@ -24,6 +24,7 @@ import (
 
 	"github.com/samred-adebayo/logs-aggregator/internal/enroll"
 	"github.com/samred-adebayo/logs-aggregator/internal/hub"
+	"github.com/samred-adebayo/logs-aggregator/internal/live"
 	"github.com/samred-adebayo/logs-aggregator/internal/logline"
 	"github.com/samred-adebayo/logs-aggregator/internal/store"
 	"github.com/samred-adebayo/logs-aggregator/internal/webapi"
@@ -117,6 +118,10 @@ func parseRetention(s string) (time.Duration, error) {
 	}
 	return d, nil
 }
+
+// The hub finds Positions on its sink by asking for it, and would do without in
+// silence: every agent would then read its old lines again.
+var _ hub.Positions = (*live.Tail)(nil)
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -281,6 +286,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "hub: %v\n", err)
 		return 1
 	}
+	// Every line goes through tail, which stores it and hands it to the open tabs.
+	tail := live.New(st)
 	lis, err := net.Listen("tcp", addr)
 	if err != nil {
 		fmt.Fprintf(stderr, "hub: %v\n", err)
@@ -315,12 +322,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	go func() {
 		defer wg.Done()
 		if cfg.tlsFile != "" {
-			finish(hub.ServeTLS(sctx, lis, cert, st, st, stderr))
+			finish(hub.ServeTLS(sctx, lis, cert, st, tail, stderr))
 		} else {
-			finish(hub.Serve(sctx, lis, st, stderr))
+			finish(hub.Serve(sctx, lis, tail, stderr))
 		}
 	}()
-	go func() { defer wg.Done(); finish(webapi.Serve(sctx, webLis, st, auth, stderr)) }()
+	go func() { defer wg.Done(); finish(webapi.Serve(sctx, webLis, st, tail, auth, stderr)) }()
 	if retention > 0 || maxSize > 0 {
 		// One goroutine does every clean-up, so two never overlap. It stops with
 		// the servers and is waited for before the store closes. A limit that is

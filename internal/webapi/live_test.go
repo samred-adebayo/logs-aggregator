@@ -1,0 +1,452 @@
+package webapi
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/samred-adebayo/logs-aggregator/internal/live"
+	"github.com/samred-adebayo/logs-aggregator/internal/logline"
+	"github.com/samred-adebayo/logs-aggregator/internal/store"
+	"github.com/samred-adebayo/logs-aggregator/internal/webauth"
+)
+
+type liveEvent struct {
+	name     string
+	raw      string
+	Position string     `json:"position"`
+	Reason   string     `json:"reason"`
+	Lines    []jsonLine `json:"lines"`
+}
+
+func (e liveEvent) texts() string {
+	var out []string
+	for _, l := range e.Lines {
+		out = append(out, l.Text)
+	}
+	return strings.Join(out, " ")
+}
+
+// tab is a browser's tab that follows.
+type tab struct {
+	t      *testing.T
+	resp   *http.Response
+	events chan liveEvent // closed when the stream ends
+	close  func()
+}
+
+func openTab(t *testing.T, srv *httptest.Server, query string, hdr ...string) *tab {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	req, _ := http.NewRequestWithContext(ctx, "GET", srv.URL+"/api/live?"+query, nil)
+	for i := 0; i+1 < len(hdr); i += 2 {
+		req.Header.Set(hdr[i], hdr[i+1])
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tb := &tab{t: t, resp: resp, events: make(chan liveEvent, 100), close: cancel}
+	go func() {
+		defer close(tb.events)
+		defer resp.Body.Close()
+		in := bufio.NewReader(resp.Body)
+		var e liveEvent
+		for {
+			s, err := in.ReadString('\n')
+			if err != nil {
+				return
+			}
+			s = strings.TrimSuffix(s, "\n")
+			if name, ok := strings.CutPrefix(s, "event: "); ok {
+				e.name = name
+			} else if data, ok := strings.CutPrefix(s, "data: "); ok {
+				e.raw = data
+				if err := json.Unmarshal([]byte(data), &e); err != nil {
+					t.Errorf("event %s: %v", data, err)
+				}
+			} else if s != "" {
+				t.Errorf("not part of an event: %q", s)
+			} else {
+				tb.events <- e
+				e = liveEvent{}
+			}
+		}
+	}()
+	return tb
+}
+
+func (tb *tab) next() liveEvent {
+	tb.t.Helper()
+	select {
+	case e, ok := <-tb.events:
+		if !ok {
+			tb.t.Fatal("the stream ended")
+		}
+		return e
+	case <-time.After(5 * time.Second):
+		tb.t.Fatal("no event")
+	}
+	return liveEvent{}
+}
+
+func (tb *tab) want(name, texts string) liveEvent {
+	tb.t.Helper()
+	e := tb.next()
+	if e.name != name || e.texts() != texts {
+		tb.t.Fatalf("got %s %q, want %s %q", e.name, e.texts(), name, texts)
+	}
+	return e
+}
+
+func (tb *tab) ends(within time.Duration) {
+	tb.t.Helper()
+	limit := time.After(within)
+	for {
+		select {
+		case _, ok := <-tb.events:
+			if !ok {
+				return
+			}
+		case <-limit:
+			tb.t.Fatalf("still open after %v", within)
+		}
+	}
+}
+
+func tell(t *testing.T, h *handler, ls ...logline.Line) {
+	t.Helper()
+	for _, l := range ls {
+		if err := h.tail.Send(l); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func serve(t *testing.T, h *handler) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewUnstartedServer(h)
+	srv.Config.WriteTimeout = 30 * time.Second
+	srv.Start()
+	t.Cleanup(func() { srv.CloseClientConnections(); srv.Close() })
+	return srv
+}
+
+func TestLiveTwoTabs(t *testing.T) {
+	h := handle(newStore(t), nil, &safeBuf{})
+	srv := serve(t, h)
+	one, two, other := openTab(t, srv, "container=web"), openTab(t, srv, "container=web&host=a"), openTab(t, srv, "container=db")
+	for k, v := range map[string]string{"Content-Type": "text/event-stream", "Cache-Control": "no-store, no-transform", "X-Accel-Buffering": "no", "X-Content-Type-Options": "nosniff"} {
+		if got := one.resp.Header.Get(k); one.resp.StatusCode != 200 || got != v {
+			t.Errorf("%d %s = %q", one.resp.StatusCode, k, got)
+		}
+	}
+	for _, tb := range []*tab{one, two, other} {
+		tb.want("ready", "")
+	}
+	began := time.Now()
+	tell(t, h, mk("a", "web", 0, "hello"))
+	a, b := one.want("lines", "hello"), two.want("lines", "hello")
+	if d := time.Since(began); d > time.Second {
+		t.Errorf("both had it after %v", d)
+	}
+	if a.raw != b.raw || a.Position != h.tail.Position().String() {
+		t.Errorf("%s and %s", a.raw, b.raw)
+	}
+	// It reads like the same line from /api/lines.
+	if got := getLines(t, h, "/api/lines?container=web"); got.Lines[0] != a.Lines[0] {
+		t.Errorf("live %+v, stored %+v", a.Lines[0], got.Lines[0])
+	}
+	tell(t, h, mk("a", "db", 0, "select"))
+	other.want("lines", "select")
+}
+
+func TestLiveForgedEvent(t *testing.T) {
+	h := handle(newStore(t), nil, &safeBuf{})
+	tb := openTab(t, serve(t, h), "container=web")
+	tb.want("ready", "")
+	for _, evil := range []string{"x\n\nevent: reset\ndata: {}\n\n", "x\r\revent: reset\rdata: {}\r\r", "x\r\n\r\nevent: reset", "a\u2028b\u2029c\x00</script>"} {
+		tell(t, h, mk("a", "web", 0, evil))
+		if e := tb.want("lines", evil); strings.ContainsAny(e.raw, "\r\n") {
+			t.Errorf("a line break in %q", e.raw)
+		}
+	}
+	tell(t, h, mk("a", "web", 0, "\xff raw"))
+	if e := tb.want("lines", "\uFFFD raw"); e.Lines[0].TextBase64 != "/yByYXc=" {
+		t.Errorf("exact bytes: %s", e.raw)
+	}
+}
+
+// From a page of stored lines into the stream: nothing is missed between them.
+func TestLiveAfterPage(t *testing.T) {
+	st := newStore(t, mk("a", "web", 0, "1"))
+	h := handle(st, nil, &safeBuf{})
+	srv := serve(t, h)
+	var page struct{ Position string }
+	if err := json.Unmarshal(get(t, h, "/api/lines?container=web").Body.Bytes(), &page); err != nil {
+		t.Fatal(err)
+	}
+	tell(t, h, mk("a", "web", 2, "2"), mk("a", "db", 2, "other"), mk("a", "web", 1, "late"))
+	tb := openTab(t, srv, "container=web&after="+page.Position)
+	if e := tb.want("ready", ""); e.Position != page.Position {
+		t.Errorf("ready at %s, want %s", e.Position, page.Position)
+	}
+	e := tb.want("lines", "2 late")
+	tell(t, h, mk("a", "web", 3, "3"))
+	tb.want("lines", "3")
+	openTab(t, srv, "container=web&after="+e.Position).want("ready", "")
+
+	// A hub that was started again knows nothing about the positions before.
+	h.tail = live.New(st)
+	tb = openTab(t, srv, "container=web&after="+page.Position)
+	tb.want("ready", "")
+	if e := tb.want("reset", ""); e.Reason != "restart" || e.Position != h.tail.Position().String() {
+		t.Errorf("reset: %s", e.raw)
+	}
+	tell(t, h, mk("a", "web", 4, "4"))
+	tb.want("lines", "4")
+}
+
+// slowRead stores a line between the position and the lines of a page, where a
+// wrong order would lose it.
+type slowRead struct {
+	Reader
+	before func()
+}
+
+func (s slowRead) BetweenNewest(ctx context.Context, host, container string, start, end time.Time, c store.Cursor, n int) ([]logline.Line, store.Cursor, error) {
+	ls, cur, err := s.Reader.BetweenNewest(ctx, host, container, start, end, c, n)
+	s.before()
+	return ls, cur, err
+}
+
+func TestPositionBeforeLines(t *testing.T) {
+	st := newStore(t, mk("a", "web", 0, "1"))
+	h := handle(st, nil, &safeBuf{})
+	h.r = slowRead{st, func() { tell(t, h, mk("a", "web", 1, "2")) }}
+	var page struct {
+		Position string
+		Lines    []jsonLine
+	}
+	if err := json.Unmarshal(get(t, h, "/api/lines?container=web&order=newest").Body.Bytes(), &page); err != nil || len(page.Lines) != 1 {
+		t.Fatalf("%+v, %v", page, err)
+	}
+	tb := openTab(t, serve(t, h), "container=web&after="+page.Position)
+	tb.want("ready", "")
+	tb.want("lines", "2")
+}
+
+func TestLiveTooMuchMissed(t *testing.T) {
+	st := newStore(t)
+	h := handle(st, nil, &safeBuf{})
+	start := h.tail.Position()
+	lines := make([]logline.Line, 5001)
+	for i := range lines {
+		lines[i] = mk("a", "web", time.Duration(i), "x")
+	}
+	if err := st.Append(lines...); err != nil {
+		t.Fatal(err)
+	}
+	tell(t, h, mk("a", "web", 0, "last"))
+	tb := openTab(t, serve(t, h), "container=web&after="+start.String())
+	for {
+		if e := tb.next(); e.name == "reset" {
+			if e.Reason != "missed" {
+				t.Errorf("reason = %q", e.Reason)
+			}
+			return
+		}
+	}
+}
+
+func TestLiveBadRequest(t *testing.T) {
+	h := handle(newStore(t), nil, &safeBuf{})
+	for _, q := range []string{"", "container=", "container=web&after=x", "container=web&after=.1"} {
+		if rec := get(t, h, "/api/live?"+q); rec.Code != 400 || !strings.HasPrefix(rec.Body.String(), `{"error":`) {
+			t.Errorf("%q: %d %s", q, rec.Code, rec.Body)
+		}
+	}
+	if rec := get(t, h, "/api/live?container=web", "Sec-Fetch-Site", "cross-site"); rec.Code != 403 {
+		t.Errorf("from another site: %d", rec.Code)
+	}
+}
+
+func TestLiveBeat(t *testing.T) {
+	h := handle(newStore(t), nil, &safeBuf{})
+	if h.beatTime != 15*time.Second {
+		t.Errorf("beat = %v", h.beatTime)
+	}
+	h.beatTime = 20 * time.Millisecond
+	srv := httptest.NewUnstartedServer(h)
+	srv.Config.WriteTimeout = 100 * time.Millisecond
+	srv.Start()
+	t.Cleanup(func() { srv.CloseClientConnections(); srv.Close() })
+	tb := openTab(t, srv, "container=web")
+	tb.want("ready", "")
+	tell(t, h, mk("a", "db", 0, "not for this tab"))
+	// Well past the server's limit for other answers.
+	for i := range 20 {
+		if e := tb.want("beat", ""); i > 1 && e.Position != h.tail.Position().String() {
+			t.Errorf("beat at %s, want %s", e.Position, h.tail.Position())
+		}
+	}
+}
+
+// streams counts the goroutines that serve a stream.
+func streams() int {
+	buf := make([]byte, 4<<20)
+	return strings.Count(string(buf[:runtime.Stack(buf, true)]), "webapi.(*handler).live(")
+}
+
+// waitNoStream waits until no goroutine of a stream is left.
+func waitNoStream(t *testing.T) {
+	t.Helper()
+	for end := time.Now().Add(2 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		if streams() == 0 {
+			return
+		}
+	}
+	t.Errorf("%d streams left in the hub", streams())
+}
+
+func TestLiveTabCloses(t *testing.T) {
+	h := handle(newStore(t), nil, &safeBuf{})
+	srv := serve(t, h)
+	for range 5 {
+		openTab(t, srv, "container=web").want("ready", "")
+	}
+	if streams() != 5 {
+		t.Fatalf("%d streams, want 5", streams())
+	}
+	http.DefaultClient.CloseIdleConnections()
+	srv.CloseClientConnections()
+	waitNoStream(t)
+}
+
+func TestLiveStuckBrowser(t *testing.T) {
+	h := handle(newStore(t), nil, &safeBuf{})
+	srv := serve(t, h)
+	start := h.tail.Position()
+	good := openTab(t, srv, "container=web")
+	good.want("ready", "")
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	fmt.Fprintf(conn, "GET /api/live?container=web HTTP/1.1\r\nHost: %s\r\n\r\n", srv.Listener.Addr())
+	for end := time.Now().Add(time.Second); streams() != 2 && time.Now().Before(end); time.Sleep(time.Millisecond) {
+	}
+	got := make(chan int)
+	const count, size = 60, 512 << 10
+	go func() {
+		n := 0
+		for e := range good.events {
+			if n += len(e.Lines); n >= count {
+				break
+			}
+		}
+		got <- n
+	}()
+	body := strings.Repeat("x", size)
+	for i := range count {
+		began := time.Now()
+		tell(t, h, mk("a", "web", time.Duration(i), body))
+		if d := time.Since(began); d > time.Second {
+			t.Errorf("storing line %d took %v", i, d)
+		}
+		time.Sleep(5 * time.Millisecond) // about 100 MB/s, which the good tab keeps up with
+	}
+	select {
+	case n := <-got:
+		if n != count {
+			t.Errorf("the other tab got %d of %d", n, count)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the other tab was held up")
+	}
+	// Long before the 30 seconds that a batch may take.
+	for end := time.Now().Add(2 * time.Second); streams() != 1; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("%d streams, want only the good one", streams())
+		}
+	}
+	// Coming back, it gets every line it missed.
+	back, n := openTab(t, srv, "container=web&after="+start.String()), 0
+	for n < count {
+		n += len(back.next().Lines)
+	}
+	if n != count {
+		t.Errorf("%d lines after coming back, want %d", n, count)
+	}
+}
+
+func TestLiveEndsWithLogin(t *testing.T) {
+	setup := func(t *testing.T) (*handler, *clock, *httptest.Server, string) {
+		h, c := locked(t)
+		h.beatTime = 20 * time.Millisecond
+		return h, c, serve(t, h), cookieOf(t, h)
+	}
+	// The server under test is on a loopback name, where cookies work the same.
+	t.Run("none without a login", func(t *testing.T) {
+		_, _, srv, _ := setup(t)
+		for _, cookie := range []string{"", cookieName + "=made-up"} {
+			resp, err := http.DefaultClient.Do(request(srv.URL+"/api/live?container=web", cookie))
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != 401 || strings.Contains(string(body), "event") {
+				t.Errorf("%q: %d %s", cookie, resp.StatusCode, body)
+			}
+		}
+	})
+	t.Run("logging out", func(t *testing.T) {
+		h, _, srv, cookie := setup(t)
+		h.beatTime = time.Hour // it must not wait for that
+		other := cookieOf(t, h)
+		mine, theirs := openTab(t, srv, "container=web", "Cookie", cookie), openTab(t, srv, "container=web", "Cookie", other)
+		mine.want("ready", "")
+		theirs.want("ready", "")
+		send(h, "POST", public, "/api/logout", "", "Cookie", cookie)
+		mine.ends(time.Second)
+		tell(t, h, mk("a", "web", 1, "after"))
+		theirs.want("lines", "after")
+	})
+	t.Run("a new login in the same browser", func(t *testing.T) {
+		h, _, srv, cookie := setup(t)
+		h.beatTime = time.Hour
+		tb := openTab(t, srv, "container=web", "Cookie", cookie)
+		tb.want("ready", "")
+		if rec := tryLogin(h, public, right, "Cookie", cookie); rec.Code != 200 {
+			t.Fatal(rec.Code)
+		}
+		tb.ends(time.Second)
+	})
+	t.Run("after 30 days", func(t *testing.T) {
+		_, c, srv, cookie := setup(t)
+		tb := openTab(t, srv, "container=web", "Cookie", cookie)
+		tb.want("ready", "")
+		tb.want("beat", "")
+		c.add(webauth.SessionLife)
+		tb.ends(time.Second)
+	})
+	waitNoStream(t)
+}
+
+func request(url, cookie string) *http.Request {
+	req, _ := http.NewRequest("GET", url, nil)
+	req.Header.Set("Cookie", cookie)
+	return req
+}

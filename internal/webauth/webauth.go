@@ -47,14 +47,21 @@ type Auth struct {
 	next     time.Time // when the next one may be checked
 
 	mu sync.Mutex
-	// When each session ends, by the hash of its value: what is in the hub's
-	// memory cannot be used to log in.
-	sessions map[[sha256.Size]byte]time.Time
+	// By the hash of the session's value: what is in the hub's memory cannot be
+	// used to log in.
+	sessions map[[sha256.Size]byte]session
+}
+
+type session struct {
+	ends time.Time
+	// open is done when the session is ended before its time.
+	open context.Context
+	end  context.CancelFunc
 }
 
 // New returns an Auth for the password with this hash. now is the clock.
 func New(h Hash, now func() time.Time) *Auth {
-	return &Auth{hash: h, now: now, checking: make(chan struct{}, 1), sessions: map[[sha256.Size]byte]time.Time{}}
+	return &Auth{hash: h, now: now, checking: make(chan struct{}, 1), sessions: map[[sha256.Size]byte]session{}}
 }
 
 // Login returns the value of a new session if the password is right.
@@ -83,19 +90,22 @@ func (a *Auth) Login(ctx context.Context, password string) (string, error) {
 	if _, err := rand.Read(b); err != nil {
 		return "", fmt.Errorf("random bytes: %w", err)
 	}
-	session := base64.RawURLEncoding.EncodeToString(b)
+	value := base64.RawURLEncoding.EncodeToString(b)
 	// Round(0) drops the clock reading that stands still while a machine
 	// sleeps, so the days are counted by the date.
 	now := a.now().Round(0)
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	for key, ends := range a.sessions {
-		if !now.Before(ends) {
+	for key, s := range a.sessions {
+		if !now.Before(s.ends) {
+			s.end()
 			delete(a.sessions, key)
 		}
 	}
-	a.sessions[sha256.Sum256([]byte(session))] = now.Add(SessionLife)
-	return session, nil
+	s := session{ends: now.Add(SessionLife)}
+	s.open, s.end = context.WithCancel(context.Background())
+	a.sessions[sha256.Sum256([]byte(value))] = s
+	return value, nil
 }
 
 // waitAfter is the wait after the n-th wrong password in a row.
@@ -110,18 +120,33 @@ func waitAfter(n int) time.Duration {
 	return min(wait, longestWait)
 }
 
-// Valid reports whether session is one that Login returned and that has not
-// ended since.
-func (a *Auth) Valid(session string) bool {
+// Valid reports whether value is a session that Login returned and that has
+// not ended since.
+func (a *Auth) Valid(value string) bool {
+	_, ok := a.Open(value)
+	return ok
+}
+
+// Open is Valid for a request that stays open. The context it returns is done
+// when Logout ends the session. It does not notice that the session's days are
+// over, because a timer stands still while a machine sleeps: ask Valid now and then.
+func (a *Auth) Open(value string) (context.Context, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	ends, ok := a.sessions[sha256.Sum256([]byte(session))]
-	return ok && a.now().Round(0).Before(ends)
+	s, ok := a.sessions[sha256.Sum256([]byte(value))]
+	if !ok || !a.now().Round(0).Before(s.ends) {
+		return nil, false
+	}
+	return s.open, true
 }
 
 // Logout ends a session. One that does not exist is no error.
-func (a *Auth) Logout(session string) {
+func (a *Auth) Logout(value string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	delete(a.sessions, sha256.Sum256([]byte(session)))
+	key := sha256.Sum256([]byte(value))
+	if s, ok := a.sessions[key]; ok {
+		s.end()
+		delete(a.sessions, key)
+	}
 }

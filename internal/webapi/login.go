@@ -39,14 +39,23 @@ func (h *handler) loggedIn(r *http.Request) bool {
 	if h.auth == nil {
 		return true
 	}
+	_, ok := h.openSession(r)
+	return ok
+}
+
+// openSession returns the session that lets the request in, if there is one.
+func (h *handler) openSession(r *http.Request) (string, bool) {
+	if h.auth == nil {
+		return "", false
+	}
 	// All of them: another site under the same domain can add a cookie with the
 	// same name, and a browser may send that one first.
 	for _, c := range r.CookiesNamed(cookieName) {
 		if h.auth.Valid(c.Value) {
-			return true
+			return c.Value, true
 		}
 	}
-	return false
+	return "", false
 }
 
 // endSessions ends the sessions that the request's browser holds.
@@ -78,9 +87,14 @@ func setCookie(w http.ResponseWriter, r *http.Request, session string) {
 }
 
 // session tells the page whether the hub has a password, and whether this
-// browser is logged in.
+// browser is logged in. "expired" says that it still holds a session which no
+// longer counts: the login ran out or the hub restarted. Logging out takes the
+// cookie away, so after that it is false.
 func (h *handler) session(w http.ResponseWriter, r *http.Request, _ url.Values) {
-	h.reply(w, http.StatusOK, map[string]bool{"password": h.auth != nil, "logged_in": h.loggedIn(r)})
+	in := h.loggedIn(r)
+	h.reply(w, http.StatusOK, map[string]bool{
+		"password": h.auth != nil, "logged_in": in, "expired": !in && len(r.CookiesNamed(cookieName)) > 0,
+	})
 }
 
 // login takes {"password":"..."}. Its answers never quote what was sent.

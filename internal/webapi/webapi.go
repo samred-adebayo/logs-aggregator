@@ -1,5 +1,5 @@
 // Package webapi serves the hub's web page (ADR 0031) and, for that page, stored
-// lines as a read-only JSON API (ADR 0030). With a password (ADR 0037), everything
+// lines as a read-only JSON API (ADR 0030), and new lines as they arrive (ADR 0032). With a password (ADR 0037), everything
 // but the page's files and the login itself needs a session. Without one it answers
 // only on the same machine: it refuses a Host that is not loopback. The API also
 // refuses requests a browser marks as coming from another origin, and sends no CORS
@@ -22,6 +22,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/samred-adebayo/logs-aggregator/internal/live"
 	"github.com/samred-adebayo/logs-aggregator/internal/logline"
 	"github.com/samred-adebayo/logs-aggregator/internal/store"
 	"github.com/samred-adebayo/logs-aggregator/internal/webauth"
@@ -47,6 +48,9 @@ type containerJSON struct {
 }
 
 type lineJSON struct {
+	// Cursor is the line's place in the order of time: "<ts>.<id>", as in next.
+	// No two stored lines have the same one.
+	Cursor         string `json:"cursor"`
 	Time           string `json:"time"`
 	Host           string `json:"host"`
 	Container      string `json:"container"`
@@ -71,30 +75,34 @@ type route struct {
 
 type handler struct {
 	r      Reader
+	tail   *live.Tail
 	auth   *webauth.Auth // nil when the hub has no password
 	errOut io.Writer
 	page   map[string]pageFile
 	routes map[string]route
 	// bodyTime is how long a request's body may take.
 	bodyTime time.Duration
+	// beatTime is how often a quiet stream gives a sign of life.
+	beatTime time.Duration
 }
 
 // NewHandler returns the handler for the page and its API. With a nil auth
-// there is no login, and only this machine gets an answer. Store errors are
-// written to errOut, one line each.
-func NewHandler(r Reader, auth *webauth.Auth, errOut io.Writer) http.Handler {
-	return newHandler(r, auth, errOut)
+// there is no login, and only this machine gets an answer. tail stands in front
+// of the store that r reads. Store errors are written to errOut, one line each.
+func NewHandler(r Reader, tail *live.Tail, auth *webauth.Auth, errOut io.Writer) http.Handler {
+	return newHandler(r, tail, auth, errOut)
 }
 
-func newHandler(r Reader, auth *webauth.Auth, errOut io.Writer) *handler {
+func newHandler(r Reader, tail *live.Tail, auth *webauth.Auth, errOut io.Writer) *handler {
 	page, err := pageFiles(web.Files())
 	if err != nil {
 		panic(err) // the files are inside the binary, so reading them cannot fail
 	}
-	h := &handler{r: r, auth: auth, errOut: errOut, page: page, bodyTime: bodyTime}
+	h := &handler{r: r, tail: tail, auth: auth, errOut: errOut, page: page, bodyTime: bodyTime, beatTime: beatTime}
 	h.routes = map[string]route{
 		"/api/containers": {serve: h.containers},
 		"/api/lines":      {serve: h.lines},
+		"/api/live":       {serve: h.live},
 		"/api/session":    {serve: h.session, public: true},
 	}
 	if auth != nil {
@@ -307,15 +315,30 @@ func (h *handler) lines(w http.ResponseWriter, r *http.Request, q url.Values) {
 		h.fail(w, http.StatusBadRequest, "order must be oldest or newest")
 		return
 	}
+	// Before reading: a line that is stored meanwhile comes after this position,
+	// so a page that goes live from here misses none.
+	position := h.tail.Position()
 	lines, cur, err := read(r.Context(), q.Get("host"), container, start, end, after, limit)
 	if err != nil {
 		h.storeError(w, r, err)
 		return
 	}
+	var next *string
+	if len(lines) == limit {
+		s := cursorText(cur)
+		next = &s
+	}
+	h.reply(w, http.StatusOK, map[string]any{"lines": toJSON(lines), "next": next, "position": position.String()})
+}
+
+func cursorText(c store.Cursor) string { return fmt.Sprintf("%d.%d", c.TS, c.ID) }
+
+func toJSON(lines []logline.Line) []lineJSON {
 	out := make([]lineJSON, 0, len(lines))
 	for _, l := range lines {
 		j := lineJSON{
-			Time: l.Time.UTC().Format(timeLayout), Host: l.Host, Container: l.Container,
+			Cursor: cursorText(store.Cursor{TS: l.Time.UnixNano(), ID: l.ID}),
+			Time:   l.Time.UTC().Format(timeLayout), Host: l.Host, Container: l.Container,
 			Stream: l.Stream.String(), Text: readable(l.Text),
 			ContainerID: l.ContainerID, Image: l.Image, ComposeProject: l.ComposeProject, ComposeService: l.ComposeService,
 		}
@@ -324,21 +347,16 @@ func (h *handler) lines(w http.ResponseWriter, r *http.Request, q url.Values) {
 		}
 		out = append(out, j)
 	}
-	var next *string
-	if len(lines) == limit {
-		s := fmt.Sprintf("%d.%d", cur.TS, cur.ID)
-		next = &s
-	}
-	h.reply(w, http.StatusOK, map[string]any{"lines": out, "next": next})
+	return out
 }
 
 // Serve serves the page and its API on lis until ctx is done, then stops within about half
 // a second and returns nil. It returns the error if the server fails first.
-func Serve(ctx context.Context, lis net.Listener, r Reader, auth *webauth.Auth, errOut io.Writer) error {
+func Serve(ctx context.Context, lis net.Listener, r Reader, tail *live.Tail, auth *webauth.Auth, errOut io.Writer) error {
 	srv := &http.Server{
-		Handler:           NewHandler(r, auth, errOut),
+		Handler:           NewHandler(r, tail, auth, errOut),
 		ReadHeaderTimeout: 5 * time.Second,
-		WriteTimeout:      30 * time.Second,
+		WriteTimeout:      30 * time.Second, // a live stream sets its own, batch by batch
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    64 << 10,
 		ErrorLog:          log.New(errOut, "hub: web: ", 0),

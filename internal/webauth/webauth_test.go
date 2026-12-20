@@ -237,6 +237,34 @@ func TestSessions(t *testing.T) {
 	}
 }
 
+func TestOpenSession(t *testing.T) {
+	a, c := newAuth()
+	one, two := login(t, a), login(t, a)
+	if _, ok := a.Open("never there"); ok {
+		t.Error("a made-up session is open")
+	}
+	first, ok1 := a.Open(one)
+	second, ok2 := a.Open(two)
+	if !ok1 || !ok2 {
+		t.Fatal("a new session is not open")
+	}
+	a.Logout(one)
+	if first.Err() == nil || second.Err() != nil {
+		t.Errorf("after logging one out: %v and %v", first.Err(), second.Err())
+	}
+	if _, ok := a.Open(one); ok {
+		t.Error("open after logging out")
+	}
+	c.add(SessionLife)
+	if _, ok := a.Open(two); ok {
+		t.Error("open after 30 days")
+	}
+	login(t, a) // clears away what is over
+	if second.Err() == nil {
+		t.Error("the context of a session that is gone never ends")
+	}
+}
+
 func TestSlowingDown(t *testing.T) {
 	a, c := newAuth()
 	open := login(t, a)
