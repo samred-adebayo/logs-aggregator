@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1869,19 +1870,24 @@ func TestAfter(t *testing.T) {
 	for _, tc := range []struct {
 		host        string
 		after, upTo int64
-		n           int
+		n, size     int
 		want        string
+		reached     int64
 	}{
-		{"", 0, 5, 10, "[1 2 4 5]"},
-		{"a", 0, 5, 10, "[1 4 5]"},
-		{"", 1, 4, 10, "[2 4]"},
-		{"", 0, 5, 2, "[1 2]"},
-		{"", 5, 5, 10, "[]"},
-		{"none", 0, 5, 10, "[]"},
+		{"", 0, 5, 10, 100, "[1 2 4 5]", 5},
+		{"a", 0, 5, 10, 100, "[1 4 5]", 5},
+		{"", 1, 4, 10, 100, "[2 4]", 4},
+		{"", 0, 5, 2, 100, "[1 2]", 2},
+		{"", 5, 5, 10, 100, "[]", 5},
+		{"none", 0, 5, 10, 100, "[]", 5},
+		// Each text is one byte long. The line that reaches the size is the last.
+		{"", 0, 5, 10, 3, "[1 2 4]", 4},
+		{"", 0, 5, 10, 1, "[1]", 1},
+		{"", 2, 4, 10, 1, "[4]", 4},
 	} {
-		got, err := s.After(bg, tc.host, "web", tc.after, tc.upTo, tc.n)
-		if err != nil || fmt.Sprint(texts(got)) != tc.want {
-			t.Errorf("%+v: %v, %v", tc, texts(got), err)
+		got, reached, err := s.After(bg, tc.host, "web", tc.after, tc.upTo, tc.n, tc.size)
+		if err != nil || fmt.Sprint(texts(got)) != tc.want || reached != tc.reached {
+			t.Errorf("%+v: %v up to %d, %v", tc, texts(got), reached, err)
 		}
 		for _, l := range got {
 			if fmt.Sprint(l.ID) != l.Text {
@@ -1900,5 +1906,66 @@ func TestAfterPlan(t *testing.T) {
 	}
 	if plan != "SEARCH lines USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)" {
 		t.Errorf("plan = %s", plan)
+	}
+}
+
+// Pages of long lines end early, in both orders, and paging on still gives every
+// line once and in order: for one host, for two that are merged, and when many
+// lines share a time.
+func TestLongLinesPages(t *testing.T) {
+	const size = PageBytes/3 + 1 // three to a page
+	s, _ := openTemp(t)
+	var want []string
+	for i := range 14 {
+		// Host b has short lines between the long ones of a, and the last six lines
+		// share one time.
+		host, text := "a", fmt.Sprintf("%02d", i)
+		want = append(want, text)
+		if i%3 == 1 {
+			host = "b"
+		} else {
+			text += strings.Repeat("x", size)
+		}
+		add(t, s, ln(host, "web", t0.Add(time.Duration(min(i, 8))), text))
+	}
+	type read func(context.Context, string, string, time.Time, time.Time, Cursor, int) ([]logline.Line, Cursor, error)
+	for name, read := range map[string]read{"oldest first": s.Between, "newest first": s.BetweenNewest} {
+		for _, host := range []string{"", "a"} {
+			var got []string
+			var at Cursor
+			pages := 0
+			for more := true; more; pages++ {
+				ls, next, err := read(bg, host, "web", time.Time{}, time.Time{}, at, 10)
+				if err != nil {
+					t.Fatal(err)
+				}
+				long := 0
+				for _, l := range ls {
+					got = append(got, l.Text[:2])
+					if len(l.Text) > 2 {
+						long++
+					}
+				}
+				if long > 3 {
+					t.Errorf("%s, host %q: %d long lines in one page", name, host, long)
+				}
+				at, more = next, Full(ls, 10)
+			}
+			var all []string
+			for i, text := range want {
+				if host == "" || i%3 != 1 {
+					all = append(all, text)
+				}
+			}
+			if name == "newest first" {
+				slices.Reverse(all)
+			}
+			if !slices.Equal(got, all) {
+				t.Errorf("%s, host %q: %v, want %v", name, host, got, all)
+			}
+			if pages < 3 {
+				t.Errorf("%s, host %q: %d pages", name, host, pages)
+			}
+		}
 	}
 }

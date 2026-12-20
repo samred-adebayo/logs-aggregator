@@ -343,6 +343,35 @@ func TestLinesNewestPages(t *testing.T) {
 	}
 }
 
+// Lines so long that a page ends before its limit: next still leads to the rest.
+func TestLinesLong(t *testing.T) {
+	var ls []logline.Line
+	for i := range 10 {
+		ls = append(ls, mk("a", "web", time.Duration(i), fmt.Sprint(i)+strings.Repeat("x", 1<<20)))
+	}
+	h := handle(newStore(t, ls...), nil, &safeBuf{})
+	for order, want := range map[string]string{"oldest": "0123456789", "newest": "9876543210"} {
+		target := "/api/lines?container=web&limit=1000&order=" + order
+		got, next := "", ""
+		for range 10 {
+			r := getLines(t, h, target+next)
+			if len(r.Lines) > store.PageBytes>>20 {
+				t.Errorf("%s: %d MiB in one page", order, len(r.Lines))
+			}
+			for _, l := range r.Lines {
+				got += l.Text[:1]
+			}
+			if r.Next == nil {
+				break
+			}
+			next = "&cursor=" + *r.Next
+		}
+		if got != want {
+			t.Errorf("%s: lines %s, want %s", order, got, want)
+		}
+	}
+}
+
 func TestLinesOrderDefault(t *testing.T) {
 	l := logline.Line{Time: base.Add(1), Host: "vps-1", Container: "web", Stream: logstream.Stderr, Text: "hi",
 		ContainerID: "abc", Image: "myapp:1.4", ComposeProject: "shop", ComposeService: "web"}
