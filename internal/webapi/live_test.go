@@ -446,6 +446,24 @@ func TestLiveLongLine(t *testing.T) {
 	}
 }
 
+// The same for a page of stored lines.
+func TestLinesLongLine(t *testing.T) {
+	text := strings.Repeat("x", 4_000_000)
+	write := func(rate int) *slowClient {
+		c := &slowClient{ResponseWriter: httptest.NewRecorder(), rate: rate, left: 30 * time.Second}
+		(&handler{}).reply(c, http.StatusOK, map[string]any{"lines": toJSON([]logline.Line{mk("a", "web", 0, text)})})
+		return c
+	}
+	c := write(50_000)
+	var got struct{ Lines []jsonLine }
+	if err := json.Unmarshal([]byte(c.got.String()), &got); err != nil || len(got.Lines) != 1 || got.Lines[0].Text != text {
+		t.Errorf("cut after %v and %d bytes: %v", c.spent, c.got.Len(), err)
+	}
+	if c := write(100); c.got.Len() > 0 || c.spent > 31*time.Second {
+		t.Errorf("a browser that stopped reading: %d bytes, %v", c.got.Len(), c.spent)
+	}
+}
+
 func TestLiveEndsWithLogin(t *testing.T) {
 	setup := func(t *testing.T) (*handler, *clock, *httptest.Server, string) {
 		h, c := locked(t)

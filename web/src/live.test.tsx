@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, test, vi } from "vite-plus/test";
 import type { Line } from "./api";
 import { addLines, KEEP } from "./live";
 import {
+  eventBytes,
   hub,
   layOut,
   line,
@@ -409,6 +410,42 @@ describe("a lost connection", () => {
     await vi.waitFor(() => expect(hub.streams).toHaveLength(2));
   });
 
+  test("is not seen in a long line that takes its time", async () => {
+    const stream = await live();
+    // 4 MB at 50 kB/s. The letters of two bytes are cut in the middle, too.
+    const text = `${"é".repeat(1_999_999)}!!!`;
+    const bytes = eventBytes("lines", { position: "run.2", lines: [line(text)] });
+    for (let at = 0; at < bytes.length; at += 50_001) {
+      expect(texts()).toHaveLength(2);
+      stream.send(bytes.subarray(at, at + 50_001));
+      await pass(1000);
+    }
+    await drawn();
+    expect(texts().at(-1) === text).toBe(true);
+    expect(hub.streams).toHaveLength(1);
+    // The next event is whole again.
+    stream.lines("run.3", line("c"));
+    await drawn();
+    expect(texts().at(-1)).toBe("c");
+  });
+
+  test("is noticed when a long line stops halfway, and the line comes again", async () => {
+    const stream = await live();
+    const long = line("x".repeat(1000));
+    const bytes = eventBytes("lines", { position: "run.2", lines: [long] });
+    stream.send(bytes.subarray(0, 500));
+    await pass(39_000);
+    expect(stream.closed).toBe(false);
+    await pass(2000);
+    expect(stream.closed).toBe(true);
+    const second = await hub.stream(1);
+    expect(after(1)).toBe("run.1");
+    second.ready();
+    second.lines("run.2", long);
+    await drawn();
+    expect(texts()).toEqual(["a", "b", long.text]);
+  });
+
   test("a stream that is cut at once again and again is not asked for without a pause", async () => {
     const stream = await live();
     stream.fail();
@@ -482,6 +519,7 @@ describe("when the hub can't say what was missed", () => {
   test("a reader who pauses while they load keeps their lines too", async () => {
     const stream = await live();
     stream.say("reset", { position: "new.3", reason: "restart" });
+    await hub.request("/api/lines", 1);
     fireEvent.click(row("a"));
     await hub.lines(1, [line("z")], null, "new.4");
     await vi.waitFor(() => expect(newLines()).toBeTruthy());
