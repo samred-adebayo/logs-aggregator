@@ -113,6 +113,24 @@ describe("no answer from the hub", () => {
     expect(banner()).toBeNull();
   });
 
+  test("a proxy that says the hub is down is treated the same", async () => {
+    await withLines();
+    hub.proxy = 502;
+    await lose();
+    expect(bannerText()).toBe("Can't reach the hub. Trying again in 2 seconds.");
+    expect(texts()).toEqual(["loaded"]);
+    expect(screen.queryByRole("alert")).toBeNull();
+    await seconds(2);
+    expect(tries()).toBe(2);
+    expect(bannerText()).toContain("in 4 seconds.");
+    hub.up = true;
+    await seconds(4);
+    await hub.lines(1, [line("older")]);
+    await screen.findByText("older");
+    expect(texts()).toEqual(["older", "loaded"]);
+    expect(banner()).toBeNull();
+  });
+
   test("an error from the hub is an error, not a lost connection", async () => {
     await withLines();
     await lose();

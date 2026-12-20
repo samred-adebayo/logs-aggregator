@@ -19,6 +19,8 @@ class FakeHub {
 
   /** Whether it can be reached. A stopped hub refuses every request. */
   up = true;
+  /** The status a proxy in front of it answers with while it is down, if there is one. */
+  proxy: number | undefined;
   /** Whether it accepts requests and then never answers them. */
   silent = false;
 
@@ -38,6 +40,11 @@ class FakeHub {
     }
     if (!this.up) {
       this.refused.push(url);
+      if (this.proxy !== undefined) {
+        return Promise.resolve(
+          new Response("<html>Bad gateway</html>", { status: this.proxy }),
+        );
+      }
       return Promise.reject(new TypeError("Failed to fetch"));
     }
     if (this.silent) {

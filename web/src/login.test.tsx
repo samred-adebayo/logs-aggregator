@@ -137,6 +137,17 @@ describe("the login", () => {
     expect(screen.queryByText(/^Can't reach the hub/)).toBeNull();
   });
 
+  test("a proxy that says the hub is down reads as a hub that can't be reached", async () => {
+    open();
+    await vi.waitFor(() => expect(field()).toBeTruthy());
+    hub.up = false;
+    hub.proxy = 502;
+    type(PASSWORD);
+    expect(await screen.findByText(/^Can't reach the hub/)).toBeTruthy();
+    hub.up = true;
+    await logIn();
+  });
+
   test("a browser that drops the cookie is told why", async () => {
     open();
     await vi.waitFor(() => expect(field()).toBeTruthy());
