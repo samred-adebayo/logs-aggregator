@@ -139,10 +139,11 @@ describe("no answer from the hub", () => {
     expect([tries(), hub.count("/api/lines")]).toEqual([asked, 2]);
   });
 
-  test("covers the containers too, with one banner for both requests", async () => {
+  test("covers every request of a new page with one banner", async () => {
     hub.up = false;
     open(SHOP);
-    await vi.waitFor(() => expect(tries()).toBe(2));
+    // Is a login needed, the containers, and the lines.
+    await vi.waitFor(() => expect(tries()).toBe(3));
     await vi.waitFor(() => expect(banner()).toBeTruthy());
     expect(document.querySelectorAll("[data-slot=connection-banner]")).toHaveLength(1);
     hub.up = true;

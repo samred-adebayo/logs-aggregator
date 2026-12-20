@@ -514,7 +514,9 @@ func TestWebLoopback(t *testing.T) {
 	for _, web := range []string{":7071", "0.0.0.0:7071", "192.168.1.2:7071", ""} {
 		var out, errb safeBuf
 		db := tempDB(t)
-		code := run(context.Background(), []string{"-addr", "127.0.0.1:0", "-web", web, "-db", db}, &out, &errb)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second) // if it does start
+		code := run(ctx, []string{"-addr", "127.0.0.1:0", "-web", web, "-db", db}, &out, &errb)
+		cancel()
 		s := errb.String()
 		if code != 2 || strings.Count(s, "\n") != 1 || !strings.Contains(s, "login") {
 			t.Errorf("%q: code = %d, stderr = %q", web, code, s)
@@ -522,6 +524,37 @@ func TestWebLoopback(t *testing.T) {
 		if _, err := os.Stat(db); err == nil {
 			t.Errorf("%q: store file created", web)
 		}
+	}
+}
+
+func TestBadPasswordFile(t *testing.T) {
+	dir := t.TempDir()
+	open, damaged := filepath.Join(dir, "open"), filepath.Join(dir, "damaged")
+	savePassword(t, open)
+	if err := os.Chmod(open, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(damaged, []byte("pbkdf2-sha256$600000$x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{filepath.Join(dir, "missing"): "no such file", open: "chmod 600", damaged: "damaged"} {
+		var out, errb safeBuf
+		db := tempDB(t)
+		code := run(context.Background(), []string{"-addr", "127.0.0.1:0", "-web", "127.0.0.1:0", "-db", db, "-password-file", path}, &out, &errb)
+		s := errb.String()
+		if code != 1 || strings.Count(s, "\n") != 1 || !strings.Contains(s, want) || !strings.Contains(s, path) {
+			t.Errorf("%s: code = %d, stderr = %q", path, code, s)
+		}
+		if _, err := os.Stat(db); err == nil {
+			t.Errorf("%s: store file created", path)
+		}
+	}
+	// An unset variable must not mean "no login".
+	var out, errb safeBuf
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second) // if it does start
+	defer cancel()
+	if code := run(ctx, []string{"-addr", "127.0.0.1:0", "-web", "127.0.0.1:0", "-db", tempDB(t), "-password-file", ""}, &out, &errb); code != 2 {
+		t.Errorf("empty path: code = %d, stderr = %q", code, errb.String())
 	}
 }
 

@@ -35,7 +35,7 @@ func SaveCredential(path string, c Credential) error {
 	if err != nil {
 		return err
 	}
-	if err := writeFile0600(path, append(data, '\n')); err != nil {
+	if err := WriteFile0600(path, append(data, '\n')); err != nil {
 		return fmt.Errorf("key file %s: %w", path, err)
 	}
 	return nil

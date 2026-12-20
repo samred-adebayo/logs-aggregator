@@ -1,13 +1,16 @@
 import ChevronRightIcon from "lucide-solid/icons/chevron-right";
+import LogOutIcon from "lucide-solid/icons/log-out";
 import SearchIcon from "lucide-solid/icons/search";
 import { createMemo, createSignal, For, type JSX, onCleanup, Show } from "solid-js";
 
+import { Button } from "@/components/ui/button/button";
 import { Input } from "@/components/ui/input/input";
 import { cn } from "@/lib/utils";
 
 import { addressOf, sameContainer } from "../address";
 import type { Container } from "../api";
 import type { Range } from "../time";
+import { Logo } from "./logo";
 import { Failure } from "./message";
 
 const isApple = /Mac|iPhone|iPad/.test(navigator.userAgent);
@@ -33,10 +36,14 @@ interface SidebarProps {
   /** The chosen time range, which the entries' links keep. */
   range: Range;
   onChoose: (c: Container) => void;
+  /** Undefined when the hub has no password. */
+  onLogOut: (() => Promise<void>) | undefined;
   /** On a phone this is a screen of its own, with larger targets. */
   phone: boolean;
   /** The screen of the chosen container is shown instead. */
   hidden: boolean;
+  /** The login is in front of the page. */
+  locked: boolean;
   /** Shown below the page's name. */
   banner: JSX.Element;
 }
@@ -56,13 +63,36 @@ export function Sidebar(props: SidebarProps) {
   let find!: HTMLInputElement;
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.key.toLowerCase() !== "k" || !(event.metaKey || event.ctrlKey)) return;
-    if (props.hidden || isEmpty()) return;
+    if (props.hidden || props.locked || isEmpty()) return;
     event.preventDefault();
     find.focus();
     find.select();
   };
   window.addEventListener("keydown", onKeyDown);
   onCleanup(() => window.removeEventListener("keydown", onKeyDown));
+
+  const [leaving, setLeaving] = createSignal(false);
+  const [stayed, setStayed] = createSignal<string>();
+  const logOut = async () => {
+    setLeaving(true);
+    setStayed(undefined);
+    try {
+      await props.onLogOut!();
+    } catch (e) {
+      setStayed(`You are still logged in. ${(e as Error).message}`);
+    } finally {
+      setLeaving(false);
+    }
+  };
+  const notLoggedOut = () => (
+    <Show when={stayed()}>
+      {(message) => (
+        <div class={props.phone ? "flex-none px-4 pb-4" : "flex-none"}>
+          <Failure>{message()}</Failure>
+        </div>
+      )}
+    </Show>
+  );
 
   return (
     <div
@@ -77,28 +107,33 @@ export function Sidebar(props: SidebarProps) {
       <div
         class={cn(
           "flex flex-none items-center",
-          props.phone ? "min-h-17 gap-3 px-4 pt-1" : "min-h-8.5 gap-2.5",
+          props.phone ? "min-h-17 gap-3 pt-1 pr-2 pl-4" : "min-h-8.5 gap-2.5",
         )}
       >
-        <span
-          aria-hidden="true"
-          class="flex size-7 flex-col justify-center gap-0.75 rounded-[9px] bg-foreground px-1.75 *:h-0.5 *:bg-background"
-        >
-          <span class="w-3.5" />
-          <span class="w-2.25" />
-          <span class="w-3" />
-        </span>
+        <Logo />
         <span
           class={cn(
-            "font-heading font-medium",
+            "flex-1 font-heading font-medium",
             props.phone ? "text-[18px]" : "text-[15px]",
           )}
         >
           logs-aggregator
         </span>
+        <Show when={props.phone && props.onLogOut}>
+          <Button
+            variant="ghost"
+            aria-label="Log out"
+            disabled={leaving()}
+            onClick={() => void logOut()}
+            class="size-11 rounded-lg p-0 hover:bg-rule"
+          >
+            <LogOutIcon aria-hidden="true" class="size-4.5" />
+          </Button>
+        </Show>
       </div>
 
       {props.banner}
+      <Show when={props.phone}>{notLoggedOut()}</Show>
 
       <Show when={!isEmpty()}>
         <div
@@ -222,6 +257,19 @@ export function Sidebar(props: SidebarProps) {
           )}
         </For>
       </nav>
+
+      <Show when={!props.phone && props.onLogOut}>
+        {notLoggedOut()}
+        <Button
+          variant="ghost"
+          disabled={leaving()}
+          onClick={() => void logOut()}
+          class="h-9 flex-none justify-start gap-2 rounded-lg px-2.5 font-normal hover:bg-rule"
+        >
+          <LogOutIcon aria-hidden="true" />
+          Log out
+        </Button>
+      </Show>
     </div>
   );
 }

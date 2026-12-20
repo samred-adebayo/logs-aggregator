@@ -1,8 +1,9 @@
 // Command hub receives log lines from agents over gRPC and stores them, serves a web page to read them on a
-// second loopback address (-web), deletes lines older than -retention (30 days by default) and,
+// second address (-web; loopback only, unless -password-file puts a login in front of it), deletes lines older than -retention (30 days by default) and,
 // with -max-size, the lines stored first once the store is over that size, and
 // `hub query` reads them back. With -tls-file the link is encrypted and only enrolled agents may
 // send: `hub token` makes a one-time join token for a new agent and `hub revoke` shuts an agent out.
+// `hub password` sets the page's password.
 package main
 
 import (
@@ -26,6 +27,7 @@ import (
 	"github.com/samred-adebayo/logs-aggregator/internal/logline"
 	"github.com/samred-adebayo/logs-aggregator/internal/store"
 	"github.com/samred-adebayo/logs-aggregator/internal/webapi"
+	"github.com/samred-adebayo/logs-aggregator/internal/webauth"
 )
 
 const (
@@ -125,9 +127,9 @@ func main() {
 
 // config is what the hub's flags say.
 type config struct {
-	addr, web, db, tlsFile string
-	retention              time.Duration
-	maxSize                int64
+	addr, web, db, tlsFile, passwordFile string
+	retention                            time.Duration
+	maxSize                              int64
 }
 
 func parseFlags(args []string, stderr io.Writer) (config, error) {
@@ -135,15 +137,24 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 	fs := flag.NewFlagSet("hub", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "usage: hub [-addr address] [-web address] [-db path] [-retention age] [-max-size size] [-tls-file path]")
+		fmt.Fprintln(stderr, "usage: hub [-addr address] [-web address] [-db path] [-retention age] [-max-size size] [-tls-file path] [-password-file path]")
 		fmt.Fprintln(stderr, "usage: hub query -container name [-host name] [-since time] [-n count] [-db path]")
 		fmt.Fprintln(stderr, "usage: hub token -tls-file path [-db path]")
 		fmt.Fprintln(stderr, "usage: hub revoke [-db path] host")
+		fmt.Fprintln(stderr, "usage: hub password -password-file path")
 	}
 	fs.StringVar(&c.addr, "addr", defaultAddr, "address to listen on for agents; any address with -tls-file, otherwise loopback only")
-	fs.StringVar(&c.web, "web", defaultWeb, "loopback address of the web page")
+	fs.StringVar(&c.web, "web", defaultWeb, "address of the web page; any address with -password-file, otherwise loopback only")
 	fs.StringVar(&c.db, "db", defaultDB, "path of the SQLite store")
 	fs.StringVar(&c.tlsFile, "tls-file", "", "encrypt the link and accept only enrolled agents; the hub's certificate and key live in this file, which it creates if missing")
+	fs.Func("password-file", "ask for the password in this `path` before showing the page's data; make the file with `hub password`", func(path string) error {
+		// Such as from an unset variable. Going on would mean no login at all.
+		if path == "" {
+			return errors.New("the path is empty")
+		}
+		c.passwordFile = path
+		return nil
+	})
 	retentionStr := fmt.Sprintf("%dd", int(defaultRetention/(24*time.Hour)))
 	fs.StringVar(&retentionStr, "retention", retentionStr, "delete lines older than this: days such as 30d, a duration such as 36h, or 0 to keep every line")
 	maxSizeStr := "0"
@@ -230,6 +241,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "revoke" {
 		return runRevoke(ctx, args[1:], stderr)
 	}
+	if len(args) > 0 && args[0] == "password" {
+		return runPassword(args[1:], stderr, func(prompt string) (string, error) {
+			return askHidden(ctx, os.Stdin, stderr, prompt)
+		})
+	}
 	cfg, err := parseFlags(args, stderr)
 	if err != nil {
 		return 2
@@ -239,9 +255,18 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "hub: -addr %s is not a loopback address; pass -tls-file to encrypt the link first\n", addr)
 		return 2
 	}
-	if !hub.IsLoopback(web) {
-		fmt.Fprintf(stderr, "hub: -web %s is not a loopback address; the page has no login yet\n", web)
+	if cfg.passwordFile == "" && !hub.IsLoopback(web) {
+		fmt.Fprintf(stderr, "hub: -web %s is not a loopback address; pass -password-file to put a login in front of the page first\n", web)
 		return 2
+	}
+	var auth *webauth.Auth // nil: no login
+	if cfg.passwordFile != "" {
+		hash, err := webauth.Load(cfg.passwordFile)
+		if err != nil {
+			fmt.Fprintf(stderr, "hub: %v\n", err)
+			return 1
+		}
+		auth = webauth.New(hash, time.Now)
 	}
 	var cert tls.Certificate
 	if cfg.tlsFile != "" {
@@ -295,7 +320,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			finish(hub.Serve(sctx, lis, st, stderr))
 		}
 	}()
-	go func() { defer wg.Done(); finish(webapi.Serve(sctx, webLis, st, stderr)) }()
+	go func() { defer wg.Done(); finish(webapi.Serve(sctx, webLis, st, auth, stderr)) }()
 	if retention > 0 || maxSize > 0 {
 		// One goroutine does every clean-up, so two never overlap. It stops with
 		// the servers and is waited for before the store closes. A limit that is

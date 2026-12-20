@@ -41,6 +41,7 @@ describe("containers", () => {
   test("the keyboard shortcut goes to the search", async () => {
     open();
     await hub.containers(["vps-1", "web"]);
+    await screen.findByRole("link", { name: "web" });
     fireEvent.keyDown(document.body, { key: "k", metaKey: true });
     expect(document.activeElement).toBe(
       screen.getByRole("textbox", { name: "Find a container" }),

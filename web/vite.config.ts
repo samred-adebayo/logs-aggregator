@@ -63,7 +63,8 @@ export default defineConfig(({ mode }) => ({
   },
   server: {
     // `vp dev` serves the page; the data comes from a hub running beside it.
-    proxy: { "/api": "http://127.0.0.1:7071" },
+    // With the Host that the browser sent: the hub refuses a login whose Origin differs.
+    proxy: { "/api": { target: "http://127.0.0.1:7071", changeOrigin: false } },
   },
   test: {
     environment: "jsdom",

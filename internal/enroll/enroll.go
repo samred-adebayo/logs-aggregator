@@ -115,10 +115,10 @@ func fingerprintOf(der []byte) string {
 	return hex.EncodeToString(h[:])
 }
 
-// writeFile0600 writes data to a temporary file with mode 0600 in path's
+// WriteFile0600 writes data to a temporary file with mode 0600 in path's
 // folder, syncs it, and renames it to path, so a crash leaves the old file or
 // the new one.
-func writeFile0600(path string, data []byte) error {
+func WriteFile0600(path string, data []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
 	if err != nil {
 		return err

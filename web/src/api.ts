@@ -39,6 +39,18 @@ const TIME_LIMIT = 15_000;
 /** The hub gave no answer, so the same request may well succeed later. */
 export class NoAnswerError extends Error {}
 
+/** The hub wants a login first, or the one this browser had has ended. */
+export class LoggedOutError extends Error {}
+
+export class WrongPasswordError extends Error {}
+
+/** After too many wrong passwords the hub looks at none for a while. */
+export class TooManyTriesError extends Error {
+  constructor(readonly seconds: number) {
+    super("Too many wrong tries.");
+  }
+}
+
 /**
  * Makes one request and reads its answer with `read`. A request that takes too long got
  * no answer. One that `signal` cancelled is neither: it ends with the signal's reason.
@@ -47,6 +59,7 @@ async function ask<T>(
   path: string,
   read: (response: Response) => Promise<T>,
   signal?: AbortSignal,
+  init?: RequestInit,
 ): Promise<T> {
   const request = new AbortController();
   const cancel = () => request.abort(signal!.reason);
@@ -59,7 +72,7 @@ async function ask<T>(
   }, TIME_LIMIT);
   let answered = false;
   try {
-    const response = await fetch(path, { signal: request.signal });
+    const response = await fetch(path, { ...init, signal: request.signal });
     answered = true;
     return await read(response);
   } catch (cause) {
@@ -90,14 +103,70 @@ async function readJson<T>(response: Response): Promise<T> {
   }
 }
 
-/** Reads one API path. Every failure is an Error whose message can be shown. */
+/**
+ * Reads one API path. A LoggedOutError is for `connection.ts`; every other failure is an
+ * Error whose message can be shown.
+ */
 function get<T>(
   path: `/api/${string}`,
   query: Record<string, string>,
   signal?: AbortSignal,
 ): Promise<T> {
   const search = new URLSearchParams(query).toString();
-  return ask<T>(search ? `${path}?${search}` : path, readJson, signal);
+  return ask<T>(
+    search ? `${path}?${search}` : path,
+    (response) => {
+      if (response.status === 401) throw new LoggedOutError("Log in first.");
+      return readJson<T>(response);
+    },
+    signal,
+  );
+}
+
+export interface Session {
+  /** Whether the hub has a password. Without one there is no login at all. */
+  password: boolean;
+  logged_in: boolean;
+}
+
+/** Asks whether this browser is logged in. The hub answers this without a login. */
+export function getSession(signal?: AbortSignal): Promise<Session> {
+  return get<Session>("/api/session", {}, signal);
+}
+
+/**
+ * Logs this browser in. The hub answers with a cookie that no script can read, this one
+ * included; the browser sends it along by itself from then on.
+ */
+export async function logIn(password: string, signal?: AbortSignal): Promise<void> {
+  await ask(
+    "/api/login",
+    (response) => {
+      if (response.status === 401) throw new WrongPasswordError("Wrong password.");
+      if (response.status === 429) {
+        throw new TooManyTriesError(Number(response.headers.get("Retry-After")) || 1);
+      }
+      return readJson(response);
+    },
+    signal,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password }),
+    },
+  );
+  // Over plain HTTP from another machine the browser throws the cookie away, and the
+  // login would only come back, without a word.
+  if (!(await getSession(signal)).logged_in) {
+    throw new Error(
+      "The password is right, but the browser did not keep the login. Open this page over HTTPS.",
+    );
+  }
+}
+
+/** Ends this browser's login, in the hub too. */
+export async function logOut(signal?: AbortSignal): Promise<void> {
+  await ask("/api/logout", readJson, signal, { method: "POST" });
 }
 
 /** Lists every container that has stored lines. */
