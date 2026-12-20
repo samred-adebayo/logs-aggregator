@@ -7,27 +7,37 @@ import { App } from "./App";
 
 type Reply = { status?: number; body: unknown; headers?: Record<string, string> };
 
-/** One live stream. Like a browser's, it says nothing about why it failed. */
-export class FakeStream extends EventTarget {
+/** An event as the hub writes it. */
+export const eventBytes = (event: string, data: unknown) =>
+  new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+
+/** One live stream. It says nothing about why it failed. */
+export class FakeStream {
   closed = false;
-  url: URL;
-  constructor(url: string) {
-    super();
-    this.url = new URL(url, "http://hub");
-    hub.streams.push(this);
-    if (!hub.up) queueMicrotask(() => this.fail());
+  answer: Response;
+  private out!: ReadableStreamDefaultController<Uint8Array>;
+  constructor(
+    readonly url: URL,
+    signal: AbortSignal,
+  ) {
+    this.answer = new Response(
+      new ReadableStream({ start: (out) => void (this.out = out) }),
+    );
+    signal.addEventListener("abort", () => this.fail());
   }
-  close() {
-    this.closed = true;
+  /** Sends bytes as they are, such as a part of an event. */
+  send(bytes: Uint8Array) {
+    if (!this.closed) this.out.enqueue(bytes);
   }
   say(event: "ready" | "lines" | "beat" | "reset", data: unknown) {
-    if (this.closed) return;
-    this.dispatchEvent(new MessageEvent(event, { data: JSON.stringify(data) }));
+    this.send(eventBytes(event, data));
   }
   ready = () => this.say("ready", { position: this.url.searchParams.get("after") });
   lines = (position: string, ...lines: Line[]) => this.say("lines", { position, lines });
   fail() {
-    if (!this.closed) this.dispatchEvent(new Event("error"));
+    if (this.closed) return;
+    this.closed = true;
+    this.out.error(new TypeError("network error"));
   }
 }
 
@@ -58,6 +68,13 @@ class FakeHub {
 
   fetch = (input: string, init?: RequestInit) => {
     const url = new URL(input, "http://hub");
+    if (url.pathname === "/api/live") {
+      const stream = new FakeStream(url, init!.signal!);
+      this.streams.push(stream);
+      if (this.up) return Promise.resolve(stream.answer);
+      stream.fail();
+      return Promise.reject(new TypeError("Failed to fetch"));
+    }
     if (this.up && url.pathname === "/api/session") {
       this.sessions++;
       return Promise.resolve(
@@ -191,7 +208,6 @@ export const older = () => screen.queryByRole("button", { name: "Load older line
 beforeEach(() => {
   hub = new FakeHub();
   vi.stubGlobal("fetch", hub.fetch);
-  vi.stubGlobal("EventSource", FakeStream);
   // jsdom has no layout, so a test that needs sizes sets them by hand.
   const observers = new Set<() => void>();
   resized = () => observers.forEach((callback) => callback());

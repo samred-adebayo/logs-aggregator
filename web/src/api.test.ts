@@ -113,6 +113,17 @@ describe("api", () => {
         signal.addEventListener("abort", () => fail(signal.reason as Error));
       });
 
+    /** An answer that the test sends piece by piece, and ends with null. */
+    const slowly = () => {
+      let out: ReadableStreamDefaultController<Uint8Array>;
+      vi.stubGlobal("fetch", async (_: string, init: RequestInit) => {
+        init.signal!.addEventListener("abort", () => out.error(init.signal!.reason));
+        return new Response(new ReadableStream({ start: (c) => void (out = c) }));
+      });
+      return (piece: string | null) =>
+        piece === null ? out.close() : out.enqueue(new TextEncoder().encode(piece));
+    };
+
     test("counts as no answer after 15 seconds", async () => {
       vi.stubGlobal("fetch", (_: string, init: RequestInit) => silent(init.signal!));
       const ended = vi.fn<(error: unknown) => void>();
@@ -125,13 +136,30 @@ describe("api", () => {
     });
 
     test("also when it stops halfway through its answer", async () => {
-      vi.stubGlobal("fetch", async (_: string, init: RequestInit) => ({
-        ok: true,
-        json: () => silent(init.signal!),
-      }));
-      const request = expect(getContainers()).rejects.toBeInstanceOf(NoAnswerError);
-      await vi.advanceTimersByTimeAsync(15_000);
+      const sent = slowly();
+      const ended = vi.fn<(error: unknown) => void>();
+      const request = getContainers().catch(ended);
+      await vi.advanceTimersByTimeAsync(10_000);
+      sent('{"containers":');
+      await vi.advanceTimersByTimeAsync(14_999);
+      expect(ended).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
       await request;
+      expect(ended.mock.calls[0]![0]).toBeInstanceOf(NoAnswerError);
+    });
+
+    test("but a long answer may take its time while it keeps coming", async () => {
+      const sent = slowly();
+      const request = getNewestLines({ host: "", container: "web" }, LATEST, null);
+      const text = "x".repeat(4_000_000);
+      const body = JSON.stringify({ lines: [{ text }], next: null, position: "run.1" });
+      for (let i = 0; i < body.length; i += 50_000) {
+        sent(body.slice(i, i + 50_000));
+        await vi.advanceTimersByTimeAsync(1000);
+      }
+      sent(null);
+      expect((await request).lines[0]!.text === text).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
     });
 
     test("a cancelled request ends at once, and is not a missing answer", async () => {

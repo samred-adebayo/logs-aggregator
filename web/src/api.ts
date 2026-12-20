@@ -37,7 +37,10 @@ export interface Page {
 
 const PAGE_SIZE = 500;
 
-/** How long a request may take, from asking to the last byte of the answer. */
+/**
+ * How long the hub may say nothing before the answer, or in the middle of it. The whole
+ * answer may take longer: a page of very long lines does on a slow connection.
+ */
 const TIME_LIMIT = 15_000;
 
 /**
@@ -59,8 +62,9 @@ export class TooManyTriesError extends Error {
 }
 
 /**
- * Makes one request and reads its answer with `read`. A request that takes too long got
- * no answer. One that `signal` cancelled is neither: it ends with the signal's reason.
+ * Makes one request and reads its answer with `read`. A request that hears nothing for
+ * too long got no answer. One that `signal` cancelled is neither: it ends with the
+ * signal's reason.
  */
 async function ask<T>(
   path: string,
@@ -73,24 +77,42 @@ async function ask<T>(
   if (signal?.aborted) cancel();
   signal?.addEventListener("abort", cancel);
   let late = false;
-  const limit = setTimeout(() => {
-    late = true;
-    request.abort();
-  }, TIME_LIMIT);
+  let limit: ReturnType<typeof setTimeout>;
+  const wait = () => {
+    clearTimeout(limit);
+    limit = setTimeout(() => {
+      late = true;
+      request.abort();
+    }, TIME_LIMIT);
+  };
+  wait();
   let answered = false;
   try {
     const response = await fetch(path, { ...init, signal: request.signal });
     answered = true;
-    return await read(response);
+    wait();
+    return await read(watched(response, wait));
   } catch (cause) {
     if (signal?.aborted) throw signal.reason;
     if (late) throw new NoAnswerError("The hub took too long to answer.", { cause });
     if (!answered) throw new NoAnswerError("The hub could not be reached.", { cause });
     throw cause;
   } finally {
-    clearTimeout(limit);
+    clearTimeout(limit!);
     signal?.removeEventListener("abort", cancel);
   }
+}
+
+/** The same answer, which calls `onPiece` for every piece of it that arrives. */
+function watched(response: Response, onPiece: () => void): Response {
+  if (!response.body) return response;
+  const pieces = new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
+    transform(piece, out) {
+      onPiece();
+      out.enqueue(piece);
+    },
+  });
+  return new Response(response.body.pipeThrough(pieces), response);
 }
 
 /**
@@ -237,11 +259,16 @@ export type News =
   /** The hub can't say what the page missed, so it has to load its lines again. */
   | { kind: "reset"; reason: "restart" | "missed"; position: string };
 
-/** The hub says something every 15 seconds. After this long, the connection is dead. */
+/**
+ * The hub says something every 15 seconds. When not one byte came for this long, the
+ * connection is dead.
+ */
 const SILENCE = 40_000;
 
 /**
- * Opens the stream of a container's new lines, after those up to `after`. It is there
+ * Opens the stream of a container's new lines, after those up to `after`. It reads the
+ * stream itself, because `EventSource` tells of an event only once all of it is there: a
+ * long line on a slow connection would look like a dead one. The stream is there
  * once the hub has really answered; `cut` then says when it ended, for whatever reason.
  * Without an answer it fails like any other request.
  */
@@ -257,42 +284,67 @@ export async function openLive(
     container: of.container,
     after,
   });
-  const source = new EventSource(`/api/live?${query.toString()}`);
+  const request = new AbortController();
   let heard = Date.now();
   let limit = TIME_LIMIT;
-  // It would try again by itself, at its own pace and without a word about why.
-  const cut = new Promise<void>((done) => {
-    const close = () => {
-      source.close();
-      clearInterval(watch);
-      signal.removeEventListener("abort", close);
-      done();
-    };
+  let isReady: (yes: boolean) => void;
+  const ready = new Promise<boolean>((done) => (isReady = done));
+
+  const tell = (name: string, data: string) => {
+    if (name === "ready") {
+      limit = SILENCE;
+      isReady(true);
+    } else if (name === "lines") {
+      hear({
+        kind: "lines",
+        ...(JSON.parse(data) as { lines: Line[]; position: string }),
+      });
+    } else if (name === "beat") {
+      hear({ kind: "lines", lines: [], ...(JSON.parse(data) as { position: string }) });
+    } else if (name === "reset") {
+      hear({
+        kind: "reset",
+        ...(JSON.parse(data) as { reason: "restart" | "missed"; position: string }),
+      });
+    }
+  };
+  const read = async () => {
+    const close = () => request.abort();
+    signal.addEventListener("abort", close);
     // By the time of day: a phone that was asleep must notice at once.
     const watch = setInterval(() => {
       if (Date.now() - heard >= limit) close();
     }, 1000);
-    source.addEventListener("error", close);
-    signal.addEventListener("abort", close);
-  });
-  const on = <T>(name: string, listen: (data: T) => void) =>
-    source.addEventListener(name, (event: MessageEvent<string>) => {
-      heard = Date.now();
-      listen(JSON.parse(event.data) as T);
-    });
-  const ready = new Promise<boolean>((yes) => {
-    on("ready", () => {
-      limit = SILENCE;
-      yes(true);
-    });
-  });
-  on<{ lines: Line[]; position: string }>("lines", (data) =>
-    hear({ kind: "lines", ...data }),
-  );
-  on<{ position: string }>("beat", (data) => hear({ kind: "lines", lines: [], ...data }));
-  on<{ reason: "restart" | "missed"; position: string }>("reset", (data) =>
-    hear({ kind: "reset", ...data }),
-  );
+    try {
+      const response = await fetch(`/api/live?${query.toString()}`, {
+        headers: { Accept: "text/event-stream" },
+        signal: request.signal,
+      }).catch(() => null);
+      if (!response?.ok || !response.body) return;
+      const body = response.body.getReader();
+      const take = eventReader((name, data) => {
+        if (request.signal.aborted) return;
+        try {
+          tell(name, data);
+        } catch (error) {
+          // A mistake in the page must not end the stream, or the line comes for ever.
+          reportError(error);
+        }
+      });
+      for (;;) {
+        const piece = await body.read().catch(() => null);
+        if (!piece || piece.done || request.signal.aborted) return;
+        // Any byte will do: one long line can take minutes to arrive.
+        heard = Date.now();
+        take(piece.value);
+      }
+    } finally {
+      close();
+      clearInterval(watch);
+      signal.removeEventListener("abort", close);
+    }
+  };
+  const cut = read();
 
   if (!(await Promise.race([ready, cut.then(() => false)]))) {
     signal.throwIfAborted();
@@ -301,7 +353,32 @@ export async function openLive(
   return { cut };
 }
 
-/** Why a stream failed. The browser does not tell, so this asks the hub. */
+/**
+ * Puts the hub's events together from the pieces they arrive in, and tells each one once
+ * it is complete. It knows only what the hub sends: a name, then one line of data.
+ */
+function eventReader(tell: (name: string, data: string) => void) {
+  const decoder = new TextDecoder();
+  let rest = "";
+  let name = "";
+  let data = "";
+  return (piece: Uint8Array) => {
+    // Only the new piece is searched, so a long line is not searched again and again.
+    const lines = decoder.decode(piece, { stream: true }).split("\n");
+    lines[0] = rest + lines[0]!;
+    rest = lines.pop()!;
+    for (const line of lines) {
+      if (line.startsWith("event: ")) name = line.slice(7);
+      else if (line.startsWith("data: ")) data = line.slice(6);
+      else if (line === "") {
+        tell(name, data);
+        name = data = "";
+      }
+    }
+  };
+}
+
+/** Why a stream failed. One that breaks does not tell, so this asks the hub. */
 export async function whyCut(signal: AbortSignal): Promise<Error> {
   let session: Session;
   try {
