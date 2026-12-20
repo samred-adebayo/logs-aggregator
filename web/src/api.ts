@@ -1,4 +1,4 @@
-import type { Range } from "./time";
+import { LAST_MINUTE, type Range } from "./time";
 
 // The only file that talks to the hub: a lint rule refuses `fetch` elsewhere.
 // The replies are described in docs/ARCHITECTURE.md, under `internal/webapi`.
@@ -33,6 +33,9 @@ export interface Page {
 
 const PAGE_SIZE = 500;
 
+/** The hub gave no answer, so the same request may well succeed later. */
+export class NoAnswerError extends Error {}
+
 /** Reads one API path. Every failure is an Error whose message can be shown. */
 async function get<T>(
   path: `/api/${string}`,
@@ -44,7 +47,7 @@ async function get<T>(
   try {
     response = await fetch(search ? `${path}?${search}` : path, { signal });
   } catch (cause) {
-    throw new Error("The hub could not be reached.", { cause });
+    throw new NoAnswerError("The hub could not be reached.", { cause });
   }
   if (!response.ok) {
     const body = (await response.json().catch(() => null)) as { error?: string } | null;
@@ -53,6 +56,10 @@ async function get<T>(
   try {
     return (await response.json()) as T;
   } catch (cause) {
+    // Anything but a syntax error means that the connection broke halfway.
+    if (!(cause instanceof SyntaxError)) {
+      throw new NoAnswerError("The hub's answer broke off.", { cause });
+    }
     throw new Error("The hub's answer could not be read.", { cause });
   }
 }
@@ -82,7 +89,10 @@ export function getNewestLines(
       ...(range.start === undefined
         ? {}
         : { start: new Date(range.start).toISOString() }),
-      ...(range.end === undefined ? {} : { end: new Date(range.end).toISOString() }),
+      // The hub takes years of four digits. No line is later than the last of them.
+      ...(range.end === undefined || range.end > LAST_MINUTE
+        ? {}
+        : { end: new Date(range.end).toISOString() }),
       order: "newest",
       limit: String(PAGE_SIZE),
       ...(cursor === null ? {} : { cursor }),

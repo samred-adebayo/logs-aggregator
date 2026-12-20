@@ -193,6 +193,42 @@ describe("keyboard", () => {
   });
 });
 
+test("the widest panel leaves the list room for the range choices", async () => {
+  // The room for both in a window of 1100 px.
+  const whole = 830;
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(
+    () => new DOMRect(0, 0, whole, 980),
+  );
+  await show("a");
+  fireEvent.click(row("a"));
+  const divider = screen.getByRole("separator");
+  divider.focus();
+  for (let i = 0; i < 60; i++) press("ArrowLeft", divider);
+  const width = () => {
+    const grow = (id: string) =>
+      Number(document.querySelector<HTMLElement>(`[data-id=${id}]`)!.style.flexGrow);
+    return (grow("lines") / (grow("lines") + grow("details"))) * whole;
+  };
+  await vi.waitFor(() => expect(width()).toBeLessThan(450));
+  expect(width()).toBeGreaterThan(439);
+});
+
+test("the focus returns to the line however the panel is closed", async () => {
+  await show("a", "b");
+  const time = row("a").querySelector("button")!;
+  for (const close of [
+    () => fireEvent.click(button("Close line details")),
+    () => press("Escape"),
+    () => fireEvent.click(row("a")),
+  ]) {
+    fireEvent.click(row("a"));
+    button("Copy line").focus();
+    close();
+    expect(panel()).toBeNull();
+    expect(document.activeElement).toBe(time);
+  }
+});
+
 describe("JSON", () => {
   const items = () =>
     within(tree()!)
@@ -289,6 +325,25 @@ describe("Copy line", () => {
     fireEvent.click(button("Copy line"));
     expect(copied.mock.calls).toEqual([[text]]);
     expect(await inPanel().findByRole("button", { name: "Copied" })).toBeTruthy();
+  });
+
+  test("keeps the spaces at the ends of the line", async () => {
+    const text = "  \tindented, with a tail \t ";
+    await show(text);
+    fireEvent.click(row(text));
+    fireEvent.click(button("Copy line"));
+    expect(copied.mock.calls).toEqual([[text]]);
+  });
+
+  test.each([
+    ['{"b":-0,"1":2}', "-0 is shown as 0, and keys that are whole numbers come first"],
+    ['{"b":1,"1":2}', "keys that are whole numbers come first"],
+  ])("the note above the tree of %s", async (text, note) => {
+    await show(text);
+    fireEvent.click(row(text));
+    expect(inPanel().getByText(/^The tree differs/).textContent).toBe(
+      `The tree differs from the line: ${note}. Raw shows the line as it is.`,
+    );
   });
 
   test("says so when the browser refuses", async () => {

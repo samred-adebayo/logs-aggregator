@@ -57,6 +57,9 @@
   --segments-dark: #e6e9f0;
   --segment: #4a5165;
   --grip: #a9b1c1;
+  --lost: #fff3e0;
+  --lost-border: #f3d9b1;
+  --lost-foreground: #6b3a00;
 
   /* The JSON tree. Text is blue and not red, so it doesn't look like an error. */
   --json-tree-string: #1f4fd1;
@@ -100,6 +103,9 @@
   --color-segments-dark: var(--segments-dark);
   --color-segment: var(--segment);
   --color-grip: var(--grip);
+  --color-lost: var(--lost);
+  --color-lost-border: var(--lost-border);
+  --color-lost-foreground: var(--lost-foreground);
 
   --font-sans: "OpenMono", ui-monospace, monospace;
   --font-mono: "OpenMono", ui-monospace, monospace;
@@ -118,6 +124,12 @@
 @custom-variant data-selected (&:where([data-selected="true"], [data-selected]:not([data-selected="false"])));
 @custom-variant data-disabled (&:where([data-disabled="true"], [data-disabled]:not([data-disabled="false"])));
 @custom-variant data-active (&:where([data-state="active"], [data-active]:not([data-active="false"])));
+
+/* The library's drawer blurs the page behind it. The design only shades it. This is
+   outside the layers, so it wins over the component's own classes. */
+[data-slot="drawer-overlay"] {
+  backdrop-filter: none;
+}
 
 @layer base {
   * {

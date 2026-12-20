@@ -80,7 +80,7 @@ Each phase becomes one or more issues. The factory builds each from a plan I app
 - ADR: storage. Labels are settled in [ADR 0018](adr/0018-identify-lines-by-host-and-container-name.md).
 
 **Phase 5: web UI.** A page that lists and filters stored logs.
-- Built so far: the container list and the chosen container's newest lines. Still to come: time ranges, the details of a line, and the phone layout.
+- Built: the container list, a container's lines for a time range, the details of a line, the phone layout, and messages for no lines and for a hub that can't be reached. The page opens on a real phone once it has a login (Phase 8).
 - Learn: Solid signals and components, Vite, Go's `embed`, Content-Security-Policy.
 - ADR: the page's framework and how it ships, settled in [ADR 0031](adr/0031-embed-solid-page-in-hub.md).
 

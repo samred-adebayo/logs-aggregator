@@ -8,6 +8,8 @@ describe("readJson", () => {
       value: JSON.parse(text),
       roundsNumber: false,
       repeatsKey: false,
+      movesKey: false,
+      dropsSign: false,
     });
   });
 
@@ -37,6 +39,38 @@ describe("readJson", () => {
     ['["a","a"]', false],
   ])("%s repeats a key: %s", (text, repeats) => {
     expect(readJson(text)!.repeatsKey).toBe(repeats);
+  });
+});
+
+describe("what else a tree changes", () => {
+  test.each([
+    ['{"b":1,"2":2}', true],
+    ['{"2":1,"1":2}', true],
+    ['{"a":{"x":1,"0":2}}', true],
+    ['[{"x":1},{"0":2}]', false],
+    ['{"1":1,"2":2,"b":3}', false],
+    // Not the way JavaScript writes a whole number, or too large: a key like any other.
+    ['{"b":1,"01":2,"1.5":3,"-1":4,"4294967295":5}', false],
+    ['{"b":1,"4294967294":2}', true],
+    // A repeated key stays where it came first.
+    ['{"1":1,"b":2,"1":3}', false],
+  ])("%s moves a key: %s", (text, moves) => {
+    expect(readJson(text)!.movesKey).toBe(moves);
+    // That is what this browser does too.
+    const keys = [...text.matchAll(/"([^"]*)":/g)].map((m) => m[1]!);
+    const objects = JSON.stringify(JSON.parse(text));
+    const now = [...objects.matchAll(/"([^"]*)":/g)].map((m) => m[1]!);
+    expect(now.join() !== [...new Set(keys)].join()).toBe(moves);
+  });
+
+  test.each([
+    ["[-0]", true],
+    ["[-0.0]", true],
+    ["[-0e5]", true],
+    ["[0, -0.5, -10]", false],
+    ['["-0"]', false],
+  ])("%s drops a sign: %s", (text, drops) => {
+    expect(readJson(text)!.dropsSign).toBe(drops);
   });
 });
 

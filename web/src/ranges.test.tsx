@@ -83,9 +83,7 @@ describe("ranges", () => {
     expect(screen.getByText("Loading lines…")).toBeTruthy();
     there();
     await hub.lines(1, []);
-    expect(
-      await screen.findByText(/no lines from this container in this time/),
-    ).toBeTruthy();
+    expect(await screen.findByText("No lines in this range")).toBeTruthy();
     there();
     await choose("1 hour");
     (await hub.request("/api/lines", 2)).reply({ status: 500, body: { error: "oh no" } });
@@ -153,6 +151,50 @@ describe("custom", () => {
     expect(hub.count("/api/lines")).toBe(2);
     expect(location.search).toBe(before);
     expect(texts()).toEqual(["a"]);
+  });
+});
+
+describe("custom, at the edges", () => {
+  const set = (name: string, value: string) => {
+    fireEvent.input(field(name), { target: { value } });
+    fireEvent.blur(field(name));
+  };
+
+  test("a field left alone keeps its time in the hour that comes twice", async () => {
+    // Kolkata never changes its clocks, so this borrows how Berlin reads the hour: the
+    // second 02:30, at 01:30 UTC, looks the same as the first, at 00:30 UTC.
+    const RealDate = Date;
+    open(`${SHOP}&range=custom&from=2026-10-25T01:30Z&to=2026-10-25T04:00Z`);
+    await hub.request("/api/lines");
+    const second = Date.parse("2026-10-25T01:30Z");
+    const shown = field("From").value;
+    vi.stubGlobal(
+      "Date",
+      class extends RealDate {
+        constructor(...args: [number | string] | []) {
+          if (args[0] === shown) super(second - 3_600_000);
+          else if (args.length) super(args[0]!);
+          else super();
+        }
+      },
+    );
+    set("to", "2026-10-25T12:00");
+    expect(bounds((await hub.request("/api/lines", 1)).url)).toEqual([
+      "2026-10-25T01:30:00.000Z",
+      "2026-10-25T06:31:00.000Z",
+    ]);
+  });
+
+  test("the last date that a field takes has no end", async () => {
+    open(`${SHOP}&range=custom&from=2026-12-17T01:00Z&to=2026-12-17T02:00Z`);
+    await hub.request("/api/lines");
+    set("to", "9999-12-31T23:59");
+    expect((await hub.request("/api/lines", 1)).url.searchParams.get("end")).toBe(
+      "9999-12-31T18:30:00.000Z",
+    );
+    open(`${SHOP}&range=custom&from=2026-12-17T01:00Z&to=9999-12-31T23:59Z`);
+    const { url } = await hub.request("/api/lines", 2);
+    expect(bounds(url)).toEqual(["2026-12-17T01:00:00.000Z", null]);
   });
 });
 

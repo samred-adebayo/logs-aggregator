@@ -16,6 +16,10 @@ export interface JsonLine {
   roundsNumber: boolean;
   /** An object in it has the same key twice. Only the last one is kept. */
   repeatsKey: boolean;
+  /** The browser puts keys that are whole numbers first, and that changes the order. */
+  movesKey: boolean;
+  /** It holds a -0, which the browser shows as 0. */
+  dropsSign: boolean;
 }
 
 /** Reads a line's text, or gives undefined when it is not one JSON object or array. */
@@ -35,25 +39,43 @@ const TOKENS = /"[^"\\]*(?:\\.[^"\\]*)*"(\s*:)?|[{}[\]]|-?\d[\d.eE+-]*/g;
 function whatParsingLoses(text: string) {
   let roundsNumber = false;
   let repeatsKey = false;
-  // The keys seen so far of every object or array that is open here.
-  const open: Set<string>[] = [];
+  let movesKey = false;
+  let dropsSign = false;
+  // Every object or array that is open here: its keys so far, and the latest place
+  // that one of them gets in the tree.
+  const open: { keys: Set<string>; latest: number }[] = [];
   for (const [token, colon] of text.matchAll(TOKENS)) {
-    if (token === "{" || token === "[") open.push(new Set());
+    if (token === "{" || token === "[") open.push({ keys: new Set(), latest: -1 });
     else if (token === "}" || token === "]") open.pop();
     else if (colon) {
       // "\u0061" and "a" are the same key.
       const key = JSON.parse(token.slice(0, -colon.length)) as string;
-      const keys = open.at(-1)!;
-      if (keys.has(key)) repeatsKey = true;
-      keys.add(key);
+      const object = open.at(-1)!;
+      if (object.keys.has(key)) repeatsKey = true;
+      else {
+        object.keys.add(key);
+        const place = placeOf(key);
+        if (place < object.latest) movesKey = true;
+        object.latest = Math.max(object.latest, place);
+      }
     } else if (!token.startsWith('"')) {
       const shown = String(Number(token));
-      if (shown !== token && plainNumber(shown) !== plainNumber(token)) {
+      if (/^-0(?:\.0+)?(?:[eE]|$)/.test(token)) dropsSign = true;
+      else if (shown !== token && plainNumber(shown) !== plainNumber(token)) {
         roundsNumber = true;
       }
     }
   }
-  return { roundsNumber, repeatsKey };
+  return { roundsNumber, repeatsKey, movesKey, dropsSign };
+}
+
+/**
+ * Where JavaScript puts a key: whole numbers up to 2^32 - 2 come first, by their value,
+ * and all other keys follow in the order of the text.
+ */
+function placeOf(key: string): number {
+  const index = /^(?:0|[1-9]\d{0,9})$/.test(key) ? Number(key) : Infinity;
+  return index < 2 ** 32 - 1 ? index : Infinity;
 }
 
 /** One way to write each number, so that 1.50, 15e-1 and 1.5 compare as equal. */

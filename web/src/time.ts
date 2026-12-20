@@ -94,8 +94,13 @@ export function toField(ms: number): string {
   return `${localDay(d)}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+/** The last minute, in UTC, of a year with four digits. */
+export const LAST_MINUTE = Date.UTC(9999, 11, 31, 23, 59);
+
 /** The time in such a field, or NaN when it is not filled in. */
-export const fromField = (value: string) => new Date(value).getTime();
+export const fromField = (value: string) =>
+  // West of Greenwich, the last hours that a field can hold are in the year 10000.
+  Math.min(new Date(value).getTime(), LAST_MINUTE);
 
 const toAddress = (ms: number) => new Date(ms).toISOString().slice(0, 16) + "Z";
 
