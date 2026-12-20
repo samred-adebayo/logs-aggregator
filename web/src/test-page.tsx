@@ -9,18 +9,28 @@ type Reply = { status?: number; body: unknown };
 
 /** A hub whose every answer the test gives by hand. */
 class FakeHub {
+  refused: URL[] = [];
   asked: { url: URL; signal: AbortSignal; reply: (r: Reply) => void }[] = [];
 
-  fetch = (input: string, init?: RequestInit) =>
+  /** Whether it can be reached. A stopped hub refuses every request. */
+  up = true;
+
+  fetch = (input: string, init?: RequestInit) => {
+    const url = new URL(input, "http://hub");
+    if (!this.up) {
+      this.refused.push(url);
+      return Promise.reject(new TypeError("Failed to fetch"));
+    }
     // It ignores the abort signal on purpose, so that a late answer does arrive.
-    new Promise<Response>((resolve) => {
+    return new Promise<Response>((resolve) => {
       this.asked.push({
-        url: new URL(input, "http://hub"),
+        url,
         signal: init!.signal!,
         reply: ({ status = 200, body }) =>
           resolve(new Response(JSON.stringify(body), { status })),
       });
     });
+  };
 
   /** The n-th request for a path, once it was made. */
   async request(path: string, n = 0) {
@@ -75,6 +85,8 @@ export let hub: FakeHub;
 export let resized: () => void;
 /** Makes the window wide enough for details beside the list, or not. */
 export let setWide: (wide: boolean) => void;
+/** Makes the window this wide, before or after the page is opened. */
+export let setWidth: (width: number) => void;
 export const open = (address = "/") => {
   history.replaceState(null, "", address);
   return render(() => <App />);
@@ -116,13 +128,24 @@ beforeEach(() => {
   ) {
     return sizeOf(this);
   });
-  // Nor has it media queries. The page asks for one: the width for two columns.
-  const query = Object.assign(new EventTarget(), { matches: true });
-  vi.stubGlobal("matchMedia", () => query);
-  setWide = (wide) => {
-    query.matches = wide;
-    query.dispatchEvent(new Event("change"));
+  // Nor has it media queries. The page only asks for a least width.
+  let width = 1440;
+  const queries: (EventTarget & { matches: boolean; least: number })[] = [];
+  vi.stubGlobal("matchMedia", (text: string) => {
+    const least = Number(/^\(min-width: (\d+)px\)$/.exec(text)![1]);
+    const query = Object.assign(new EventTarget(), { matches: width >= least, least });
+    queries.push(query);
+    return query;
+  });
+  setWidth = (to) => {
+    width = to;
+    for (const query of queries) {
+      if (query.matches === width >= query.least) continue;
+      query.matches = width >= query.least;
+      query.dispatchEvent(new Event("change"));
+    }
   };
+  setWide = (wide) => setWidth(wide ? 1440 : 1000);
 });
 afterEach(() => {
   cleanup();
@@ -132,7 +155,9 @@ afterEach(() => {
 });
 
 /** The rows of the list that hold a line, and one of them by its text. */
-export const rows = () => [...document.querySelectorAll("tr[data-line]")];
+export const rows = () => [
+  ...document.querySelectorAll<HTMLTableRowElement>("tr[data-line]"),
+];
 export const row = (text: string) => {
   const found = rows().find((r) => r.lastElementChild!.textContent === text);
   if (!found) throw new Error(`no line ${text}`);

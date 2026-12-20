@@ -28,6 +28,8 @@ export interface LineListHandle {
    * view, a line whose time is in view gets it instead, so the list does not move.
    */
   focus: (line: Line) => void;
+  /** The element that `focus` gives the focus to, for who moves it themselves. */
+  focusable: (line: Line) => HTMLElement;
   /** Whether the keyboard focus is in the list. */
   hasFocus: () => boolean;
 }
@@ -41,6 +43,8 @@ export function LineList(props: {
   /** Today's local day. */
   today: string;
   wrap: boolean;
+  /** Shorter times, a label on stderr lines only, and no header. */
+  phone: boolean;
   hasOlder: boolean;
   loading: boolean;
   error: string | undefined;
@@ -120,6 +124,12 @@ export function LineList(props: {
     if (!table.contains(document.activeElement)) setTabStop(lineToFocus());
   };
 
+  const focusable = (line: Line) => {
+    const seen = (!timeInView(rows.get(line)!) && lineToFocus()) || line;
+    setTabStop(seen);
+    return rows.get(seen)!.querySelector("button")!;
+  };
+
   /** Scrolls as little as needed to show a whole row, or its start if it is too tall. */
   const reveal = (row: HTMLTableRowElement) => {
     const above = topOf(row) - covered();
@@ -187,11 +197,8 @@ export function LineList(props: {
         lastTop = scroller.scrollTop;
         notePlace(line);
       },
-      focus(line) {
-        const seen = (!timeInView(rows.get(line)!) && lineToFocus()) || line;
-        setTabStop(seen);
-        rows.get(seen)!.querySelector("button")!.focus({ preventScroll: true });
-      },
+      focus: (line) => focusable(line).focus({ preventScroll: true }),
+      focusable,
       hasFocus: () => scroller.contains(document.activeElement),
     });
   });
@@ -226,6 +233,7 @@ export function LineList(props: {
     return other ? starts : new Set<Line>();
   });
   const startsDay = (line: Line) => days().has(line);
+  const columns = () => (props.phone ? 2 : 3);
 
   let pressed = { x: 0, y: 0 };
   const onClick = (line: Line, event: MouseEvent) => {
@@ -251,28 +259,42 @@ export function LineList(props: {
     >
       <table
         ref={table}
-        class="w-full min-w-140 table-fixed border-separate border-spacing-0 text-left [font-variant-ligatures:none]"
+        class={cn(
+          "w-full table-fixed border-separate border-spacing-0 text-left [font-variant-ligatures:none]",
+          props.phone ? "text-[12px]" : "min-w-140",
+        )}
       >
-        <thead>
-          <tr class="*:sticky *:top-0 *:z-2 *:border-b *:border-rule *:bg-table-head *:px-3 *:py-2 *:font-normal *:text-muted-foreground">
-            <th scope="col" class="w-35">
-              Time
-            </th>
-            <th scope="col" class="w-24">
-              Stream
-            </th>
-            <th scope="col">Line</th>
-          </tr>
-        </thead>
+        <Show
+          when={!props.phone}
+          fallback={
+            <colgroup>
+              <col class="w-20" />
+              <col />
+            </colgroup>
+          }
+        >
+          <thead>
+            <tr class="*:sticky *:top-0 *:z-2 *:border-b *:border-rule *:bg-table-head *:px-3 *:py-2 *:font-normal *:text-muted-foreground">
+              <th scope="col" class="w-35">
+                Time
+              </th>
+              <th scope="col" class="w-24">
+                Stream
+              </th>
+              <th scope="col">Line</th>
+            </tr>
+          </thead>
+        </Show>
         <Show when={props.hasOlder}>
           <tbody>
             <tr>
-              <td colspan="3" class="px-3 pt-3 pb-1 text-center">
+              <td colspan={columns()} class="px-3 pt-3 pb-1 text-center">
                 <Button
                   ref={older}
                   variant="outline"
                   loading={props.loading}
                   loadingText="Loading older lines"
+                  class={props.phone ? "h-11 px-4" : undefined}
                   onClick={() => props.onLoadOlder()}
                 >
                   Load older lines
@@ -288,7 +310,13 @@ export function LineList(props: {
             </tr>
           </tbody>
         </Show>
-        <tbody class="[&>tr:first-child>td]:pt-2 [&>tr:last-child>td]:pb-2">
+        <tbody
+          class={
+            props.phone
+              ? "[&>tr:first-child>td]:pt-2.5 [&>tr:last-child>td]:pb-3"
+              : "[&>tr:first-child>td]:pt-2 [&>tr:last-child>td]:pb-2"
+          }
+        >
           <For each={props.lines}>
             {(line) => (
               <>
@@ -297,8 +325,11 @@ export function LineList(props: {
                     {/* It sticks right below the header, whose height this is. */}
                     <th
                       scope="rowgroup"
-                      colspan="3"
-                      class="sticky top-[calc(1lh+1rem+1px)] z-1 border-b border-rule bg-background px-3 py-1.5 font-medium"
+                      colspan={columns()}
+                      class={cn(
+                        "sticky z-1 border-b border-rule bg-background px-3 py-1.5 font-medium",
+                        props.phone ? "top-0" : "top-[calc(1lh+1rem+1px)]",
+                      )}
                     >
                       {dayName(line.time)}
                     </th>
@@ -310,7 +341,8 @@ export function LineList(props: {
                     lineOf.set(row, line);
                   }}
                   line={line}
-                  wrap={props.wrap}
+                  wrap={props.wrap || props.phone}
+                  phone={props.phone}
                   chosen={isChosen(line)}
                   tabStop={isTabStop(line)}
                   onPress={(event) => (pressed = { x: event.clientX, y: event.clientY })}
@@ -329,6 +361,7 @@ function LineRow(props: {
   ref: (row: HTMLTableRowElement) => void;
   line: Line;
   wrap: boolean;
+  phone: boolean;
   chosen: boolean;
   tabStop: boolean;
   onPress: (event: MouseEvent) => void;
@@ -344,7 +377,8 @@ function LineRow(props: {
       onMouseDown={(event) => props.onPress(event)}
       onClick={(event) => props.onClick(event)}
       class={cn(
-        "cursor-pointer *:px-3 *:py-0.5 *:align-top",
+        "cursor-pointer *:align-top",
+        props.phone ? "h-7 *:py-1 *:first:pl-3 *:last:pr-3" : "*:px-3 *:py-0.5",
         props.chosen ? "*:bg-chosen" : "hover:*:bg-page",
       )}
     >
@@ -356,19 +390,21 @@ function LineRow(props: {
           title={props.line.time}
           class="cursor-pointer rounded-[3px] outline-none select-text hover:text-brand hover:underline focus-visible:ring-2 focus-visible:ring-ring"
         >
-          {clockTime(props.line.time)}
+          {clockTime(props.line.time).slice(0, props.phone ? 8 : undefined)}
         </button>
       </td>
-      <td>
-        <span
-          class={cn(
-            "-ml-1.25 rounded-[5px] px-1.25 py-px",
-            props.line.stream === "stderr" ? "bg-tag" : "text-muted-foreground",
-          )}
-        >
-          {props.line.stream}
-        </span>
-      </td>
+      <Show when={!props.phone}>
+        <td>
+          <span
+            class={cn(
+              "-ml-1.25 rounded-[5px] px-1.25 py-px",
+              props.line.stream === "stderr" ? "bg-tag" : "text-muted-foreground",
+            )}
+          >
+            {props.line.stream}
+          </span>
+        </td>
+      </Show>
       {/* Log text is untrusted. Solid writes it as text, never as HTML. */}
       <td
         class={
@@ -377,6 +413,9 @@ function LineRow(props: {
             : "overflow-hidden text-ellipsis whitespace-pre"
         }
       >
+        <Show when={props.phone && props.line.stream === "stderr"}>
+          <span class="mr-1.5 rounded-[4px] bg-tag px-1">stderr</span>
+        </Show>
         {props.line.text}
       </td>
     </tr>

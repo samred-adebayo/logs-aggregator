@@ -26,11 +26,20 @@ import {
 import { cn } from "@/lib/utils";
 
 import type { Line } from "../api";
-import { branchesTo, type JsonNode, jsonNodes, readJson } from "../json-line";
+import {
+  branchesTo,
+  type JsonLine,
+  type JsonNode,
+  jsonNodes,
+  readJson,
+} from "../json-line";
 import { localTime } from "../time";
-import { Failure } from "./message";
+import { Failure, pill } from "./message";
 
-/** Everything the hub knows about one line. It fills the box that it is put in. */
+/**
+ * Everything the hub knows about one line. It fills the box that it is put in, and on a
+ * phone it is as high as it needs to be, up to the height of that box.
+ */
 export function LineDetails(props: {
   line: Line;
   /** Show the host, for a container whose lines can come from several. */
@@ -39,6 +48,8 @@ export function LineDetails(props: {
   onPrevious?: () => void;
   onNext?: () => void;
   onClose: () => void;
+  /** In the sheet of a phone: larger targets, and no previous and next. */
+  phone?: boolean;
 }) {
   let body!: HTMLDivElement;
   const json = createMemo(() => readJson(props.line.text));
@@ -51,6 +62,20 @@ export function LineDetails(props: {
       { defer: true },
     ),
   );
+
+  /**
+   * A swipe down closes the sheet, but not one that began on text that was scrolled: a
+   * finger that scrolls back to the start easily goes on. `data-no-drag` is the sheet's
+   * own way to leave a touch alone.
+   */
+  const noteScrolled = (event: PointerEvent) => {
+    let scrolled = false;
+    for (let at = event.target as Element | null; at; at = at.parentElement) {
+      if (at.scrollTop > 0) scrolled = true;
+      if (at === body) break;
+    }
+    body.toggleAttribute("data-no-drag", scrolled);
+  };
 
   const fields = (): [name: string, value: string][] => {
     const line = props.line;
@@ -69,33 +94,62 @@ export function LineDetails(props: {
   };
 
   return (
-    <section aria-label="Line details" class="flex size-full flex-col bg-page">
-      <div class="flex flex-none items-center gap-2 border-b border-border px-4 py-3.5">
+    <section
+      aria-label="Line details"
+      class={cn("flex flex-col", props.phone ? "min-h-0" : "size-full bg-page")}
+    >
+      <div
+        class={cn(
+          "flex flex-none items-center gap-2",
+          props.phone ? "pt-1.5 pr-2 pb-2 pl-4" : "border-b border-border px-4 py-3.5",
+        )}
+      >
         <h2 class="flex-1 truncate font-heading text-base leading-normal font-medium">
           Line details
         </h2>
+        <Show when={!props.phone}>
+          <HeadButton
+            label="Previous line"
+            disabled={!props.onPrevious}
+            onClick={() => props.onPrevious?.()}
+          >
+            <ArrowUpIcon />
+          </HeadButton>
+          <HeadButton
+            label="Next line"
+            disabled={!props.onNext}
+            onClick={() => props.onNext?.()}
+          >
+            <ArrowDownIcon />
+          </HeadButton>
+        </Show>
         <HeadButton
-          label="Previous line"
-          disabled={!props.onPrevious}
-          onClick={() => props.onPrevious?.()}
+          label="Close line details"
+          onClick={() => props.onClose()}
+          class={
+            props.phone
+              ? "size-11 bg-transparent text-muted-foreground shadow-none [&_svg]:size-4.5!"
+              : undefined
+          }
         >
-          <ArrowUpIcon />
-        </HeadButton>
-        <HeadButton
-          label="Next line"
-          disabled={!props.onNext}
-          onClick={() => props.onNext?.()}
-        >
-          <ArrowDownIcon />
-        </HeadButton>
-        <HeadButton label="Close line details" onClick={() => props.onClose()}>
           <XIcon />
         </HeadButton>
       </div>
 
-      <div ref={body} class="flex min-h-0 flex-1 flex-col gap-4 overflow-auto p-4">
-        {/* Keyed: each line gets a tree of its own, open at the first two levels. */}
-        <Show when={json()} keyed fallback={<Text>{props.line.text}</Text>}>
+      <div
+        ref={body}
+        onPointerDown={noteScrolled}
+        class={cn(
+          "flex min-h-0 flex-1 flex-col gap-4 overflow-auto",
+          props.phone ? "overscroll-contain px-4 pb-4" : "p-4",
+        )}
+      >
+        {/* Keyed: each line gets a tree of its own, open at its first levels. */}
+        <Show
+          when={json()}
+          keyed
+          fallback={<Text phone={props.phone}>{props.line.text}</Text>}
+        >
           {(parsed) => (
             <div class="flex flex-col items-start gap-2">
               <SegmentGroup
@@ -108,26 +162,31 @@ export function LineDetails(props: {
                   {(name) => (
                     <SegmentGroupItem
                       value={name.toLowerCase()}
-                      class="h-7 rounded-[7px] px-3.5 font-normal text-segment data-[state=checked]:font-medium"
+                      class={cn(
+                        "rounded-[7px] px-3.5 font-normal text-segment data-[state=checked]:font-medium",
+                        props.phone ? "h-9.5 text-[14px]" : "h-7",
+                      )}
                     >
                       {name}
                     </SegmentGroupItem>
                   )}
                 </For>
               </SegmentGroup>
-              <Show when={view() === "tree"} fallback={<Text>{props.line.text}</Text>}>
-                <Show when={parsed.roundsNumber || parsed.repeatsKey}>
-                  <p class="text-muted-foreground">
-                    The tree differs from the line:{" "}
-                    {[
-                      parsed.roundsNumber && "a number is too long and is rounded",
-                      parsed.repeatsKey &&
-                        "a key is there more than once and only the last one is shown",
-                    ]
-                      .filter(Boolean)
-                      .join(", and ")}
-                    . Raw shows the line as it is.
-                  </p>
+              <Show
+                when={view() === "tree"}
+                fallback={
+                  <Text phone={props.phone} short>
+                    {props.line.text}
+                  </Text>
+                }
+              >
+                <Show when={differences(parsed)}>
+                  {(list) => (
+                    <p class="text-muted-foreground">
+                      The tree differs from the line: {list()}. Raw shows the line as it
+                      is.
+                    </p>
+                  )}
                 </Show>
                 <ErrorBoundary
                   fallback={
@@ -135,20 +194,24 @@ export function LineDetails(props: {
                       <p class="text-muted-foreground">
                         This line can't be drawn as a tree, so here is its text.
                       </p>
-                      <Text>{props.line.text}</Text>
+                      <Text phone={props.phone} short>
+                        {props.line.text}
+                      </Text>
                     </>
                   }
                 >
-                  <Tree value={parsed.value} />
+                  <Tree value={parsed.value} phone={props.phone} />
                 </ErrorBoundary>
               </Show>
             </div>
           )}
         </Show>
-        <dl class="flex flex-col gap-3">
+        <dl
+          class={props.phone ? "flex flex-wrap gap-x-8 gap-y-3" : "flex flex-col gap-3"}
+        >
           <For each={fields()}>
             {([name, value]) => (
-              <div>
+              <div class={props.phone && !SHORT.has(name) ? "w-full" : undefined}>
                 <dt class="text-muted-foreground">{name}</dt>
                 <dd class="wrap-anywhere">{value}</dd>
               </div>
@@ -157,14 +220,25 @@ export function LineDetails(props: {
         </dl>
       </div>
 
-      <CopyLine line={props.line} />
+      <CopyLine line={props.line} phone={props.phone} />
     </section>
   );
 }
 
-/** The design's button: white, with a soft shadow in place of a border. */
-const pill =
-  "rounded-lg border-0 bg-background text-foreground shadow-[0_3px_4.5px_-3px_rgba(27,31,46,.12),0_0_0_.75px_rgba(27,31,46,.18)] hover:bg-table-head";
+/** The fields that stand next to each other on a phone. */
+const SHORT = new Set(["Stream", "Host", "Compose service"]);
+
+/** How a tree of this line differs from the line, in words, or "" when it does not. */
+function differences(line: JsonLine): string {
+  const all = [
+    line.roundsNumber && "a number is too long and is rounded",
+    line.dropsSign && "-0 is shown as 0",
+    line.repeatsKey && "a key is there more than once and only the last one is shown",
+    line.movesKey && "keys that are whole numbers come first",
+  ].filter((text) => text !== false);
+  const last = all.pop() ?? "";
+  return all.length > 0 ? `${all.join(", ")}, and ${last}` : last;
+}
 
 function HeadButton(props: ButtonProps & { label: string }) {
   return (
@@ -175,7 +249,7 @@ function HeadButton(props: ButtonProps & { label: string }) {
       title={props.label}
       disabled={props.disabled}
       onClick={props.onClick}
-      class={cn(pill, "size-8.5")}
+      class={cn(pill, "size-8.5", props.class)}
     >
       {props.children}
     </Button>
@@ -183,14 +257,18 @@ function HeadButton(props: ButtonProps & { label: string }) {
 }
 
 const box = "w-full rounded-[10px] border border-border bg-background";
+/** On a phone a long tree or text scrolls in its own box, so the rest stays near. */
+const phoneBox = "bg-page";
+const shortBox = "max-h-85 overflow-auto";
 
 /** Log text is untrusted. Solid writes it as text, never as HTML. */
-function Text(props: { children: JSX.Element }) {
+function Text(props: { children: JSX.Element; phone?: boolean; short?: boolean }) {
   return (
     <div
       class={cn(
         box,
         "p-3 wrap-anywhere whitespace-pre-wrap [font-variant-ligatures:none]",
+        props.phone && cn(phoneBox, props.short && shortBox),
       )}
     >
       {props.children}
@@ -198,9 +276,9 @@ function Text(props: { children: JSX.Element }) {
   );
 }
 
-function Tree(props: { value: unknown }) {
+function Tree(props: { value: unknown; phone?: boolean }) {
   const root = createMemo(() => jsonNodes(props.value));
-  const open = createMemo(() => branchesTo(2, root()));
+  const open = createMemo(() => branchesTo(props.phone ? 1 : 2, root()));
   // Every branch that was open at some time. For each row it draws, the component goes
   // through all the rows it knows, so it gets to know a branch's rows when that opens:
   // a line with 20,000 objects took 10 seconds to open otherwise.
@@ -222,7 +300,13 @@ function Tree(props: { value: unknown }) {
     };
   });
   return (
-    <div class={cn(box, "px-0.5 py-2 [font-variant-ligatures:none]")}>
+    <div
+      class={cn(
+        box,
+        "px-0.5 py-2 [font-variant-ligatures:none]",
+        props.phone && cn(phoneBox, shortBox),
+      )}
+    >
       <JsonTreeViewRoot
         data={null}
         {...rows()}
@@ -236,7 +320,10 @@ function Tree(props: { value: unknown }) {
           indentGuide={false}
           class={cn(
             "**:data-line:gap-1.5 **:data-line:py-0.5 **:data-line:pr-1.5 **:data-[kind=key]:font-medium",
-            "**:data-[part=branch-control]:min-h-6.5 **:data-[part=branch-control]:items-center **:data-[part=item]:min-h-6",
+            "**:data-[part=branch-control]:items-center",
+            props.phone
+              ? "**:data-[part=branch-control]:min-h-10 **:data-[part=item]:min-h-7"
+              : "**:data-[part=branch-control]:min-h-6.5 **:data-[part=item]:min-h-6",
           )}
         />
       </JsonTreeViewRoot>
@@ -245,7 +332,7 @@ function Tree(props: { value: unknown }) {
 }
 
 /** Copies the line's text as the hub sent it, never text made from the tree. */
-function CopyLine(props: { line: Line }) {
+function CopyLine(props: { line: Line; phone?: boolean }) {
   const [state, setState] = createSignal<"copied" | "refused">();
   let timer: ReturnType<typeof setTimeout> | undefined;
   onCleanup(() => clearTimeout(timer));
@@ -272,13 +359,28 @@ function CopyLine(props: { line: Line }) {
   };
 
   return (
-    <div class="flex flex-none flex-col gap-2 border-t border-border px-4 py-3">
+    <div
+      class={cn(
+        "flex flex-none flex-col gap-2 px-4",
+        props.phone
+          ? "pb-[max(1.75rem,env(safe-area-inset-bottom))]"
+          : "border-t border-border py-3",
+      )}
+    >
       <Show when={state() === "refused"}>
         <Failure>
           The browser did not allow copying. Select the line's text and copy it by hand.
         </Failure>
       </Show>
-      <Button variant="outline" onClick={copy} class={cn(pill, "h-9.5 w-full")}>
+      <Button
+        variant="outline"
+        onClick={copy}
+        class={
+          props.phone
+            ? "h-12 w-full rounded-[10px] border-field-border text-[14px]"
+            : cn(pill, "h-9.5 w-full")
+        }
+      >
         <span aria-live="polite">{state() === "copied" ? "Copied" : "Copy line"}</span>
       </Button>
     </div>
