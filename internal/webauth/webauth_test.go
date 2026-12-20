@@ -112,7 +112,7 @@ func TestHash(t *testing.T) {
 
 func TestFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "login")
-	if err := Save(path, rightHash()); err != nil {
+	if err := Save(context.Background(), path, rightHash()); err != nil {
 		t.Fatal(err)
 	}
 	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
@@ -127,7 +127,7 @@ func TestFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := Save(path, other); err != nil {
+	if err := Save(context.Background(), path, other); err != nil {
 		t.Fatal(err)
 	}
 	if h, err = Load(path); err != nil || !h.matches("another made-up one") || h.matches(right) {
@@ -163,7 +163,7 @@ func TestLoadRefuses(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 		// Nor is such a file replaced: it may be something else.
-		if err := Save(path, rightHash()); err == nil {
+		if err := Save(context.Background(), path, rightHash()); err == nil {
 			t.Errorf("%s: overwritten", name)
 		}
 		if now, err := os.ReadFile(path); err != nil || string(now) != body {
@@ -180,7 +180,7 @@ func TestLoadRefuses(t *testing.T) {
 
 func TestLoadMode(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "login")
-	if err := Save(path, rightHash()); err != nil {
+	if err := Save(context.Background(), path, rightHash()); err != nil {
 		t.Fatal(err)
 	}
 	for mode, ok := range map[os.FileMode]bool{0o600: true, 0o400: true, 0o640: true, 0o644: false, 0o604: false, 0o602: false, 0o666: false} {
@@ -324,5 +324,30 @@ func TestLoginGivesUp(t *testing.T) {
 	cancel()
 	if _, err := a.Login(ctx, right); !errors.Is(err, context.Canceled) {
 		t.Errorf("err = %v", err)
+	}
+}
+
+func TestSaveStopped(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "login")
+	ctx, stop := context.WithCancel(context.Background())
+	stop()
+	if err := Save(ctx, path, rightHash()); !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v", err)
+	}
+	if left, err := os.ReadDir(dir); err != nil || len(left) != 0 {
+		t.Errorf("files left: %v, %v", left, err)
+	}
+	// The password of before stays.
+	if err := Save(context.Background(), path, rightHash()); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(path)
+	if err := Save(ctx, path, Hash{rounds: rounds, salt: make([]byte, saltLen), key: make([]byte, keyLen)}); !errors.Is(err, context.Canceled) {
+		t.Errorf("err = %v", err)
+	}
+	after, _ := os.ReadFile(path)
+	if left, _ := os.ReadDir(dir); len(left) != 1 || string(before) != string(after) {
+		t.Errorf("files left: %v, same password: %v", left, string(before) == string(after))
 	}
 }

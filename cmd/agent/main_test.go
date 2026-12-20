@@ -769,6 +769,17 @@ func TestNonLoopback(t *testing.T) {
 	}
 }
 
+func TestVersion(t *testing.T) {
+	var out, errb safeBuf
+	src := &fakeSource{}
+	if code := run(context.Background(), []string{"-version"}, src, &out, &errb); code != 0 || out.String() != "logs-aggregator dev\n" || errb.String() != "" {
+		t.Errorf("code = %d, stdout = %q, stderr = %q", code, out.String(), errb.String())
+	}
+	if src.daemonCalls.Load() != 0 {
+		t.Error("it asked Docker")
+	}
+}
+
 func TestFlagErrors(t *testing.T) {
 	dir := t.TempDir()
 	tf := writeFile(t, dir, "token", "x")

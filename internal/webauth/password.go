@@ -5,6 +5,7 @@
 package webauth
 
 import (
+	"context"
 	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
@@ -162,11 +163,15 @@ func CheckReplaceable(path string) error {
 }
 
 // Save writes the password file with mode 0600, in place of the one before.
-func Save(path string, h Hash) error {
+// When ctx ends first, it changes nothing and returns ctx's error.
+func Save(ctx context.Context, path string, h Hash) error {
 	if err := CheckReplaceable(path); err != nil {
 		return err
 	}
-	if err := enroll.WriteFile0600(path, []byte(h.line())); err != nil {
+	if err := enroll.WriteFile0600Unless(ctx, path, []byte(h.line())); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("password file %s: %w", path, err)
 	}
 	return nil

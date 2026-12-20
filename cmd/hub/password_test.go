@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,7 +27,7 @@ func savePassword(t *testing.T, path string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := webauth.Save(path, h); err != nil {
+	if err := webauth.Save(context.Background(), path, h); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -62,7 +63,7 @@ func TestPasswordCommand(t *testing.T) {
 	} {
 		var errb safeBuf
 		ask, asked := typing(c.answers...)
-		code := runPassword([]string{"-password-file", path}, &errb, ask)
+		code := runPassword(context.Background(), []string{"-password-file", path}, &errb, ask)
 		s := errb.String()
 		if code != c.code || *asked != len(c.answers) || !strings.Contains(s, c.want) || strings.Count(s, "\n") != 1 {
 			t.Errorf("want %q: code = %d, asked %d times, stderr = %q", c.want, code, *asked, s)
@@ -96,7 +97,7 @@ func TestPasswordCommandRefuses(t *testing.T) {
 	} {
 		var errb safeBuf
 		ask, asked := typing(testPassword, testPassword)
-		if code := runPassword(c.args, &errb, ask); code != c.code || *asked != 0 {
+		if code := runPassword(context.Background(), c.args, &errb, ask); code != c.code || *asked != 0 {
 			t.Errorf("%d args: code = %d, asked %d times", len(c.args), code, *asked)
 		}
 		if strings.Contains(errb.String(), testPassword) {
@@ -117,11 +118,70 @@ func TestPasswordCommandRefuses(t *testing.T) {
 	}
 }
 
+// Ctrl-C after the second prompt, while the hash is made or saved.
+func TestPasswordStoppedWhileSaving(t *testing.T) {
+	dir := t.TempDir()
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	asked := 0
+	var errb safeBuf
+	code := runPassword(ctx, []string{"-password-file", filepath.Join(dir, "login")}, &errb, func(string) (string, error) {
+		if asked++; asked == 2 {
+			stop()
+		}
+		return testPassword, nil
+	})
+	if s := errb.String(); code != 1 || s != "hub password: stopped; nothing was saved\n" {
+		t.Errorf("code = %d, stderr = %q", code, s)
+	}
+	if left, err := os.ReadDir(dir); err != nil || len(left) != 0 {
+		t.Errorf("files left: %v, %v", left, err)
+	}
+}
+
+// slowTerminal is one whose read takes a while to switch the echo off.
+type slowTerminal struct {
+	echoOff atomic.Bool
+	begin   time.Duration
+	reads   atomic.Int32
+}
+
+func (s *slowTerminal) readHidden() ([]byte, error) {
+	s.reads.Add(1)
+	time.Sleep(s.begin)
+	s.echoOff.Store(true)
+	select {} // nobody types
+}
+func (s *slowTerminal) changed() bool  { return s.echoOff.Load() }
+func (s *slowTerminal) restore() error { s.echoOff.Store(false); return nil }
+
+func TestStopLeavesTheEchoOn(t *testing.T) {
+	// Ctrl-C when the prompt is there, but the echo is not off yet.
+	term := &slowTerminal{begin: 100 * time.Millisecond}
+	ctx, stop := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer stop()
+	if _, err := askTerminal(ctx, term, io.Discard, ""); !errors.Is(err, errStopped) {
+		t.Errorf("err = %v", err)
+	}
+	time.Sleep(200 * time.Millisecond) // a read that is late would switch it off now
+	if term.echoOff.Load() {
+		t.Error("the terminal still hides what is typed")
+	}
+	// And before the prompt: then the terminal is not touched at all.
+	term = &slowTerminal{}
+	if _, err := askTerminal(ctx, term, io.Discard, ""); !errors.Is(err, errStopped) || term.reads.Load() != 0 {
+		t.Errorf("err = %v after %d reads", err, term.reads.Load())
+	}
+}
+
 func TestWebAnywhereWithPassword(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "login")
 	savePassword(t, path)
 	var out, errb safeBuf
 	_, cancel, codes := startHub(t, tempDB(t), &out, &errb, "-web", "0.0.0.0:0", "-password-file", path)
+	if s := errb.String(); !strings.HasSuffix(s, "\nhub: login is on: the page asks for the password in "+path+"\n") {
+		t.Errorf("start message = %q", s)
+	}
 	web := webAddr(t, &errb)
 	resp, err := http.Get("http://127.0.0.1:" + web[strings.LastIndex(web, ":")+1:] + "/api/containers")
 	if err != nil {

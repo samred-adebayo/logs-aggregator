@@ -5,6 +5,7 @@
 package enroll
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -119,6 +120,12 @@ func fingerprintOf(der []byte) string {
 // folder, syncs it, and renames it to path, so a crash leaves the old file or
 // the new one.
 func WriteFile0600(path string, data []byte) error {
+	return WriteFile0600Unless(context.Background(), path, data)
+}
+
+// WriteFile0600Unless is WriteFile0600, but when ctx is done before the rename
+// it leaves no new file and returns ctx's error.
+func WriteFile0600Unless(ctx context.Context, path string, data []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
 	if err != nil {
 		return err
@@ -143,6 +150,9 @@ func WriteFile0600(path string, data []byte) error {
 		return err
 	}
 	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {
