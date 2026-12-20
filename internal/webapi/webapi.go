@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -116,8 +117,21 @@ func (h *handler) reply(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-store")
+	data, err := json.Marshal(v)
+	if err != nil {
+		panic(err) // every answer is made of plain texts and numbers
+	}
 	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(v)
+	// Each piece gets its own time, in place of the server's limit for a whole
+	// answer: a page of very long lines takes minutes on a slow connection.
+	rc := http.NewResponseController(w)
+	for piece := range slices.Chunk(append(data, '\n'), sendBytes) {
+		// The error says that w is not a network connection, as in a test.
+		_ = rc.SetWriteDeadline(time.Now().Add(sendTime))
+		if _, err := w.Write(piece); err != nil {
+			return
+		}
+	}
 }
 
 func (h *handler) fail(w http.ResponseWriter, status int, format string, a ...any) {
@@ -356,7 +370,7 @@ func Serve(ctx context.Context, lis net.Listener, r Reader, tail *live.Tail, aut
 	srv := &http.Server{
 		Handler:           NewHandler(r, tail, auth, errOut),
 		ReadHeaderTimeout: 5 * time.Second,
-		WriteTimeout:      30 * time.Second, // a live stream sets its own, piece by piece
+		WriteTimeout:      30 * time.Second, // a JSON answer and a live stream set their own, piece by piece
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    64 << 10,
 		ErrorLog:          log.New(errOut, "hub: web: ", 0),
