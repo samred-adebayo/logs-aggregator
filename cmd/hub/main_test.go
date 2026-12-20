@@ -23,6 +23,7 @@ import (
 	"github.com/samred-adebayo/logs-aggregator/internal/logline"
 	"github.com/samred-adebayo/logs-aggregator/internal/logstream"
 	"github.com/samred-adebayo/logs-aggregator/internal/store"
+	"github.com/samred-adebayo/logs-aggregator/internal/version"
 )
 
 type safeBuf struct {
@@ -67,6 +68,18 @@ func TestParseFlags(t *testing.T) {
 	var errb safeBuf
 	if _, err = parseFlags([]string{"-retention", "59m"}, &errb); err == nil || !strings.Contains(errb.String(), "-retention") || !strings.Contains(errb.String(), "usage:") {
 		t.Errorf("bad retention: err = %v, stderr = %q", err, errb.String())
+	}
+}
+
+func TestVersion(t *testing.T) {
+	old := version.Version
+	t.Cleanup(func() { version.Version = old })
+	for _, v := range []string{old, "v1.2.3"} {
+		version.Version = v
+		var out, errb safeBuf
+		if code := run(context.Background(), []string{"-version"}, &out, &errb); code != 0 || out.String() != "logs-aggregator "+v+"\n" || errb.String() != "" {
+			t.Errorf("code = %d, stdout = %q, stderr = %q", code, out.String(), errb.String())
+		}
 	}
 }
 
@@ -628,7 +641,7 @@ func TestWebQuiet(t *testing.T) {
 		t.Errorf("code = %d", code)
 	}
 	s := errb.String()
-	if out.String() != "" || strings.Count(s, "\n") != 2 || !strings.HasPrefix(s, "hub: listening on ") || !strings.Contains(s, "\nhub: web page on http://") {
+	if out.String() != "" || strings.Count(s, "\n") != 3 || !strings.HasPrefix(s, "hub: listening on ") || !strings.Contains(s, "\nhub: web page on http://") || !strings.Contains(s, "\nhub: login is off") {
 		t.Errorf("stdout = %q, stderr = %q", out.String(), s)
 	}
 }
@@ -1348,7 +1361,7 @@ func TestStopsWithTabsOpen(t *testing.T) {
 		t.Fatal("the hub did not stop within 1s")
 	}
 	t.Logf("stopped in %v", time.Since(began))
-	if s := errb.String(); out.String() != "" || strings.Count(s, "\n") != 2 {
+	if s := errb.String(); out.String() != "" || strings.Count(s, "\n") != 3 {
 		t.Errorf("the hub printed %q and %q", out.String(), s)
 	}
 }

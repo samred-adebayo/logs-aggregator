@@ -27,6 +27,7 @@ import (
 	"github.com/samred-adebayo/logs-aggregator/internal/live"
 	"github.com/samred-adebayo/logs-aggregator/internal/logline"
 	"github.com/samred-adebayo/logs-aggregator/internal/store"
+	"github.com/samred-adebayo/logs-aggregator/internal/version"
 	"github.com/samred-adebayo/logs-aggregator/internal/webapi"
 	"github.com/samred-adebayo/logs-aggregator/internal/webauth"
 )
@@ -135,6 +136,7 @@ type config struct {
 	addr, web, db, tlsFile, passwordFile string
 	retention                            time.Duration
 	maxSize                              int64
+	version                              bool
 }
 
 func parseFlags(args []string, stderr io.Writer) (config, error) {
@@ -147,7 +149,9 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 		fmt.Fprintln(stderr, "usage: hub token -tls-file path [-db path]")
 		fmt.Fprintln(stderr, "usage: hub revoke [-db path] host")
 		fmt.Fprintln(stderr, "usage: hub password -password-file path")
+		fmt.Fprintln(stderr, "usage: hub -version")
 	}
+	fs.BoolVar(&c.version, "version", false, "print the version and stop")
 	fs.StringVar(&c.addr, "addr", defaultAddr, "address to listen on for agents; any address with -tls-file, otherwise loopback only")
 	fs.StringVar(&c.web, "web", defaultWeb, "address of the web page; any address with -password-file, otherwise loopback only")
 	fs.StringVar(&c.db, "db", defaultDB, "path of the SQLite store")
@@ -247,13 +251,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return runRevoke(ctx, args[1:], stderr)
 	}
 	if len(args) > 0 && args[0] == "password" {
-		return runPassword(args[1:], stderr, func(prompt string) (string, error) {
+		return runPassword(ctx, args[1:], stderr, func(prompt string) (string, error) {
 			return askHidden(ctx, os.Stdin, stderr, prompt)
 		})
 	}
 	cfg, err := parseFlags(args, stderr)
 	if err != nil {
 		return 2
+	}
+	if cfg.version {
+		fmt.Fprintln(stdout, version.String())
+		return 0
 	}
 	addr, web, db, retention, maxSize := cfg.addr, cfg.web, cfg.db, cfg.retention, cfg.maxSize
 	if cfg.tlsFile == "" && !hub.IsLoopback(addr) {
@@ -301,7 +309,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		st.Close()
 		return 1
 	}
-	fmt.Fprintf(stderr, "hub: listening on %s\nhub: web page on http://%s\n", lis.Addr(), webLis.Addr())
+	login := "off: the page answers only on this machine, without a password"
+	if auth != nil {
+		login = "on: the page asks for the password in " + cfg.passwordFile
+	}
+	fmt.Fprintf(stderr, "hub: listening on %s\nhub: web page on http://%s\nhub: login is %s\n", lis.Addr(), webLis.Addr(), login)
 
 	// Both servers run until ctx is done; if one fails, stop the other.
 	sctx, stopServers := context.WithCancel(ctx)

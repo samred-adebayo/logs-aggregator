@@ -1,6 +1,6 @@
 module github.com/samred-adebayo/logs-aggregator
 
-go 1.27.4
+go 1.27.5
 
 // npm packages can contain Go files; they are not part of this module.
 ignore ./web/node_modules

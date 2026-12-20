@@ -1,0 +1,74 @@
+# Runs the hub and the agent on one server. docs/DEPLOY.md explains every step.
+# Nothing here is secret: the settings are in .env and the secrets in secrets/, beside this file.
+name: logs-aggregator
+
+services:
+  hub:
+    image: ghcr.io/samred-adebayo/logs-aggregator-hub:${LOGS_AGGREGATOR_VERSION:?set it in .env, such as v0.1.0}
+    restart: unless-stopped
+    command:
+      # 0.0.0.0 is every address of this container, not of the server. What can be reached
+      # from the server is under "ports".
+      - -addr=0.0.0.0:7070
+      - -web=0.0.0.0:7071
+      - -db=/data/logs.db
+      - -tls-file=/data/hub.pem
+      - -password-file=/secrets/login
+      - -max-size=${LOGS_AGGREGATOR_MAX_SIZE:-5GiB}
+    ports:
+      # The page, for this server only. Without "127.0.0.1:" it would be open to the internet,
+      # past a firewall such as ufw. The agents' port, 7070, is not published.
+      - 127.0.0.1:7071:7071
+    volumes:
+      - hub-data:/data
+      # A folder, because `hub password` replaces the file in it.
+      - type: bind
+        source: ./secrets/hub
+        target: /secrets
+        bind:
+          create_host_path: false
+    networks:
+      - link
+    logging: &logging
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  agent:
+    image: ghcr.io/samred-adebayo/logs-aggregator-agent:${LOGS_AGGREGATOR_VERSION:?set it in .env, such as v0.1.0}
+    restart: unless-stopped
+    depends_on:
+      - hub
+    command:
+      - -hub=hub:7070
+      - -key-file=/data/agent.key
+      # Read only while there is no key yet.
+      - -token-file=/secrets/token
+    volumes:
+      - agent-data:/data
+      - type: bind
+        source: ./secrets/agent
+        target: /secrets
+        read_only: true
+        bind:
+          create_host_path: false
+      # This is root on the server, and ":ro" would not change that.
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+        bind:
+          create_host_path: false
+    networks:
+      - link
+    logging: *logging
+
+networks:
+  # Only these two are in it.
+  link:
+
+volumes:
+  # The store, and the hub's certificate and key.
+  hub-data:
+  # The agent's key.
+  agent-data:

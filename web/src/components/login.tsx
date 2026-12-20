@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button/button";
 import { Input } from "@/components/ui/input/input";
 import { cn } from "@/lib/utils";
 
+import { isExposed } from "../address";
 import { logIn, NoAnswerError, TooManyTriesError, WrongPasswordError } from "../api";
 import { Logo } from "./logo";
 
@@ -13,6 +14,8 @@ export const loginField = () => document.getElementById(FIELD);
 
 /** Asks for the hub's password, in front of everything else. */
 export function Login(props: { phone: boolean; onDone: () => void }) {
+  /** Then a password would cross the network for anyone on the way to read. */
+  const exposed = isExposed(location);
   const [busy, setBusy] = createSignal(false);
   const [wrong, setWrong] = createSignal(false);
   const [error, setError] = createSignal<string>();
@@ -52,7 +55,7 @@ export function Login(props: { phone: boolean; onDone: () => void }) {
   const submit = async (event: SubmitEvent) => {
     // The security policy refuses a form that the browser sends itself.
     event.preventDefault();
-    if (busy() || left() > 0) return;
+    if (exposed || busy() || left() > 0) return;
     setBusy(true);
     setWrong(false);
     setError(undefined);
@@ -123,6 +126,7 @@ export function Login(props: { phone: boolean; onDone: () => void }) {
             type="password"
             autocomplete="current-password"
             required
+            disabled={exposed}
             aria-invalid={wrong()}
             aria-describedby={note}
             onInput={() => setWrong(false)}
@@ -135,6 +139,12 @@ export function Login(props: { phone: boolean; onDone: () => void }) {
             )}
           />
           <div id={note} role="alert" class="text-wrong empty:hidden">
+            <Show when={exposed}>
+              <p>
+                This page came over plain http://, so others on the way could read your
+                password. Open its https:// address to log in.
+              </p>
+            </Show>
             <Show when={wrong()}>
               <p>Wrong password. Try again.</p>
             </Show>
@@ -154,7 +164,7 @@ export function Login(props: { phone: boolean; onDone: () => void }) {
           type="submit"
           variant="brand"
           loading={busy()}
-          disabled={left() > 0}
+          disabled={exposed || left() > 0}
           class={cn(
             "border-0 text-[14px]",
             props.phone ? "h-12 rounded-[10px]" : "h-11 rounded-lg",

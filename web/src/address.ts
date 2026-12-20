@@ -19,6 +19,22 @@ export function addressOf(c: Container, range: Range = LATEST): string {
   return `/?${query.toString()}`;
 }
 
+/**
+ * Whether what this page sends can be read on the way: it came over plain HTTP, and not
+ * from this machine. The same names as in `isLoopbackHost` of the hub.
+ */
+export const isExposed = ({
+  protocol,
+  hostname,
+}: {
+  protocol: string;
+  hostname: string;
+}) =>
+  protocol !== "https:" &&
+  hostname !== "localhost" &&
+  hostname !== "[::1]" &&
+  !/^127(\.\d+){3}$/.test(hostname);
+
 /** The address with no container. On a phone it is the container list. */
 export const LIST_ADDRESS = "/";
 
