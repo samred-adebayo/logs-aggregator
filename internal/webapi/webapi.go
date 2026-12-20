@@ -324,7 +324,7 @@ func (h *handler) lines(w http.ResponseWriter, r *http.Request, q url.Values) {
 		return
 	}
 	var next *string
-	if len(lines) == limit {
+	if store.Full(lines, limit) {
 		s := cursorText(cur)
 		next = &s
 	}
@@ -356,7 +356,7 @@ func Serve(ctx context.Context, lis net.Listener, r Reader, tail *live.Tail, aut
 	srv := &http.Server{
 		Handler:           NewHandler(r, tail, auth, errOut),
 		ReadHeaderTimeout: 5 * time.Second,
-		WriteTimeout:      30 * time.Second, // a live stream sets its own, batch by batch
+		WriteTimeout:      30 * time.Second, // a live stream sets its own, piece by piece
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    64 << 10,
 		ErrorLog:          log.New(errOut, "hub: web: ", 0),
