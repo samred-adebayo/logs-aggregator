@@ -210,6 +210,20 @@ remove_unanswered() {
 	done
 }
 
+# Docker 29 leaves a container whose start failed, on a taken port for one, with no network,
+# and "up" starts that same container. Without it, "up" makes a new one. The store and the
+# agent's key are in volumes, which stay.
+remove_unconnected() {
+	found=$(containers "$1" False) || fail "Docker can't list its containers."
+	for id in $(printf '%s\n' "$found" | sed 's/ .*//'); do
+		networks=$(docker inspect --format '{{len .NetworkSettings.Networks}}' "$id") ||
+			fail "the container $id could not be looked at."
+		[ "$networks" = 0 ] || continue
+		say "Removing the $1's container, which has no network. A new one is made."
+		docker rm -f "$id" >/dev/null || fail "the container $id could not be removed."
+	done
+}
+
 password() {
 	step 5 "the page's password"
 	remove_unanswered
@@ -233,6 +247,7 @@ open_page() {
 
 hub() {
 	step 6 "starting the hub"
+	remove_unconnected hub
 	docker compose up -d hub || fail "the hub could not be started. Docker's message is above."
 	end=$(($(date +%s) + 60))
 	while :; do
@@ -299,6 +314,7 @@ enroll() {
 
 agent() {
 	step 7 "letting the agent in"
+	remove_unconnected agent
 	container=$(docker compose ps -aq agent) || fail "Docker can't list its containers."
 	if [ -z "$container" ]; then
 		docker compose create --no-recreate agent || fail "the agent's container could not be made."

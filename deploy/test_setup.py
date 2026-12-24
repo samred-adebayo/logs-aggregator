@@ -484,6 +484,18 @@ def again():
     succeeds(quiet_run(), "after docker compose down it starts them again")
     check(not called(*CHANGES["the token"]) and agent_key() == before["the agent's key"], "with the key from the volume, and no new token", str(calls()))
 
+    # Docker 29 leaves a container whose start failed, on a taken port for one, with no
+    # network, and "up" starts that same container. Made here by hand, on every version.
+    for name in HUB, AGENT:
+        run("docker", "stop", name)  # Compose makes a running one anew by itself
+        run("docker", "network", "disconnect", f"{PROJECT}_link", name)
+        succeeds(quiet_run(), f"{name} with no network is made anew")
+        check(f"{PROJECT}_link" in inspect(name)["NetworkSettings"]["Networks"], "and is in the network again")
+    check(agent_key() == before["the agent's key"], "the agent's key stays")
+    browser = Browser()
+    browser.log_in(PASSWORD)
+    check("before the second run" in browser.texts(), "and so does the stored line")
+
 
 def they_do_not_match():
     print("\n=== When the hub and the agent do not match")
