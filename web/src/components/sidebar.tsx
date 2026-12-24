@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button/button";
 import { Input } from "@/components/ui/input/input";
 import { cn } from "@/lib/utils";
 
-import { addressOf, sameContainer } from "../address";
+import { addressOf, carried, sameContainer, searchAddress } from "../address";
 import type { Container } from "../api";
 import type { Range } from "../time";
 import { Logo } from "./logo";
@@ -16,7 +16,9 @@ import { Failure } from "./message";
 const isApple = /Mac|iPhone|iPad/.test(navigator.userAgent);
 
 /** Groups the containers by host, hosts in order and the nameless host last. */
-function byHost(containers: Container[]): [host: string, containers: Container[]][] {
+export function byHost(
+  containers: Container[],
+): [host: string, containers: Container[]][] {
   const groups = new Map<string, Container[]>();
   for (const c of containers) groups.set(c.host, [...(groups.get(c.host) ?? []), c]);
   return [...groups].sort(([a], [b]) => {
@@ -36,6 +38,9 @@ interface SidebarProps {
   /** The chosen time range, which the entries' links keep. */
   range: Range;
   onChoose: (c: Container) => void;
+  /** The search is shown. */
+  searching: boolean;
+  onSearch: () => void;
   /** Undefined when the hub has no password. */
   onLogOut: (() => Promise<void>) | undefined;
   /** On a phone this is a screen of its own, with larger targets. */
@@ -136,11 +141,33 @@ export function Sidebar(props: SidebarProps) {
       <Show when={props.phone}>{notLoggedOut()}</Show>
 
       <Show when={!isEmpty()}>
+        <a
+          href={searchAddress({ text: "", where: null }, carried(props.range))}
+          aria-current={props.searching ? "page" : undefined}
+          onClick={(event) => {
+            if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+            event.preventDefault();
+            props.onSearch();
+          }}
+          class={cn(
+            "flex flex-none items-center outline-none focus-visible:ring-2 focus-visible:ring-ring",
+            props.phone
+              ? "mx-4 mb-3 min-h-12 gap-3 rounded-[14px] border border-border bg-background px-3.5 text-[15px] active:bg-page [[data-slot=connection-banner]+&]:mt-4"
+              : cn(
+                  "h-9 gap-2 rounded-lg px-2.5",
+                  props.searching
+                    ? "bg-background font-medium shadow-[0_0_0_1px_var(--border),0_1px_2px_rgba(27,31,46,.06)]"
+                    : "hover:bg-rule",
+                ),
+          )}
+        >
+          <SearchIcon aria-hidden="true" class="size-4 flex-none" />
+          Search lines
+        </a>
         <div
           class={cn(
             "relative flex-none text-muted-foreground",
-            // The space above it is there only below the banner.
-            props.phone && "mx-4 mb-4 [[data-slot=connection-banner]+&]:mt-4",
+            props.phone && "mx-4 mb-4",
           )}
         >
           <Show when={!props.phone}>
@@ -245,7 +272,7 @@ export function Sidebar(props: SidebarProps) {
                   {(c) => (
                     <ContainerLink
                       container={c}
-                      range={props.range}
+                      range={carried(props.range)}
                       current={sameContainer(props.chosen, c)}
                       onChoose={() => props.onChoose(c)}
                       phone={props.phone}

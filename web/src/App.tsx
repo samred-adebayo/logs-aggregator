@@ -9,9 +9,11 @@ import { LogView } from "./components/log-view";
 import { Login } from "./components/login";
 import { Message } from "./components/message";
 import { NoLogs } from "./components/no-logs";
+import { SearchView } from "./components/search-view";
 import { Sidebar } from "./components/sidebar";
 import { type Connection, createConnection } from "./connection";
 import { createMinWidth } from "./media";
+import { createSearch } from "./search";
 import { LATEST } from "./time";
 
 /**
@@ -186,19 +188,33 @@ function Logs(props: {
   const [live, setLive] = createSignal(false);
   const goLive = (on: boolean) =>
     batch(() => {
-      // A range that has an end gets no new lines.
-      if (on && range().end !== undefined) address.chooseRange(LATEST);
+      // Neither a range that has an end nor the lines around one get new lines.
+      const { choice, end } = range();
+      if (on && (end !== undefined || choice === "around")) address.chooseRange(LATEST);
       setLive(on);
     });
   createEffect(
-    on(range, ({ end }) => {
-      if (end !== undefined) setLive(false);
+    on(range, ({ choice, end }) => {
+      if (end !== undefined || choice === "around") setLive(false);
     }),
   );
+  // Here, so that the results outlive the screen that shows them.
+  const results = createSearch(connection);
+  createEffect(
+    on([address.search, range], ([search, when]) => {
+      if (search) results.ask(search, when);
+    }),
+  );
+  /** The reader just opened the search, so its field is to take the focus. */
+  const [toField, setToField] = createSignal(false);
+  const openSearch = () => {
+    address.openSearch();
+    setToField(true);
+  };
   const [containers, setContainers] = createSignal<Container[]>();
   const [error, setError] = createSignal<string>();
 
-  // Under 760 px the containers and the lines are two screens, one at a time. All
+  // Under 760 px the containers are one screen, and the lines or the search another. All
   // layouts are the same components, so a change of width loads nothing again.
   const phone = () => !props.roomy;
   const noLogs = () => containers()?.length === 0;
@@ -223,7 +239,7 @@ function Logs(props: {
 
   createEffect(() => {
     if (connection.locked()) return; // The login has a title of its own.
-    const name = chosen()?.container;
+    const name = address.search() ? "Search" : chosen()?.container;
     document.title = name ? `${name} · logs-aggregator` : "logs-aggregator";
   });
 
@@ -246,9 +262,11 @@ function Logs(props: {
         chosen={chosen()}
         range={range()}
         onChoose={address.chooseContainer}
+        searching={address.search() !== null}
+        onSearch={openSearch}
         onLogOut={props.onLogOut}
         phone={phone()}
-        hidden={phone() && chosen() !== null}
+        hidden={phone() && (chosen() !== null || address.search() !== null)}
         locked={props.hidden}
         banner={
           <Show when={phone()}>
@@ -257,7 +275,7 @@ function Logs(props: {
         }
       />
       <main
-        hidden={phone() && chosen() === null && !noLogs()}
+        hidden={phone() && chosen() === null && !address.search() && !noLogs()}
         class={cn(
           "relative flex min-w-0 flex-1 flex-col overflow-hidden bg-background",
           phone()
@@ -265,44 +283,73 @@ function Logs(props: {
             : "my-2 mr-2 rounded-2xl border border-border shadow-[0_1px_3px_rgba(27,31,46,.05)]",
         )}
       >
-        {/* Keyed: each choice gets a view of its own, so nothing that belongs to
-            one container, such as a late answer, can show up under another. */}
         <Show
-          when={chosen()}
-          keyed
+          when={!noLogs() && address.search()}
           fallback={
             <>
-              <Show when={!phone()}>
-                <ConnectionBanner connection={connection} />
-              </Show>
-              <Show when={containers()}>
-                <Show
-                  when={noLogs()}
-                  fallback={
-                    <Message title="Choose a container">
-                      Its newest lines will show here.
-                    </Message>
-                  }
-                >
-                  <NoLogs onAsk={load} />
-                </Show>
+              {/* Keyed: each choice gets a view of its own, so nothing that belongs to
+                one container, such as a late answer, can show up under another. */}
+              <Show
+                when={chosen()}
+                keyed
+                fallback={
+                  <>
+                    <Show when={!phone()}>
+                      <ConnectionBanner connection={connection} />
+                    </Show>
+                    <Show when={containers()}>
+                      <Show
+                        when={noLogs()}
+                        fallback={
+                          <Message title="Choose a container">
+                            Its newest lines will show here.
+                          </Message>
+                        }
+                      >
+                        <NoLogs onAsk={load} />
+                      </Show>
+                    </Show>
+                  </>
+                }
+              >
+                {(container) => (
+                  <LogView
+                    container={container}
+                    range={range()}
+                    onRange={address.chooseRange}
+                    wrap={wrap()}
+                    onWrap={setWrap}
+                    live={live()}
+                    onLive={goLive}
+                    connection={connection}
+                    phone={phone()}
+                    results={address.results()}
+                    onBack={address.back}
+                    onSheet={address.setSheet}
+                  />
+                )}
               </Show>
             </>
           }
         >
-          {(container) => (
-            <LogView
-              container={container}
+          {(search) => (
+            <SearchView
+              results={results}
+              search={search()}
               range={range()}
-              onRange={address.chooseRange}
+              containers={containers()}
+              onSearch={address.changeSearch}
+              onResult={({ host, container, cursor }) =>
+                address.goToResult({ host, container }, cursor)
+              }
               wrap={wrap()}
               onWrap={setWrap}
-              live={live()}
-              onLive={goLive}
               connection={connection}
               phone={phone()}
               onBack={address.showContainers}
               onSheet={address.setSheet}
+              toField={toField()}
+              onFocused={() => setToField(false)}
             />
           )}
         </Show>

@@ -12,34 +12,28 @@ import {
 } from "solid-js";
 
 import { Button } from "@/components/ui/button/button";
-import { Drawer, DrawerContent } from "@/components/ui/drawer/drawer";
-import {
-  SplitterPanel,
-  SplitterResizeTrigger,
-  SplitterRootProvider,
-  useSplitter,
-} from "@/components/ui/splitter/splitter";
 import { cn } from "@/lib/utils";
 
 import { LIST_ADDRESS } from "../address";
-import { type Container, getNewestLines, type Line, type News } from "../api";
+import {
+  type Around,
+  type Container,
+  getLinesAround,
+  getNewerLines,
+  getNewestLines,
+  type Line,
+  type News,
+  type Page,
+} from "../api";
 import type { Connection } from "../connection";
 import { addLines, compare, follow, has, KEEP } from "../live";
-import { createMinWidth } from "../media";
-import { dayOf, LATEST, type Range, zoneName } from "../time";
+import { createToday, LATEST, type Range, zoneName } from "../time";
 import { ConnectionBanner } from "./connection-banner";
-import { LineDetails } from "./line-details";
 import { LineList, type LineListHandle } from "./line-list";
+import { LinePanels, type LinePanelsHandle } from "./line-panels";
 import { type LiveState, LiveSwitch, NewLines } from "./live-switch";
-import { loginField } from "./login";
 import { Failure, Message, pill } from "./message";
 import { PhoneRangeBar, RangeBar } from "./range-bar";
-
-/** What has a use of its own for up and down. */
-const USES_ARROWS =
-  "input:not([type=checkbox]), textarea, select, [role=tree], [role=separator]";
-/** What has a use of its own for Esc. */
-const USES_ESCAPE = "input:not([type=checkbox], [type=radio]), textarea, select";
 
 /** How long new lines are collected before they are drawn together, in milliseconds. */
 const DRAW_EVERY = 150;
@@ -70,7 +64,9 @@ export function LogView(props: {
   connection: Connection;
   /** The whole screen of a phone: the range at the bottom, the details in a sheet. */
   phone: boolean;
-  /** Returns to the container list. */
+  /** The address of the search that this is a result of, when it was reached so. */
+  results?: string | undefined;
+  /** Returns to those results, or to the container list. */
   onBack: () => void;
   /** Hears how to close the sheet when it opens, and undefined when it is closed. */
   onSheet: (close: (() => void) | undefined) => void;
@@ -89,6 +85,12 @@ export function LogView(props: {
   const [image, setImage] = createSignal("");
   /** The line whose details are open. */
   const [chosen, setChosen] = createSignal<Line>();
+  // For the lines around one: where the list opens, and whether that is the line itself.
+  const [opened, setOpened] = createSignal<{ line: Line; found: boolean }>();
+  /** Where the next newer page starts, when the list does not reach the newest line. */
+  const [newer, setNewer] = createSignal<string | null>(null);
+  const [loadingNewer, setLoadingNewer] = createSignal(false);
+  const [newerError, setNewerError] = createSignal<string>();
   let list: LineListHandle | undefined;
 
   let wanted = new AbortController();
@@ -148,7 +150,13 @@ export function LogView(props: {
     setChosen(undefined);
     setLines(undefined);
     setStale(false);
+    forgetAround();
     setLoaded((n) => n + 1);
+  };
+  const forgetAround = () => {
+    setOpened(undefined);
+    setNewer(null);
+    setNewerError(undefined);
   };
 
   /** Reads the newest page first, and after that the page before the oldest line. */
@@ -166,7 +174,10 @@ export function LogView(props: {
     });
     try {
       const page = await props.connection.run(
-        () => getNewestLines(container, range, cursor, signal),
+        (): Promise<Page | Around> =>
+          first && range.choice === "around"
+            ? getLinesAround(container, range.at!, signal)
+            : getNewestLines(container, range, cursor, signal),
         signal,
       );
       if (signal.aborted) return;
@@ -186,7 +197,13 @@ export function LogView(props: {
         batch(() => {
           if (first) {
             dropLines();
-            position = heard = page.position;
+            // Lines around one are not the newest, so nothing can follow on from them.
+            position = heard = range.choice === "around" ? "" : page.position;
+            if ("newer" in page) {
+              const { near } = page;
+              setOpened(near && { line: near, found: near.cursor === range.at });
+              setNewer(page.newer);
+            }
             setNotice(again && RELOADED[again]);
             again = undefined;
           }
@@ -217,11 +234,49 @@ export function LogView(props: {
     }
   };
 
+  /** Reads the page after the newest line, for a list that opened around a line. */
+  const loadNewer = async () => {
+    const cursor = newer();
+    if (loadingNewer() || cursor === null) return;
+    const { signal } = wanted;
+    const { container } = props;
+    batch(() => {
+      setLoadingNewer(true);
+      setNewerError(undefined);
+    });
+    try {
+      const page = await props.connection.run(
+        () => getNewerLines(container, cursor, signal),
+        signal,
+      );
+      if (signal.aborted) return;
+      // eslint-disable-next-line solid/reactivity -- run at once, after a load
+      list!.addBelow(() =>
+        batch(() => {
+          // Oldest first, as the list is.
+          setLines([...lines()!, ...page.lines]);
+          setNewer(page.next);
+          setLoadingNewer(false);
+        }),
+      );
+    } catch (e) {
+      if (signal.aborted) return;
+      // eslint-disable-next-line solid/reactivity -- run at once, after a load
+      list!.addBelow(() =>
+        batch(() => {
+          setNewerError((e as Error).message);
+          setLoadingNewer(false);
+        }),
+      );
+    }
+  };
+
   /** Cancels what is being loaded. */
   const cancelLoad = () => {
     wanted.abort();
     wanted = new AbortController();
     setLoading(false);
+    setLoadingNewer(false);
   };
   /** Loads the newest lines again, in place of those shown, which stay until then. */
   const reload = (why: keyof typeof RELOADED) => {
@@ -401,6 +456,7 @@ export function LogView(props: {
           if (lines()?.length) {
             setChosen(undefined);
             setStale(true);
+            forgetAround();
           } else dropLines();
           setNext(null);
           setLoading(false);
@@ -410,68 +466,7 @@ export function LogView(props: {
     ),
   );
 
-  // A page left open past midnight must not show yesterday's lines as today's.
-  const [today, setToday] = createSignal(dayOf());
-  const clock = setInterval(() => setToday(dayOf()), 60_000);
-  onCleanup(() => clearInterval(clock));
-
-  const chosenAt = createMemo(() => {
-    const line = chosen();
-    return line ? lines()!.indexOf(line) : -1;
-  });
-  const choose = (line: Line) => {
-    if (props.live) setPaused(true);
-    list!.show(line, () => setChosen(line));
-    // Keep the focus on the chosen line if it was in the list, and don't lose it
-    // with a button that is now disabled.
-    const focused = document.activeElement;
-    if (!focused || focused === document.body || focused.matches(":disabled")) {
-      list!.focus(line);
-    } else if (list!.hasFocus()) list!.focus(line);
-  };
-  const close = () => {
-    const line = chosen();
-    if (!line) return;
-    list!.relayout(() => setChosen(undefined));
-    // The sheet holds the focus until it is closed, and gives it back itself.
-    if (props.phone) lastChosen = line;
-    else list!.focus(line);
-  };
-  let lastChosen: Line | undefined;
-  /** The line before or after the chosen one, when there is one. */
-  const neighbour = (by: 1 | -1) =>
-    chosenAt() < 0 ? undefined : lines()![chosenAt() + by];
-  const move = (by: 1 | -1) => {
-    const line = neighbour(by);
-    if (line) choose(line);
-  };
-
-  const onKeyDown = (event: KeyboardEvent) => {
-    if (!chosen() || event.defaultPrevented || props.connection.locked()) return;
-    if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
-    const at = event.target instanceof Element ? event.target : undefined;
-    if (event.key === "Escape") {
-      if (!at?.closest(USES_ESCAPE)) close();
-    } else if (event.key === "ArrowUp" || event.key === "ArrowDown") {
-      if (at?.closest(USES_ARROWS)) return;
-      event.preventDefault(); // The list would scroll as well.
-      move(event.key === "ArrowUp" ? -1 : 1);
-    }
-  };
-  onMount(() => window.addEventListener("keydown", onKeyDown));
-  onCleanup(() => window.removeEventListener("keydown", onKeyDown));
-
-  // Closed under the login, because it would lie over it and keep the focus. The line
-  // stays chosen, so the sheet opens again afterwards.
-  const inSheet = () =>
-    props.phone && chosen() !== undefined && !props.connection.locked();
-  // In an effect: the sheet's entry in the history follows from what is shown.
-  createEffect(() => props.onSheet(inSheet() ? close : undefined));
-  onCleanup(() => props.onSheet(undefined));
-  /** The line in the sheet, which still shows it while it slides out. */
-  const sheetLine = createMemo<Line | undefined>((before) => chosen() ?? before);
-
-  const panels = createPanels(() => !props.phone && chosen() !== undefined);
+  const today = createToday();
 
   const lost = () => props.connection.lost();
   /** Old lines show only once it is clear that the new ones don't come. */
@@ -488,191 +483,167 @@ export function LogView(props: {
     }
   };
 
+  let panels!: LinePanelsHandle;
+
   return (
-    <SplitterRootProvider value={panels.splitter}>
-      <SplitterPanel id="lines" class="flex min-h-0 flex-col">
-        <Show
-          when={props.phone}
-          fallback={
-            <>
-              <header class="flex flex-none flex-wrap items-center gap-x-4 gap-y-3 px-5 pt-4 pb-3.5">
-                <div class="min-w-0 flex-[1_1_200px]">
-                  <h1 class="truncate font-heading text-[22px] leading-tight font-medium tracking-[-0.02em]">
-                    {props.container.container}
-                  </h1>
-                  {/* The space keeps the row's height until the image is known. */}
-                  <div class="truncate text-muted-foreground">{image() || "\u00a0"}</div>
-                  <Show when={!props.container.host}>
-                    <NoHostNote />
-                  </Show>
-                </div>
-                <LiveSwitch
-                  ref={(button) => (switchButton = button)}
-                  state={liveState()}
-                  onClick={onSwitch}
-                />
-              </header>
-              <RangeBar
-                range={props.range}
-                onRange={chooseRange}
-                today={today()}
-                wrap={props.wrap}
-                onWrap={(wrap) => {
-                  const change = () => props.onWrap(wrap);
-                  if (list) list.relayout(change);
-                  else change();
-                }}
-              />
-            </>
-          }
-        >
-          <PhoneHeader container={props.container} onBack={() => props.onBack()} />
-        </Show>
-        <ConnectionBanner connection={props.connection} live={props.live} />
-        <Show when={notice()}>
-          {(text) => <Notice onClose={() => setNotice(undefined)}>{text()}</Notice>}
-        </Show>
-        <Show when={!showsLines()}>
-          <Show
-            when={error()}
-            fallback={
-              <p role="status" class="flex-1 px-5 py-4 text-muted-foreground max-md:px-3">
-                {lost() ? "Waiting for the hub…" : "Loading lines…"}
-              </p>
-            }
-          >
-            {(message) => (
-              <div class="flex-1 p-5 max-md:p-3">
-                <Failure onRetry={load}>{message()}</Failure>
+    <LinePanels
+      ref={(handle) => (panels = handle)}
+      lines={lines()}
+      chosen={chosen()}
+      onChosen={setChosen}
+      list={() => list}
+      onChoosing={() => {
+        if (props.live) setPaused(true);
+      }}
+      connection={props.connection}
+      phone={props.phone}
+      onSheet={(close) => props.onSheet(close)}
+      showHost={!props.container.host}
+    >
+      <Show
+        when={props.phone}
+        fallback={
+          <>
+            <header class="flex flex-none flex-wrap items-center gap-x-4 gap-y-3 px-5 pt-4 pb-3.5">
+              <div class="min-w-0 flex-[1_1_200px]">
+                <h1 class="truncate font-heading text-[22px] leading-tight font-medium tracking-[-0.02em]">
+                  {props.container.container}
+                </h1>
+                {/* The space keeps the row's height until the image is known. */}
+                <div class="truncate text-muted-foreground">{image() || "\u00a0"}</div>
+                <Show when={!props.container.host}>
+                  <NoHostNote />
+                </Show>
               </div>
-            )}
-          </Show>
-        </Show>
-        {/* Keyed: each range gets a new list, which opens at its newest line. */}
-        <Show when={lines() && loaded()} keyed>
-          <div hidden={!showsLines()} class="flex min-h-0 flex-1 flex-col">
-            <Show
-              when={lines()!.length > 0}
-              fallback={
-                <NoLines
-                  container={props.container.container}
-                  range={props.range}
-                  onLatest={() => chooseRange(LATEST)}
-                />
-              }
-            >
-              <LineList
-                ref={(handle) => (list = handle)}
-                lines={lines()!}
-                chosen={chosen()}
-                onChoose={(line) => (line === chosen() ? close() : choose(line))}
-                today={today()}
-                wrap={props.wrap}
-                phone={props.phone}
-                hasOlder={next() !== null}
-                loading={loading()}
-                error={error()}
-                onLoadOlder={load}
-                onLeave={() => {
-                  if (props.live) setPaused(true);
-                }}
-              />
-            </Show>
-            <Show when={props.live && paused() && (arrived() > 0 || gap())}>
-              <NewLines count={gap() ? undefined : arrived()} onClick={resume} />
-            </Show>
-            <Show when={!props.phone}>
-              <footer class="flex min-h-13.75 flex-none flex-wrap items-center justify-between gap-x-3.5 gap-y-2 border-t border-rule px-5 py-2.5 text-muted-foreground">
-                <span>{footText()}</span>
-                <Zones lines={lines()!} range={props.range} />
-              </footer>
-            </Show>
-          </div>
-        </Show>
-        <Show when={props.phone}>
-          <PhoneRangeBar
-            range={props.range}
-            onRange={chooseRange}
-            beside={
               <LiveSwitch
                 ref={(button) => (switchButton = button)}
                 state={liveState()}
                 onClick={onSwitch}
-                phone
+              />
+            </header>
+            <RangeBar
+              range={props.range}
+              onRange={chooseRange}
+              today={today()}
+              wrap={props.wrap}
+              onWrap={(wrap) => {
+                const change = () => props.onWrap(wrap);
+                if (list) list.relayout(change);
+                else change();
+              }}
+            />
+          </>
+        }
+      >
+        <PhoneHeader
+          container={props.container}
+          results={props.results}
+          onBack={() => props.onBack()}
+        />
+      </Show>
+      <ConnectionBanner connection={props.connection} live={props.live} />
+      <Show when={notice()}>
+        {(text) => <Notice onClose={() => setNotice(undefined)}>{text()}</Notice>}
+      </Show>
+      <Show when={showsLines() && lines()!.length > 0 && opened()?.found === false}>
+        <p
+          role="status"
+          class="flex-none border-b border-rule bg-table-head px-5 py-2 text-muted-foreground max-md:px-3"
+        >
+          That line is no longer stored. These are the lines from around its time.
+        </p>
+      </Show>
+      <Show when={!showsLines()}>
+        <Show
+          when={error()}
+          fallback={
+            <p role="status" class="flex-1 px-5 py-4 text-muted-foreground max-md:px-3">
+              {lost() ? "Waiting for the hub…" : "Loading lines…"}
+            </p>
+          }
+        >
+          {(message) => (
+            <div class="flex-1 p-5 max-md:p-3">
+              <Failure onRetry={load}>{message()}</Failure>
+            </div>
+          )}
+        </Show>
+      </Show>
+      {/* Keyed: each range gets a new list, which opens at its newest line, or at
+            the line that the range is around. */}
+      <Show when={lines() && loaded()} keyed>
+        <div hidden={!showsLines()} class="flex min-h-0 flex-1 flex-col">
+          <Show
+            when={lines()!.length > 0}
+            fallback={
+              <NoLines
+                container={props.container.container}
+                range={props.range}
+                onLatest={() => chooseRange(LATEST)}
               />
             }
           >
-            <Show when={lost() && lines()?.length}>
-              {(count) => <p class="text-muted-foreground">{countText(count(), true)}</p>}
-            </Show>
-          </PhoneRangeBar>
-        </Show>
-      </SplitterPanel>
-      <Show when={!props.phone && chosen()}>
-        {(line) => (
-          <>
-            <Show when={panels.beside()}>
-              <Divider
-                onFocusLost={() => {
-                  const line = chosen();
-                  if (line) list!.focus(line);
-                }}
-              />
-            </Show>
-            <SplitterPanel
-              id="details"
-              class={
-                panels.beside()
+            <LineList
+              ref={(handle) => (list = handle)}
+              lines={lines()!}
+              chosen={chosen()}
+              onChoose={(line) => panels.toggle(line)}
+              today={today()}
+              wrap={props.wrap}
+              phone={props.phone}
+              hasOlder={next() !== null}
+              loading={loading()}
+              error={error()}
+              onLoadOlder={load}
+              onLeave={() => {
+                if (props.live) setPaused(true);
+              }}
+              opensAt={opened()?.line}
+              focusOpened={opened()?.found === true && !props.connection.locked()}
+              marked={opened()?.found ? opened()!.line : undefined}
+              below={
+                newer() === null
                   ? undefined
-                  : "relative z-3 rounded-t-2xl border-t border-field-border shadow-[0_-12px_32px_rgba(27,31,46,.18)]"
+                  : {
+                      label: "Load newer lines",
+                      loadingText: "Loading newer lines",
+                      loading: loadingNewer(),
+                      error: newerError() && `Newer lines did not load. ${newerError()}`,
+                      onLoad: () => void loadNewer(),
+                    }
               }
-            >
-              <LineDetails
-                line={line()}
-                showHost={!props.container.host}
-                onPrevious={neighbour(-1) && (() => move(-1))}
-                onNext={neighbour(1) && (() => move(1))}
-                onClose={close}
-              />
-            </SplitterPanel>
-          </>
-        )}
-      </Show>
-      <Drawer
-        open={inSheet()}
-        onOpenChange={({ open }) => {
-          // It says so again once it has slid out, also when the window got wider and
-          // the line is now open beside the list.
-          if (!open && inSheet()) close();
-        }}
-        finalFocusEl={() => {
-          if (props.connection.locked()) return loginField();
-          // Still chosen when the window got wider: the line is open beside the list. The
-          // list is gone when Back went past it.
-          const line = chosen() ?? lastChosen;
-          return line && lines()?.includes(line) ? list!.focusable(line) : null;
-        }}
-        lazyMount
-        unmountOnExit
-      >
-        <DrawerContent
-          showGrabber={false}
-          aria-label="Line details"
-          class="max-h-[calc(100dvh-4rem)]! rounded-t-[18px]! border-border text-sm shadow-[0_-12px_32px_rgba(27,31,46,.18)]"
-        >
-          <Show when={sheetLine()}>
-            {(line) => (
-              <LineDetails
-                line={line()}
-                showHost={!props.container.host}
-                onClose={close}
-                phone
-              />
-            )}
+            />
           </Show>
-        </DrawerContent>
-      </Drawer>
-    </SplitterRootProvider>
+          <Show when={props.live && paused() && (arrived() > 0 || gap())}>
+            <NewLines count={gap() ? undefined : arrived()} onClick={resume} />
+          </Show>
+          <Show when={!props.phone}>
+            <footer class="flex min-h-13.75 flex-none flex-wrap items-center justify-between gap-x-3.5 gap-y-2 border-t border-rule px-5 py-2.5 text-muted-foreground">
+              <span>{footText()}</span>
+              <Zones lines={lines()!} range={props.range} />
+            </footer>
+          </Show>
+        </div>
+      </Show>
+      <Show when={props.phone}>
+        <PhoneRangeBar
+          range={props.range}
+          onRange={chooseRange}
+          beside={
+            <LiveSwitch
+              ref={(button) => (switchButton = button)}
+              state={liveState()}
+              onClick={onSwitch}
+              phone
+            />
+          }
+        >
+          <Show when={lost() && lines()?.length}>
+            {(count) => <p class="text-muted-foreground">{countText(count(), true)}</p>}
+          </Show>
+        </PhoneRangeBar>
+      </Show>
+    </LinePanels>
   );
 }
 
@@ -695,13 +666,17 @@ function Notice(props: { children: string; onClose: () => void }) {
   );
 }
 
-function PhoneHeader(props: { container: Container; onBack: () => void }) {
+function PhoneHeader(props: {
+  container: Container;
+  results: string | undefined;
+  onBack: () => void;
+}) {
   return (
     <header class="flex-none border-b border-border bg-background py-1.5 pr-3 pl-1">
       <div class="flex items-center gap-1">
         <a
-          href={LIST_ADDRESS}
-          aria-label="Back to containers"
+          href={props.results ?? LIST_ADDRESS}
+          aria-label={props.results ? "Back to results" : "Back to containers"}
           onClick={(event) => {
             if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
             event.preventDefault();
@@ -727,25 +702,6 @@ function PhoneHeader(props: { container: Container; onBack: () => void }) {
   );
 }
 
-/** Between the list and the details beside it. */
-function Divider(props: { onFocusLost: () => void }) {
-  let divider!: HTMLButtonElement;
-  // It goes away when the window gets narrower, and the focus would go with it.
-  onCleanup(() => {
-    if (document.activeElement === divider) queueMicrotask(() => props.onFocusLost());
-  });
-  return (
-    <SplitterResizeTrigger
-      ref={divider}
-      id="lines:details"
-      aria-label="Resize line details"
-      class="group z-2 hover:bg-border focus-visible:ring-0 data-dragging:bg-border"
-    >
-      <span class="z-1 h-9 w-1.25 flex-none rounded-[3px] bg-grip group-hover:bg-ring group-focus-visible:bg-ring group-data-dragging:bg-ring" />
-    </SplitterResizeTrigger>
-  );
-}
-
 function NoHostNote() {
   return (
     <p class="text-muted-foreground">
@@ -759,30 +715,47 @@ function NoHostNote() {
 function NoLines(props: { container: string; range: Range; onLatest: () => void }) {
   return (
     <Show
-      when={props.range.choice !== "latest"}
+      when={props.range.choice !== "latest" && props.range.choice !== "around"}
       fallback={
-        <Message title="No lines" under>
-          The hub has no lines from this container.
-        </Message>
+        <Show
+          when={props.range.choice === "around"}
+          fallback={
+            <Message title="No lines" under>
+              The hub has no lines from this container.
+            </Message>
+          }
+        >
+          <Message
+            title="No lines around this one"
+            under
+            action={<ShowLatest onClick={() => props.onLatest()} />}
+          >
+            The line, and those around it, are no longer stored.
+          </Message>
+        </Show>
       }
     >
       <Message
         title="No lines in this range"
         under
-        action={
-          <Button
-            variant="outline"
-            onClick={() => props.onLatest()}
-            class={cn(pill, "h-8.5 px-3.25 max-md:h-11")}
-          >
-            Show the latest lines
-          </Button>
-        }
+        action={<ShowLatest onClick={() => props.onLatest()} />}
       >
         Either {props.container} logged nothing between these times, or the lines were
         older than the hub keeps and have been deleted.
       </Message>
     </Show>
+  );
+}
+
+function ShowLatest(props: { onClick: () => void }) {
+  return (
+    <Button
+      variant="outline"
+      onClick={() => props.onClick()}
+      class={cn(pill, "h-8.5 px-3.25 max-md:h-11")}
+    >
+      Show the latest lines
+    </Button>
   );
 }
 
@@ -803,51 +776,4 @@ function Zones(props: { lines: Line[]; range: Range }) {
     return [...new Set(times.map(zoneName))];
   });
   return <span>Times are local ({zones().join(", then ")})</span>;
-}
-
-/**
- * The list and, while a line is chosen, its details: beside the list with a divider
- * on a wide window, and under it at a fixed height on a narrower one. Neither opening
- * the details nor crossing that width makes the list anew.
- */
-function createPanels(open: () => boolean) {
-  const beside = createMinWidth(1100);
-
-  // The width the reader gave the details, in pixels, for the next time they open.
-  const [width, setWidth] = createSignal(440);
-  const details = () =>
-    beside()
-      ? {
-          minSize: "340px",
-          maxSize: "680px",
-          resizeBehavior: "preserve-pixel-size" as const,
-        }
-      : { minSize: "52%", maxSize: "52%" };
-  // The list has no size of its own: "auto" leaves it what remains.
-  const sizes = () => (open() ? ["auto", beside() ? `${width()}px` : "52%"] : ["auto"]);
-
-  const splitter = useSplitter(() => ({
-    orientation: beside() ? ("horizontal" as const) : ("vertical" as const),
-    panels: [
-      // Beside the details, the list always has room for the range choices above it.
-      { id: "lines", minSize: open() && beside() ? "440px" : undefined },
-      ...(open() ? [{ id: "details", ...details() }] : []),
-    ],
-    defaultSize: sizes(),
-    // Percent of the whole, about the 24 px of the design.
-    keyboardResizeBy: 2,
-    // The splitter shows the resize cursor outside the divider with a <style> element,
-    // which the security policy blocks. This class does the same.
-    onResizeStart: () => document.documentElement.classList.add("resizing"),
-    onResizeEnd: ({ size }) => {
-      document.documentElement.classList.remove("resizing");
-      const root = document.getElementById(splitter().getRootProps().id as string);
-      if (beside() && size[1] && root) setWidth((size[1] / 100) * root.clientWidth);
-    },
-  }));
-  onCleanup(() => document.documentElement.classList.remove("resizing"));
-  // On a change of direction the splitter would take the old height for a width.
-  createEffect(on(beside, () => splitter().setSizes(sizes()), { defer: true }));
-
-  return { splitter, beside };
 }

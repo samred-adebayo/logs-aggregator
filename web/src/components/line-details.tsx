@@ -42,8 +42,13 @@ import { Failure, pill } from "./message";
  */
 export function LineDetails(props: {
   line: Line;
-  /** Show the host, for a container whose lines can come from several. */
+  /** Show the host, for lines that can come from several. */
   showHost?: boolean;
+  /**
+   * For a line among those of several containers: names its container, and offers the
+   * lines around it there.
+   */
+  around?: { href: string; onClick: () => void } | undefined;
   /** Left out at the first and the last line, where the button is disabled. */
   onPrevious?: () => void;
   onNext?: () => void;
@@ -80,6 +85,7 @@ export function LineDetails(props: {
   const fields = (): [name: string, value: string][] => {
     const line = props.line;
     const all: [string, string][] = [
+      ["Container", props.around ? line.container : ""],
       ["Local time", localTime(line.time)],
       ["UTC time", line.time],
       ["Stream", line.stream],
@@ -144,6 +150,27 @@ export function LineDetails(props: {
           props.phone ? "overscroll-contain px-4 pb-4" : "p-4",
         )}
       >
+        {/* A real link, so it can also be opened in a new tab. */}
+        <Show when={props.around}>
+          {(around) => (
+            <a
+              href={around().href}
+              onClick={(event) => {
+                if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+                  return;
+                }
+                event.preventDefault();
+                around().onClick();
+              }}
+              class={cn(
+                "flex-none self-start rounded-[3px] text-brand underline outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                props.phone && "py-2.5",
+              )}
+            >
+              Show the lines around it
+            </a>
+          )}
+        </Show>
         {/* Keyed: each line gets a tree of its own, open at its first levels. */}
         <Show
           when={json()}
@@ -226,7 +253,7 @@ export function LineDetails(props: {
 }
 
 /** The fields that stand next to each other on a phone. */
-const SHORT = new Set(["Stream", "Host", "Compose service"]);
+const SHORT = new Set(["Container", "Stream", "Host", "Compose service"]);
 
 /** How a tree of this line differs from the line, in words, or "" when it does not. */
 function differences(line: JsonLine): string {

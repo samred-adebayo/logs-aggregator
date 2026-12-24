@@ -25,7 +25,7 @@ When something goes wrong with an app on my server, I have to SSH in and dig thr
 - **Agent:** a Go program on the VPS. It follows container logs through the Docker Engine API and streams them to the hub over gRPC.
 - **Hub:** a Go server. It receives the stream, stores the lines, and serves the web page: a SolidJS app that is compiled into the hub, so running the hub needs no Node and no extra files. New lines reach the browser live.
 
-This is the design for v1. The page lists your containers, shows the lines of the one you choose for a time range, and opens any line in full, with a layout for the laptop and one for the phone. A switch makes it follow new lines as they arrive. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for what runs today.
+This is the design for v1. The page lists your containers, shows the lines of the one you choose for a time range, searches the stored lines for a text, in one container or all, and opens any line in full, with a layout for the laptop and one for the phone. A switch makes it follow new lines as they arrive. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for what runs today.
 
 ## What v1 will do
 
@@ -38,7 +38,7 @@ This is the design for v1. The page lists your containers, shows the lines of th
 ## Not yet
 
 - More than one server
-- Full-text search
+- A full-text index: a search reads the stored lines one by one
 - Log sources other than Docker (files, journald)
 - Alerts and notifications
 - Hiding secrets that apps print by mistake

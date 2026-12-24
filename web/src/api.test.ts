@@ -1,6 +1,15 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vite-plus/test";
 
-import { getContainers, getNewestLines, type News, NoAnswerError, openLive } from "./api";
+import {
+  getContainers,
+  getLinesAround,
+  getNewerLines,
+  getNewestLines,
+  type News,
+  NoAnswerError,
+  openLive,
+  searchLines,
+} from "./api";
 import { customRange, LATEST, type Range } from "./time";
 
 function answer(body: string, status = 200) {
@@ -309,5 +318,93 @@ describe("a live stream", () => {
     stream.end();
     await cut;
     allRemoved();
+  });
+});
+
+describe("search and the lines around one", () => {
+  const empty = '{"lines":[],"next":null,"position":"run.1"}';
+  const sent = (url: string) =>
+    Object.fromEntries(new URL(url, "http://hub").searchParams);
+
+  test("a search sends the text as typed, and no container when it is all", async () => {
+    const fake = answer(empty);
+    await searchLines("a&b %2B + c ", null, LATEST, null);
+    expect(sent(fake.mock.calls[0]![0])).toEqual({
+      text: "a&b %2B + c ",
+      order: "newest",
+      limit: "100",
+    });
+  });
+
+  test("a search in one container sends it, the bounds and the cursor", async () => {
+    const fake = answer(empty);
+    const start = Date.parse("2026-12-18T12:47:00Z");
+    await searchLines(
+      "x",
+      { host: "vps-1", container: "web" },
+      { choice: "1h", start },
+      "1796565600000000001.42",
+    );
+    expect(sent(fake.mock.calls[0]![0])).toEqual({
+      text: "x",
+      host: "vps-1",
+      container: "web",
+      start: "2026-12-18T12:47:00.000Z",
+      order: "newest",
+      limit: "100",
+      cursor: "1796565600000000001.42",
+    });
+  });
+
+  test("a search leaves out an empty host", async () => {
+    const fake = answer(empty);
+    await searchLines("x", { host: "", container: "web" }, LATEST, null);
+    expect(sent(fake.mock.calls[0]![0])).not.toHaveProperty("host");
+  });
+
+  test("newer lines are asked for oldest first from the cursor", async () => {
+    const fake = answer(empty);
+    await getNewerLines({ host: "", container: "web" }, "1796565600000000001.42");
+    expect(sent(fake.mock.calls[0]![0])).toEqual({
+      container: "web",
+      order: "oldest",
+      limit: "500",
+      cursor: "1796565600000000001.42",
+    });
+  });
+
+  test("around a line asks from just past it, keeping every digit", async () => {
+    const at = "1796565600123456789.41";
+    const line = (cursor: string) => ({ cursor });
+    const fake = vi.fn((url: string) => {
+      const older = url.includes("order=newest");
+      return Promise.resolve(
+        Response.json({
+          lines: older ? [line(at), line("older")] : [line("newer"), line("newest")],
+          next: older ? "older" : "newest",
+          position: older ? "run.1" : "run.2",
+        }),
+      );
+    });
+    vi.stubGlobal("fetch", fake);
+    const found = await getLinesAround({ host: "vps-1", container: "web" }, at);
+    const queries = fake.mock.calls.map(([url]) => sent(url));
+    expect(queries).toEqual([
+      {
+        host: "vps-1",
+        container: "web",
+        order: "newest",
+        limit: "250",
+        cursor: "1796565600123456789.42",
+      },
+      { host: "vps-1", container: "web", order: "oldest", limit: "250", cursor: at },
+    ]);
+    // Newest first, as every page is.
+    expect(found.lines.map((l) => l.cursor)).toEqual(["newest", "newer", at, "older"]);
+    expect([found.next, found.newer, found.position]).toEqual([
+      "older",
+      "newest",
+      "run.1",
+    ]);
   });
 });
