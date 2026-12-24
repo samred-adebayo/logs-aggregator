@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, test, vi } from "vite-plus/test";
 
 import {
+  aroundText,
   clockTime,
+  cursorTime,
   customRange,
   dayName,
   dayOf,
@@ -117,5 +119,33 @@ describe("ranges", () => {
     "range=custom&from=2026-02-30T01:00Z&to=2026-12-17T01:00Z",
   ])("a bad value in the address means Latest: %s", (query) => {
     expect(readRange(new URLSearchParams(query))).toBe(LATEST);
+  });
+});
+
+describe("around a line", () => {
+  const read = (query: string) => readRange(new URLSearchParams(query));
+  const at = "1796565600123456789.41";
+
+  test("survives the address", () => {
+    const range = { choice: "around" as const, at };
+    expect(rangeQuery(range)).toEqual({ range: "around", at });
+    expect(read(new URLSearchParams(rangeQuery(range)).toString())).toEqual(range);
+  });
+
+  test("means Latest when the place is not a cursor", () => {
+    for (const bad of ["", "1", "1.0", "a.b", "1.2.3", "1.-1"]) {
+      expect(read(`range=around&at=${bad}`)).toBe(LATEST);
+    }
+    expect(read("range=around")).toBe(LATEST);
+  });
+
+  test("the time inside a cursor is cut from its digits", () => {
+    // As a number, these nanoseconds would round up to the next millisecond.
+    expect(cursorTime("1796565600123999999.41")).toBe(1796565600123);
+    expect(cursorTime("5.1")).toBe(0);
+  });
+
+  test("names the day and the minute", () => {
+    expect(aroundText(Date.parse("2026-12-18T08:32:40Z"))).toBe("Around 18 Dec, 14:02");
   });
 });

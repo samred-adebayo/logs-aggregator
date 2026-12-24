@@ -20,7 +20,7 @@ What the project is and how it works: see the [README](../README.md); what is bu
 **Later:**
 - container CPU and memory (the first thing after v1; v1 is logs only, decided 2026-12-14);
 - several VPSs (several agents, one hub);
-- full-text search;
+- a full-text index, so that a search need not read the stored lines one by one;
 - log sources other than Docker (files, journald);
 - alerts ("tell me when app X logs an error");
 - hiding secrets that apps print by mistake (redaction);
@@ -82,7 +82,7 @@ Each phase becomes one or more issues. The factory builds each from a plan I app
 - ADR: storage. Labels are settled in [ADR 0018](adr/0018-identify-lines-by-host-and-container-name.md).
 
 **Phase 5: web UI.** A page that lists and filters stored logs.
-- Built: the container list, a container's lines for a time range, the details of a line, the phone layout, and messages for no lines and for a hub that can't be reached. Since the login (Phase 8) it can also be opened from another machine or a phone.
+- Built: the container list, a container's lines for a time range, a search of the lines in one container or all, the details of a line, the phone layout, and messages for no lines and for a hub that can't be reached. Since the login (Phase 8) it can also be opened from another machine or a phone.
 - Learn: Solid signals and components, Vite, Go's `embed`, Content-Security-Policy.
 - ADR: the page's framework and how it ships, settled in [ADR 0031](adr/0031-embed-solid-page-in-hub.md).
 

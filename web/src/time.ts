@@ -1,4 +1,5 @@
 // The API's times are UTC with 9 fractional digits. The page shows local time.
+import { createSignal, onCleanup } from "solid-js";
 
 /** Cuts a time to milliseconds, all that a JavaScript Date can hold. */
 function toDate(time: string): Date {
@@ -35,6 +36,17 @@ const localDay = (d: Date) =>
 /** The local day of a line's time, or today's, such as 2026-12-18. */
 export const dayOf = (time?: string) => localDay(time ? toDate(time) : new Date());
 
+/**
+ * Today's local day, looked at once a minute: a page left open past midnight must not
+ * show yesterday's lines as today's.
+ */
+export function createToday() {
+  const [today, setToday] = createSignal(dayOf());
+  const clock = setInterval(() => setToday(dayOf()), 60_000);
+  onCleanup(() => clearInterval(clock));
+  return today;
+}
+
 /** The local day in words, such as Friday 18 December 2026. */
 export function dayName(time: string): string {
   const d = toDate(time);
@@ -50,20 +62,22 @@ const PRESETS = { "15m": 15, "1h": 60, "24h": 24 * 60 };
 type Preset = keyof typeof PRESETS;
 
 /**
- * Which lines to show: `start <= time < end`, in milliseconds since 1970, both on a
- * whole minute. A bound that is missing is open, so `latest` has neither. The start
- * of a preset is worked out once, when it is chosen, so older pages keep it.
+ * Which lines to show. Either those with `start <= time < end`, in milliseconds since
+ * 1970, both on a whole minute: a bound that is missing is open, so `latest` has
+ * neither. The start of a preset is worked out once, when it is chosen, so older pages
+ * keep it. Or, for `around`, those before and after the line at `at`, its cursor.
  */
 export interface Range {
-  choice: "latest" | Preset | "custom";
+  choice: "latest" | Preset | "custom" | "around";
   start?: number;
   end?: number;
+  at?: string;
 }
 
 export const LATEST: Range = { choice: "latest" };
 
 /** The range a choice means now. Custom begins as the last hour. */
-export function rangeFor(choice: Range["choice"]): Range {
+export function rangeFor(choice: Exclude<Range["choice"], "around">): Range {
   const now = Math.floor(Date.now() / MINUTE) * MINUTE;
   if (choice === "latest") return LATEST;
   if (choice === "custom") return customRange(now - 60 * MINUTE, now);
@@ -87,6 +101,30 @@ export function sinceText(start: number, today: string): string {
   const clock = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
   return `Since ${localDay(d) === today ? "" : day}${clock}`;
 }
+
+/** Such as "Around 18 Dec, 14:02". */
+export function aroundText(ms: number): string {
+  const d = new Date(ms);
+  const day = `${d.getDate()} ${MONTHS[d.getMonth()]!.slice(0, 3)}`;
+  return `Around ${day}, ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** Such as "14:02 on 18 December". */
+export function momentText(ms: number): string {
+  const d = new Date(ms);
+  const clock = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return `${clock} on ${d.getDate()} ${MONTHS[d.getMonth()]}`;
+}
+
+/** A cursor as the API gives it, `<nanoseconds>.<id>`, with an id of at least 1. */
+const CURSOR = /^\d+\.\d*[1-9]\d*$/;
+
+/**
+ * The time inside a cursor, in milliseconds. The digits below a millisecond are cut off
+ * the text: as a number, the nanoseconds would be rounded.
+ */
+export const cursorTime = (cursor: string) =>
+  Number(cursor.slice(0, cursor.indexOf(".")).slice(0, -6));
 
 /** A time as a browser's date and time field holds it: local, such as 2026-12-18T14:04. */
 export function toField(ms: number): string {
@@ -113,6 +151,7 @@ function fromAddress(text: string | null): number {
 /** The part of the page's address that holds a range. Latest has none. */
 export function rangeQuery(range: Range): Record<string, string> {
   if (range.choice === "latest") return {};
+  if (range.choice === "around") return { range: "around", at: range.at! };
   if (range.choice !== "custom") return { range: range.choice };
   return {
     range: "custom",
@@ -125,6 +164,10 @@ export function rangeQuery(range: Range): Record<string, string> {
 export function readRange(query: URLSearchParams): Range {
   const choice = query.get("range") ?? "";
   if (Object.hasOwn(PRESETS, choice)) return rangeFor(choice as Preset);
+  if (choice === "around") {
+    const at = query.get("at") ?? "";
+    return CURSOR.test(at) ? { choice: "around", at } : LATEST;
+  }
   if (choice !== "custom") return LATEST;
   const from = fromAddress(query.get("from"));
   const to = fromAddress(query.get("to"));

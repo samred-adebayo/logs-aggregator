@@ -256,6 +256,23 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+/** The requests for lines that have all these parameters. Null stands for "not sent". */
+export const lineRequests = (wanted: Record<string, string | null> = {}) =>
+  hub.asked.filter(
+    ({ url }) =>
+      url.pathname === "/api/lines" &&
+      Object.entries(wanted).every(
+        ([name, value]) => url.searchParams.get(name) === value,
+      ),
+  );
+/** The n-th of them, once it was made. */
+export const lineRequest = (wanted: Record<string, string | null>, n = 0) =>
+  vi.waitFor(() => {
+    const found = lineRequests(wanted)[n];
+    if (!found) throw new Error(`no request ${n} for ${JSON.stringify(wanted)}`);
+    return found;
+  });
+
 /** The rows of the list that hold a line, and one of them by its text. */
 export const rows = () => [
   ...document.querySelectorAll<HTMLTableRowElement>("tr[data-line]"),

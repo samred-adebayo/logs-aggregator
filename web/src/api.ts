@@ -244,21 +244,113 @@ export function getNewestLines(
   return get<Page>(
     "/api/lines",
     {
-      ...(of.host ? { host: of.host } : {}),
-      container: of.container,
-      ...(range.start === undefined
-        ? {}
-        : { start: new Date(range.start).toISOString() }),
-      // The hub takes years of four digits. No line is later than the last of them.
-      ...(range.end === undefined || range.end > LAST_MINUTE
-        ? {}
-        : { end: new Date(range.end).toISOString() }),
+      ...containerQuery(of),
+      ...boundsQuery(range),
       order: "newest",
       limit: String(PAGE_SIZE),
       ...(cursor === null ? {} : { cursor }),
     },
     signal,
   );
+}
+
+const containerQuery = (of: Container): Record<string, string> => ({
+  ...(of.host ? { host: of.host } : {}),
+  container: of.container,
+});
+
+const boundsQuery = (range: Range): Record<string, string> => ({
+  ...(range.start === undefined ? {} : { start: new Date(range.start).toISOString() }),
+  // The hub takes years of four digits. No line is later than the last of them.
+  ...(range.end === undefined || range.end > LAST_MINUTE
+    ? {}
+    : { end: new Date(range.end).toISOString() }),
+});
+
+/** A search reads for a while at the hub, so its pages are smaller. */
+const SEARCH_SIZE = 100;
+
+/**
+ * Reads the newest lines with `text` in them, in one container or, when `where` is null,
+ * in all. A page can end before it is full, even empty: `next` is null only once the
+ * whole range was searched.
+ */
+export function searchLines(
+  text: string,
+  where: Container | null,
+  range: Range,
+  cursor: string | null,
+  signal?: AbortSignal,
+): Promise<Page> {
+  return get<Page>(
+    "/api/lines",
+    {
+      text,
+      ...(where ? containerQuery(where) : {}),
+      ...boundsQuery(range),
+      order: "newest",
+      limit: String(SEARCH_SIZE),
+      ...(cursor === null ? {} : { cursor }),
+    },
+    signal,
+  );
+}
+
+/**
+ * Reads the lines after a cursor. They come oldest first, and `next` is where the page
+ * after starts, or null when there is none.
+ */
+export function getNewerLines(
+  of: Container,
+  cursor: string,
+  signal?: AbortSignal,
+  limit = PAGE_SIZE,
+): Promise<Page> {
+  return get<Page>(
+    "/api/lines",
+    { ...containerQuery(of), order: "oldest", limit: String(limit), cursor },
+    signal,
+  );
+}
+
+/** How many lines are read on each side of the line that the list opens at. */
+const AROUND = 250;
+
+export interface Around extends Page {
+  /** Where the next newer page starts, or null when there is none. */
+  newer: string | null;
+  /** The line at the place asked for, or the nearest one when it is gone. */
+  near: Line | undefined;
+}
+
+/** Reads the line whose cursor is `at`, and the lines before and after it. */
+export async function getLinesAround(
+  of: Container,
+  at: string,
+  signal?: AbortSignal,
+): Promise<Around> {
+  // The cursor just past the line: what is older than that starts with the line itself.
+  const [time, id] = at.split(".");
+  const [older, newer] = await Promise.all([
+    get<Page>(
+      "/api/lines",
+      {
+        ...containerQuery(of),
+        order: "newest",
+        limit: String(AROUND),
+        cursor: `${time}.${BigInt(id!) + 1n}`,
+      },
+      signal,
+    ),
+    getNewerLines(of, at, signal, AROUND),
+  ]);
+  return {
+    lines: [...newer.lines.toReversed(), ...older.lines],
+    next: older.next,
+    newer: newer.next,
+    position: older.position,
+    near: older.lines[0] ?? newer.lines[0],
+  };
 }
 
 /** What a live stream says. Each kind says up to which position the page now knows all. */

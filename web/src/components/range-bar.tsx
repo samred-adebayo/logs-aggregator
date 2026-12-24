@@ -16,6 +16,8 @@ import {
 import { cn } from "@/lib/utils";
 
 import {
+  aroundText,
+  cursorTime,
   customRange,
   fromField,
   lastMinute,
@@ -26,13 +28,26 @@ import {
 } from "../time";
 
 /** Each choice, and its name on a phone, where nothing around it explains it. */
-const CHOICES: [Range["choice"], string, string][] = [
+const CHOICES: [Choice, string, string][] = [
   ["latest", "Latest", "Latest"],
   ["15m", "15 min", "Last 15 min"],
   ["1h", "1 hour", "Last hour"],
   ["24h", "24 hours", "Last 24 hours"],
   ["custom", "Custom", "Custom"],
 ];
+
+type Choice = Exclude<Range["choice"], "around">;
+
+/** A search looks through everything stored, so there the latest is "Any time". */
+const choices = (searching?: boolean) =>
+  searching
+    ? CHOICES.map(([choice, ...names]): [Choice, string, string] =>
+        choice === "latest" ? [choice, "Any time", "Any time"] : [choice, ...names],
+      )
+    : CHOICES;
+
+/** The name of the range around a line, which none of the choices is. */
+const aroundName = (range: Range) => aroundText(cursorTime(range.at!));
 
 /** The time range and the wrapping of the lines, above the list. */
 export function RangeBar(props: {
@@ -42,16 +57,17 @@ export function RangeBar(props: {
   today: string;
   wrap: boolean;
   onWrap: (wrap: boolean) => void;
+  searching?: boolean;
 }) {
   return (
     <div class="flex flex-wrap items-center gap-x-3.5 gap-y-2.5 border-b border-rule px-5 pb-3.5">
       <SegmentGroup
         aria-label="Time range"
         value={props.range.choice}
-        onValueChange={({ value }) => props.onRange(rangeFor(value as Range["choice"]))}
+        onValueChange={({ value }) => props.onRange(rangeFor(value as Choice))}
         class="rounded-[11px] bg-segments p-0.75 [&_[data-part=indicator]]:rounded-lg [&_[data-part=indicator]]:shadow-[0_0_0_1px_var(--border),0_1px_2px_rgba(27,31,46,.06)]"
       >
-        <For each={CHOICES}>
+        <For each={choices(props.searching)}>
           {([choice, label]) => (
             <SegmentGroupItem
               value={choice}
@@ -65,10 +81,19 @@ export function RangeBar(props: {
       <Show
         when={props.range.choice === "custom"}
         fallback={
-          <Show when={props.range.start}>
-            {(start) => (
-              <span class="text-muted-foreground">{sinceText(start(), props.today)}</span>
-            )}
+          <Show
+            when={props.range.choice === "around"}
+            fallback={
+              <Show when={props.range.start}>
+                {(start) => (
+                  <span class="text-muted-foreground">
+                    {sinceText(start(), props.today)}
+                  </span>
+                )}
+              </Show>
+            }
+          >
+            <span class="text-muted-foreground">{aroundName(props.range)}</span>
           </Show>
         }
       >
@@ -94,9 +119,10 @@ export function PhoneRangeBar(props: {
   range: Range;
   onRange: (range: Range) => void;
   /** Shown above the controls. */
-  children: JSX.Element;
+  children?: JSX.Element;
   /** Shown beside the range. */
-  beside: JSX.Element;
+  beside?: JSX.Element;
+  searching?: boolean;
 }) {
   return (
     <footer class="flex flex-none flex-col gap-2.5 border-t border-border bg-background px-3 pt-2.5 pb-[max(1.75rem,env(safe-area-inset-bottom))]">
@@ -113,11 +139,16 @@ export function PhoneRangeBar(props: {
           aria-label="Time range"
           value={props.range.choice}
           onChange={(event) =>
-            props.onRange(rangeFor(event.currentTarget.value as Range["choice"]))
+            props.onRange(rangeFor(event.currentTarget.value as Choice))
           }
           class="h-11.5 min-w-0 flex-1 rounded-[10px] border border-field-border bg-background px-2.5 text-[16px] outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/20"
         >
-          <For each={CHOICES}>
+          <Show when={props.range.choice === "around"}>
+            <option value="around" selected>
+              {aroundName(props.range)}
+            </option>
+          </Show>
+          <For each={choices(props.searching)}>
             {([choice, , label]) => (
               <option value={choice} selected={props.range.choice === choice}>
                 {label}
