@@ -40,6 +40,8 @@ PREFIX = os.environ.get("TEST_PREFIX", "")
 PROJECT = PREFIX + "logs-aggregator"
 HUB, AGENT, APP = f"{PROJECT}-hub-1", f"{PROJECT}-agent-1", f"{PREFIX or 'test-'}app"
 IMAGE = "ghcr.io/samred-adebayo/logs-aggregator-"
+# The image the programs are built with. It has a shell, which theirs have not.
+GO_IMAGE = re.search(r"(golang:\S+)", (REPO / "Dockerfile").read_text())[1]
 LINUX = sys.platform == "linux"
 SUDO = ["sudo"] if LINUX and os.geteuid() != 0 else []
 
@@ -104,9 +106,11 @@ def stand_in(commands):
         commands,
     )
     # These images were built here, and nothing is published yet.
-    commands = commands.replace("docker compose pull\n", "")
+    commands = re.sub(r"docker compose pull( &&)?\n", "", commands)
     if PREFIX:
         commands = commands.replace("logs-aggregator-hub-1", HUB)
+        # A volume's name too, or a test beside a real install would name that one's store.
+        commands = commands.replace("logs-aggregator_", f"{PROJECT}_")
     if not LINUX:  # Docker Desktop hides who owns a file, and there may be no sudo.
         commands = commands.replace("sudo install -d -m 700 -o 65532 -g 65532", "mkdir -m 700")
     if not SUDO:
@@ -123,6 +127,7 @@ def command_of(step):
 
 
 def step(name, ok=True):
+    """Runs a step, which must succeed, or with ok=False must fail."""
     r = subprocess.run(
         command_of(name),
         cwd=FOLDER if FOLDER.exists() else HOME,
@@ -130,8 +135,7 @@ def step(name, ok=True):
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180,
     )
     printed.append(r.stdout)
-    if ok:
-        check(r.returncode == 0, f"step {name}", r.stdout)
+    check((r.returncode == 0) == ok, f"step {name}" + ("" if ok else " fails"), r.stdout)
     return r.stdout
 
 
@@ -300,8 +304,7 @@ def images_hold_no_secret():
 
 def start_app():
     """An app whose lines the test can choose: the Go image has a shell, and is here for the build."""
-    image = re.search(r"(golang:\S+)", (REPO / "Dockerfile").read_text())[1]
-    run("docker", "run", "-d", "--name", APP, image, "sleep", "infinity")
+    run("docker", "run", "-d", "--name", APP, GO_IMAGE, "sleep", "infinity")
 
 
 def secret_files():
@@ -314,6 +317,14 @@ def install():
     step("versions")
     step("fetch")
     step("version")
+    # A setting of one's own, which fetching the files again must keep.
+    env = FOLDER / ".env"
+    setting = "LOGS_AGGREGATOR_MAX_SIZE=6GiB"
+    text, found = re.subn(r"^LOGS_AGGREGATOR_MAX_SIZE=.*$", setting, env.read_text(), flags=re.M)
+    env.write_text(text if found else f"{text.rstrip()}\n{setting}\n")
+    mine = env.read_text()
+    step("fetch")
+    check(env.read_text() == mine, "fetching the files again keeps the changed .env")
     step("folders")
     step("pull")
     # Ctrl-C at each place where someone may press it.
@@ -364,6 +375,31 @@ def agent_enrolls():
     out = step("check")
     check("hub: web page on" in out and out.endswith("401\n"), "the check in the guide shows what it says", out)
     return browser, host, secrets
+
+
+def settings():
+    print("\n=== How the containers are set up")
+    for name in HUB, AGENT:
+        config = inspect(name)["HostConfig"]
+        check(config["RestartPolicy"]["Name"] == "unless-stopped", f"{name} starts again by itself", str(config["RestartPolicy"]))
+        log = {"Type": "json-file", "Config": {"max-size": "10m", "max-file": "3"}}
+        check(config["LogConfig"] == log, f"the log of {name} stays small", str(config["LogConfig"]))
+    command = inspect(HUB)["Config"]["Cmd"]
+    check("-max-size=6GiB" in command, "the size limit in .env reaches the hub", str(command))
+
+
+def in_volume(*command, mode="ro"):
+    """Runs a command that sees the hub's volume as /volume and the guide's copy as /copy."""
+    return run(
+        "docker", "run", "--rm", "--name", f"{PREFIX or 'test-'}volume",
+        "-v", f"{PROJECT}_hub-data:/volume:{mode}", "-v", f"{FOLDER / 'store-copy'}:/copy:ro",
+        GO_IMAGE, *command,
+    )
+
+
+def same_as_copy():
+    out = in_volume("diff", "-r", "/volume", "/copy")
+    check(out == "", "the hub's volume holds the copy, and nothing else", out)
 
 
 def page(browser):
@@ -475,13 +511,65 @@ def updates(host):
     still_there(PASSWORD, "v0.1.0")
 
     print("\n=== Back with a copy of the store")
+
+    def old_version():
+        # The sed line of the step before, as the guide says. No pull or up in it.
+        subprocess.run(["bash", "-ec", STEPS["rollback"].splitlines()[0]], cwd=FOLDER, env=ENV, check=True)
+
+    before = inspect(HUB)
+    step("restore", ok=False)  # there is no copy yet
+    after = inspect(HUB)
+    check(
+        after["Id"] == before["Id"] and after["State"]["Running"] and after["State"]["StartedAt"] == before["State"]["StartedAt"],
+        "without a copy, the same hub goes on running",
+    )
     step("copy")
     still_there(PASSWORD, "v0.1.0")
+    run(*SUDO, "touch", str(FOLDER / "store-copy/of-the-first-copy"))
+    step("copy")
+    files = run(*SUDO, "ls", "-Ap", str(FOLDER / "store-copy")).split()
+    check(
+        {"logs.db", "hub.pem"} <= set(files) and "of-the-first-copy" not in files and not any(f.endswith("/") for f in files),
+        "a second copy replaces the first",
+        str(files),
+    )
+    check(not (FOLDER / "store-copy.new").exists(), "and leaves no half copy")
+    still_there(PASSWORD, "v0.1.0")
+
+    # While the hub runs, with the version unchanged. Compose then has no reason to replace the
+    # running hub, so only "docker compose stop" frees the volume that the restore deletes.
+    step("restore")
+    same_as_copy()
+    step("restore-start")
+    still_there(PASSWORD, "v0.1.0")
+
+    # While the hub runs a newer version.
     step("update")
     still_there(PASSWORD, "v0.1.1")
-    # The sed line of the step before, as the guide says. No pull or up in it.
-    subprocess.run(["bash", "-ec", STEPS["rollback"].splitlines()[0]], cwd=FOLDER, env=ENV, check=True)
+    old_version()
     step("restore")
+    same_as_copy()
+    step("restore-start")
+    still_there(PASSWORD, "v0.1.0")
+
+    # After a crash, which leaves a log beside the store.
+    run("docker", "kill", HUB)
+    files = in_volume("ls", "/volume").split()
+    check("logs.db-wal" in files, "a killed hub leaves logs.db-wal", str(files))
+    in_volume("sh", "-c", "head -c 4096 /dev/urandom >> /volume/logs.db-wal", mode="rw")
+    step("restore")
+    same_as_copy()
+    # A restore that breaks off right after it has deleted the volume: the guide's own commands
+    # up to that one, and then the whole block again.
+    block = STEPS["restore"].splitlines()
+    (cut,) = [i for i, line in enumerate(block) if line.startswith("docker volume rm ")]
+    broken = "\n".join(block[: cut + 1]).removesuffix(" &&") + "\n"
+    run("bash", "-ec", stand_in(broken), cwd=FOLDER)
+    left = run("docker", "volume", "ls", "-q", "--filter", f"name={PROJECT}_hub-data")
+    check(not left.strip(), "a restore that breaks off there leaves no volume", left)
+    step("restore")
+    same_as_copy()
+    step("restore-start")
     still_there(PASSWORD, "v0.1.0")
 
     print("\n=== Another password")
@@ -538,6 +626,7 @@ def main():
         images_hold_no_secret()
         install()
         browser, host, secrets = agent_enrolls()
+        settings()
         page(browser)
         ports()
         quiet(browser)
