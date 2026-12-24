@@ -12,7 +12,9 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/samred-adebayo/logs-aggregator/internal/live"
@@ -522,4 +524,249 @@ func request(url, cookie string) *http.Request {
 	req, _ := http.NewRequest("GET", url, nil)
 	req.Header.Set("Cookie", cookie)
 	return req
+}
+
+// pipeListener hands out one end of a net.Pipe: a connection with no buffer of
+// its own, which works on synctest's clock, as a socket does not.
+type pipeListener struct {
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *pipeListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)} }
+
+// pipeConn is the hub's end, which tells when the hub closed it.
+type pipeConn struct {
+	net.Conn
+	once     sync.Once
+	closedAt chan time.Time
+}
+
+func (c *pipeConn) Close() error {
+	c.once.Do(func() { c.closedAt <- time.Now() })
+	return c.Conn.Close()
+}
+
+// servePipe runs Serve and asks it for target. It returns the browser's end of
+// the connection, and when the hub closed its own. Call stop before the end of
+// the synctest bubble.
+func servePipe(t *testing.T, r Reader, target string) (conn net.Conn, closedAt <-chan time.Time, stop func()) {
+	t.Helper()
+	lis := &pipeListener{conns: make(chan net.Conn), closed: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Serve(ctx, lis, r, live.New(nothing{}), nil, &safeBuf{}) }()
+	browser, hub := net.Pipe()
+	end := &pipeConn{Conn: hub, closedAt: make(chan time.Time, 1)}
+	lis.conns <- end
+	if _, err := fmt.Fprintf(browser, "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", target); err != nil {
+		t.Fatal(err)
+	}
+	return browser, end.closedAt, func() {
+		browser.Close()
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+// atRate reads from r no faster than rate bytes a second.
+type atRate struct {
+	r    io.Reader
+	rate int
+}
+
+func (a atRate) Read(p []byte) (int, error) {
+	n, err := a.r.Read(p[:min(len(p), 1000)])
+	time.Sleep(time.Duration(n) * time.Second / time.Duration(a.rate))
+	return n, err
+}
+
+// download reads the answer on conn at rate and writes its body to dst. It
+// returns an error when the answer breaks off.
+func download(conn net.Conn, rate int, dst io.Writer) error {
+	resp, err := http.ReadResponse(bufio.NewReader(atRate{conn, rate}), nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, err = io.Copy(dst, resp.Body)
+	return err
+}
+
+// oneLine is a store with one line. It makes the line's text for each answer,
+// and keeps nothing of it.
+type oneLine struct {
+	Reader
+	text func() string
+}
+
+func (o oneLine) Between(context.Context, string, string, time.Time, time.Time, store.Cursor, int) ([]logline.Line, store.Cursor, error) {
+	return []logline.Line{mk("a", "web", 0, o.text())}, store.Cursor{}, nil
+}
+
+// replies counts the goroutines that are sending an answer.
+func replies() int {
+	buf := make([]byte, 4<<20)
+	return strings.Count(string(buf[:runtime.Stack(buf, true)]), "webapi.(*handler).reply(")
+}
+
+// heap is the memory in use, after what nothing holds any more is freed.
+func heap() int64 {
+	// More than once: encoding/json keeps its buffer for a collection or two.
+	for range 4 {
+		runtime.GC()
+	}
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return int64(m.HeapAlloc)
+}
+
+// An answer has 5 minutes in all, however steadily the browser takes it.
+func TestLinesTotalLimit(t *testing.T) {
+	// Zero bytes are written as \u0000 each, so this answer has about 24 MB.
+	const zeros, size = 4_000_000, 6 * 4_000_000
+	big := oneLine{text: func() string { return strings.Repeat("\x00", zeros) }}
+
+	// At 3 kB/s each piece of 64 KiB is in time, so only the total limit cuts.
+	t.Run("3 kB/s", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			before := heap()
+			began := time.Now()
+			conn, closedAt, stop := servePipe(t, big, "/api/lines?container=web")
+			defer stop()
+			got := make(chan error, 1)
+			go func() { got <- download(conn, 3000, io.Discard) }()
+
+			time.Sleep(time.Minute)
+			if n := replies(); n != 1 {
+				t.Errorf("%d answers being sent, want 1", n)
+			}
+			if held := heap() - before; held < size {
+				t.Errorf("%d bytes held for a slow browser, want at least %d", held, size)
+			}
+
+			if err := <-got; err == nil {
+				t.Error("the answer arrived whole")
+			}
+			if d := (<-closedAt).Sub(began); d <= 30*time.Second || d > 5*time.Minute {
+				t.Errorf("cut after %v", d)
+			}
+			synctest.Wait()
+			if n := replies(); n != 0 {
+				t.Errorf("%d answers still being sent", n)
+			}
+			if held := heap() - before; held > size/4 {
+				t.Errorf("%d bytes still held after the cut", held)
+			}
+		})
+	})
+
+	t.Run("1 kB/s", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			began := time.Now()
+			conn, closedAt, stop := servePipe(t, big, "/api/lines?container=web")
+			defer stop()
+			if err := download(conn, 1000, io.Discard); err == nil {
+				t.Error("the answer arrived whole")
+			}
+			if d := (<-closedAt).Sub(began); d > 5*time.Minute {
+				t.Errorf("cut after %v", d)
+			}
+		})
+	})
+
+	t.Run("a long line at 50 kB/s", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			text := strings.Repeat("x", 4_000_000)
+			conn, _, stop := servePipe(t, oneLine{text: func() string { return text }}, "/api/lines?container=web")
+			defer stop()
+			var body strings.Builder
+			if err := download(conn, 50_000, &body); err != nil {
+				t.Fatalf("cut after %d bytes: %v", body.Len(), err)
+			}
+			var got struct{ Lines []jsonLine }
+			if err := json.Unmarshal([]byte(body.String()), &got); err != nil || len(got.Lines) != 1 || got.Lines[0].Text != text {
+				t.Errorf("%d bytes that are not the line: %v", body.Len(), err)
+			}
+		})
+	})
+}
+
+// The live stream has no total limit.
+func TestLiveOutlastsLimits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		began := time.Now()
+		conn, _, stop := servePipe(t, nil, "/api/live?container=web")
+		defer stop()
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in := bufio.NewReader(resp.Body)
+		for beats := 0; time.Since(began) < 11*time.Minute; {
+			s, err := in.ReadString('\n')
+			if err != nil {
+				t.Fatalf("ended after %v and %d beats: %v", time.Since(began), beats, err)
+			}
+			if s == "event: beat\n" {
+				beats++
+			}
+		}
+		conn.Close()
+		synctest.Wait()
+		if n := streams(); n != 0 {
+			t.Errorf("%d streams left after the browser went", n)
+		}
+	})
+}
+
+// stopsBetween is a connection whose stream is stopped while its second piece is
+// written, which still succeeds.
+type stopsBetween struct {
+	http.ResponseWriter
+	s      *stream
+	writes int
+}
+
+func (w *stopsBetween) SetWriteDeadline(time.Time) error { return nil }
+
+func (w *stopsBetween) Flush() {}
+
+func (w *stopsBetween) Write(p []byte) (int, error) {
+	if w.writes++; w.writes == 2 {
+		w.s.stop()
+	}
+	return len(p), nil
+}
+
+// A stop between two pieces is remembered: the next one is not written.
+func TestLiveStopBetweenPieces(t *testing.T) {
+	w := &stopsBetween{}
+	w.s = &stream{w: w, rc: http.NewResponseController(w)}
+	if err := w.s.event("ready", positionJSON{"run.1"}); err != errOver {
+		t.Errorf("the stopped event: %v", err)
+	}
+	if w.writes != 2 {
+		t.Errorf("%d writes, want 2", w.writes)
+	}
+	if err := w.s.event("beat", positionJSON{"run.1"}); err != errOver || w.writes != 2 {
+		t.Errorf("a later event: %v, %d writes", err, w.writes)
+	}
 }

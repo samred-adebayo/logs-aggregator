@@ -165,6 +165,55 @@ describe("the switch", () => {
   });
 });
 
+describe("time limits", () => {
+  test("comments before “ready” do not keep a stream open", async () => {
+    await page();
+    press();
+    const stream = await hub.stream();
+    const comment = new TextEncoder().encode(":\n\n");
+    const comments = async (seconds: number) => {
+      for (let i = 0; i < seconds; i++) {
+        await pass(1000);
+        stream.send(comment);
+      }
+    };
+    await comments(14);
+    expect(stream.closed).toBe(false);
+    await comments(2);
+    expect(stream.closed).toBe(true);
+    expect(banner()!.textContent).toContain("Can't reach the hub");
+    await pass(2000);
+    const second = await hub.stream(1);
+    second.ready();
+    await vi.waitFor(() => expect(says()).toBe("Live"));
+  });
+
+  test("a late “ready” starts the 40 seconds afresh", async () => {
+    await page();
+    press();
+    const stream = await hub.stream();
+    await pass(14_000);
+    stream.ready();
+    await vi.waitFor(() => expect(says()).toBe("Live"));
+    await pass(39_000);
+    expect(stream.closed).toBe(false);
+    await pass(2000);
+    expect(stream.closed).toBe(true);
+  });
+
+  test("a stream that beats stays open for longer than 5 minutes", async () => {
+    const stream = await live();
+    for (let i = 0; i < 24; i++) {
+      await pass(15_000);
+      stream.say("beat", { position: "run.1" });
+    }
+    await drawn();
+    expect(stream.closed).toBe(false);
+    expect(hub.streams).toHaveLength(1);
+    expect(says()).toBe("Live");
+  });
+});
+
 describe("new lines", () => {
   test("show at the bottom, once each, and as text", async () => {
     const stream = await live();

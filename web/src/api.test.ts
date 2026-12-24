@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vite-plus/test";
 
-import { getContainers, getNewestLines, NoAnswerError } from "./api";
+import { getContainers, getNewestLines, type News, NoAnswerError, openLive } from "./api";
 import { customRange, LATEST, type Range } from "./time";
 
 function answer(body: string, status = 200) {
@@ -12,6 +12,19 @@ function answer(body: string, status = 200) {
 }
 
 afterEach(() => vi.unstubAllGlobals());
+
+/** Says, once called, whether every "abort" listener put on the signal was taken off. */
+function listeners(signal: AbortSignal) {
+  const added = vi.spyOn(signal, "addEventListener");
+  const removed = vi.spyOn(signal, "removeEventListener");
+  return () => {
+    const put = added.mock.calls.filter(([type]) => type === "abort");
+    expect(put.length).toBeGreaterThan(0);
+    for (const [, listener] of put) {
+      expect(removed).toHaveBeenCalledWith("abort", listener);
+    }
+  };
+}
 
 describe("api", () => {
   test("asks for the newest 500 lines, with every value encoded", async () => {
@@ -102,6 +115,14 @@ describe("api", () => {
     expect((error as Error).message).toBe(message);
   });
 
+  test("takes its abort listener off again after an answer", async () => {
+    answer('{"containers":[]}');
+    const cancel = new AbortController();
+    const allRemoved = listeners(cancel.signal);
+    await getContainers(cancel.signal);
+    allRemoved();
+  });
+
   describe("a hub that accepts the request and then says nothing", () => {
     beforeEach(() => {
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
@@ -148,7 +169,30 @@ describe("api", () => {
       expect(ended.mock.calls[0]![0]).toBeInstanceOf(NoAnswerError);
     });
 
-    test("but a long answer may take its time while it keeps coming", async () => {
+    test.each([
+      ["the containers", () => getContainers()],
+      [
+        "a page of lines",
+        () => getNewestLines({ host: "", container: "web" }, LATEST, null),
+      ],
+    ])("%s that trickles in is given up after 5 minutes", async (_, make) => {
+      const sent = slowly();
+      const ended = vi.fn<(error: unknown) => void>();
+      const request = make().catch(ended);
+      for (let at = 10_000; at <= 290_000; at += 10_000) {
+        await vi.advanceTimersByTimeAsync(10_000);
+        sent(" ");
+      }
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(ended).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(ended).toHaveBeenCalled();
+      await request;
+      expect(ended.mock.calls[0]![0]).toBeInstanceOf(NoAnswerError);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    test("but a long answer may take minutes", async () => {
       const sent = slowly();
       const request = getNewestLines({ host: "", container: "web" }, LATEST, null);
       const text = "x".repeat(4_000_000);
@@ -172,5 +216,98 @@ describe("api", () => {
       expect(error).not.toBeInstanceOf(NoAnswerError);
       expect(vi.getTimerCount()).toBe(0);
     });
+  });
+});
+
+describe("a live stream", () => {
+  /** A hub with one stream, sent by hand. The stream pays no heed to the abort. */
+  const streaming = (status = 200) => {
+    let out: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({ start: (c) => void (out = c) });
+    vi.stubGlobal("fetch", (url: string) =>
+      Promise.resolve(
+        url === "/api/session"
+          ? Response.json({ password: false, logged_in: true, expired: false })
+          : new Response(body, { status }),
+      ),
+    );
+    return {
+      /** Sends the events in one piece. */
+      send: (...events: Uint8Array[]) =>
+        out.enqueue(new Uint8Array(events.flatMap((bytes) => [...bytes]))),
+      end: () => out.close(),
+    };
+  };
+  /** An event as the hub writes it. */
+  const eventBytes = (event: string, data: unknown) =>
+    new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  const ready = eventBytes("ready", { position: "run.1" });
+  const lines = (position: string) => eventBytes("lines", { position, lines: [] });
+  const open = (hear: (news: News) => void, cancel = new AbortController()) =>
+    openLive({ host: "", container: "web" }, "run.1", hear, cancel.signal);
+
+  test("is not one when the status says so, whatever the body holds", async () => {
+    const stream = streaming(502);
+    stream.send(ready, lines("run.2"));
+    stream.end();
+    const hear = vi.fn<(news: News) => void>();
+    await expect(open(hear)).rejects.toBeInstanceOf(NoAnswerError);
+    expect(hear).not.toHaveBeenCalled();
+  });
+
+  test("says nothing more once closed, also within one piece", async () => {
+    const stream = streaming();
+    stream.send(ready);
+    const cancel = new AbortController();
+    const hear = vi.fn<(news: News) => void>(() => cancel.abort());
+    const { cut } = await open(hear, cancel);
+    stream.send(lines("run.2"), lines("run.3"));
+    stream.end();
+    await cut;
+    expect(hear.mock.calls.map(([news]) => news.position)).toEqual(["run.2"]);
+  });
+
+  test("says nothing of a piece that arrives after closing, and ends", async () => {
+    const stream = streaming();
+    stream.send(ready);
+    const cancel = new AbortController();
+    const hear = vi.fn<(news: News) => void>();
+    const { cut } = await open(hear, cancel);
+    cancel.abort();
+    stream.send(lines("run.2"));
+    await cut;
+    expect(hear).not.toHaveBeenCalled();
+  });
+
+  test("goes on after a mistake in the page", async () => {
+    const stream = streaming();
+    stream.send(ready);
+    const mistake = new Error("a mistake in the page");
+    const report = vi.fn<(error: unknown) => void>();
+    vi.stubGlobal("reportError", report);
+    const hear = vi.fn<(news: News) => void>().mockImplementationOnce(() => {
+      throw mistake;
+    });
+    const { cut } = await open(hear);
+    const ended = vi.fn<() => void>();
+    void cut.then(ended, ended);
+    stream.send(lines("run.2"), lines("run.3"));
+    await vi.waitFor(() => expect(hear).toHaveBeenCalledTimes(2));
+    expect(report).toHaveBeenCalledWith(mistake);
+    await new Promise((done) => setTimeout(done));
+    expect(ended).not.toHaveBeenCalled();
+    stream.end();
+    await cut;
+  });
+
+  test("takes its abort listener off again when the hub ends it", async () => {
+    const stream = streaming();
+    stream.send(ready);
+    const cancel = new AbortController();
+    const allRemoved = listeners(cancel.signal);
+    const { cut } = await open(() => {}, cancel);
+    stream.end();
+    await cut;
+    allRemoved();
   });
 });

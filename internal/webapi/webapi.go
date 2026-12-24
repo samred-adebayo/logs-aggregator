@@ -34,6 +34,9 @@ const (
 	defaultLimit = 500
 	maxLimit     = 1000
 	timeLayout   = "2006-01-02T15:04:05.000000000Z07:00"
+	// answerTime is how long a whole JSON answer may take on its way to the
+	// browser, however steadily the browser takes it.
+	answerTime = 5 * time.Minute
 )
 
 // Reader is the part of the store the API reads.
@@ -123,12 +126,18 @@ func (h *handler) reply(w http.ResponseWriter, status int, v any) {
 		panic(err) // every answer is made of plain texts and numbers
 	}
 	w.WriteHeader(status)
-	// Each piece gets its own time, in place of the server's limit for a whole
-	// answer: a page of very long lines takes minutes on a slow connection.
+	// In place of the server's limit of 30 seconds, because a page of very long
+	// lines takes minutes on a slow connection: each piece has sendTime, and all
+	// of them together have answerTime.
 	rc := http.NewResponseController(w)
+	end := time.Now().Add(answerTime)
 	for piece := range slices.Chunk(append(data, '\n'), sendBytes) {
+		by := time.Now().Add(sendTime)
+		if end.Before(by) {
+			by = end
+		}
 		// The error says that w is not a network connection, as in a test.
-		_ = rc.SetWriteDeadline(time.Now().Add(sendTime))
+		_ = rc.SetWriteDeadline(by)
 		if _, err := w.Write(piece); err != nil {
 			return
 		}
@@ -385,7 +394,7 @@ func Serve(ctx context.Context, lis net.Listener, r Reader, tail *live.Tail, aut
 	srv := &http.Server{
 		Handler:           NewHandler(r, tail, auth, errOut),
 		ReadHeaderTimeout: 5 * time.Second,
-		WriteTimeout:      30 * time.Second, // a JSON answer and a live stream set their own, piece by piece
+		WriteTimeout:      30 * time.Second, // a JSON answer and a live stream set their own
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    64 << 10,
 		ErrorLog:          log.New(errOut, "hub: web: ", 0),
