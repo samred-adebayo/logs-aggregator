@@ -38,11 +38,14 @@ export interface Page {
 
 const PAGE_SIZE = 500;
 
-/**
- * How long the hub may say nothing before the answer, or in the middle of it. The whole
- * answer may take longer: a page of very long lines does on a slow connection.
- */
+/** How long the hub may say nothing before the answer, or in the middle of it. */
 const TIME_LIMIT = 15_000;
+
+/**
+ * How long a whole request may take, however steadily its answer arrives. It leaves a
+ * slow connection time for a page of very long lines. The live stream has no such limit.
+ */
+const TOTAL_LIMIT = 300_000;
 
 /**
  * The hub gave no answer, or a proxy in front of it said so. The same request may well
@@ -64,8 +67,8 @@ export class TooManyTriesError extends Error {
 
 /**
  * Makes one request and reads its answer with `read`. A request that hears nothing for
- * too long got no answer. One that `signal` cancelled is neither: it ends with the
- * signal's reason.
+ * too long, or is not complete within the total limit, got no answer. One that `signal`
+ * cancelled is neither: it ends with the signal's reason.
  */
 async function ask<T>(
   path: string,
@@ -78,13 +81,15 @@ async function ask<T>(
   if (signal?.aborted) cancel();
   signal?.addEventListener("abort", cancel);
   let late = false;
+  const giveUp = () => {
+    late = true;
+    request.abort();
+  };
+  const total = setTimeout(giveUp, TOTAL_LIMIT);
   let limit: ReturnType<typeof setTimeout>;
   const wait = () => {
     clearTimeout(limit);
-    limit = setTimeout(() => {
-      late = true;
-      request.abort();
-    }, TIME_LIMIT);
+    limit = setTimeout(giveUp, TIME_LIMIT);
   };
   wait();
   let answered = false;
@@ -100,6 +105,7 @@ async function ask<T>(
     throw cause;
   } finally {
     clearTimeout(limit!);
+    clearTimeout(total);
     signal?.removeEventListener("abort", cancel);
   }
 }
@@ -263,8 +269,8 @@ export type News =
   | { kind: "reset"; reason: "restart" | "missed"; position: string };
 
 /**
- * The hub says something every 15 seconds. When not one byte came for this long, the
- * connection is dead.
+ * The hub says something every 15 seconds. When not one byte of a ready stream came for
+ * this long, the connection is dead.
  */
 const SILENCE = 40_000;
 
@@ -296,6 +302,7 @@ export async function openLive(
   const tell = (name: string, data: string) => {
     if (name === "ready") {
       limit = SILENCE;
+      heard = Date.now();
       isReady(true);
     } else if (name === "lines") {
       hear({
@@ -337,8 +344,9 @@ export async function openLive(
       for (;;) {
         const piece = await body.read().catch(() => null);
         if (!piece || piece.done || request.signal.aborted) return;
-        // Any byte will do: one long line can take minutes to arrive.
-        heard = Date.now();
+        // Before "ready", only that event ends the wait. After it, every byte counts as
+        // life, because one long line can take minutes to arrive.
+        if (limit === SILENCE) heard = Date.now();
         take(piece.value);
       }
     } finally {
