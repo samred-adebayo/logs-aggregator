@@ -3,8 +3,9 @@
 
 It runs the guide's own commands, read from the guide. Each ```bash block there has a
 name, in a comment such as <!-- step: fetch -->, or a comment that says why it is "not in
-CI". A block with neither, or a step that this script does not run, is a failure, so the
-guide and this test can't drift apart.
+CI". A block with neither, or a step that no test runs, is a failure, so the guide and its
+tests can't drift apart. The steps of the setup script, in SETUP_STEPS, are run by
+test_setup.py, and all the others by this script.
 
 Images with the tags v0.1.0 and v0.1.1 must have been built before. They stand in for the
 published ones. The differences from what a person types are in `stand_in` below.
@@ -48,6 +49,8 @@ SUDO = ["sudo"] if LINUX and os.geteuid() != 0 else []
 # Made up for this test.
 PASSWORD = "Madeup4TheGuideTest"
 PASSWORD_2 = "Madeup4TheGuideTest-2"
+
+SETUP_STEPS = {"setup-fetch", "setup"}  # test_setup.py runs these
 
 HOME = Path(tempfile.mkdtemp(prefix="guide-"))
 FOLDER = HOME / "logs-aggregator"
@@ -139,20 +142,19 @@ def step(name, ok=True):
     return r.stdout
 
 
-def typed(name, *keys):
-    """Runs a step in a terminal of its own. keys are pairs: wait for this text, type that."""
-    command = command_of(name)
+def in_terminal(command, keys=(), cwd=None, env=ENV, what="the command"):
+    """Runs a command in a terminal of its own. keys are (wait for this text, how often, type that)."""
     pid, terminal = pty.fork()
     if pid == 0:
-        os.chdir(FOLDER)
-        os.execvpe("bash", command, ENV)
-    out, keys, end = b"", list(keys), time.monotonic() + 120
+        os.chdir(cwd or HOME)
+        os.execvpe(command[0], command, env)
+    out, keys, end = b"", list(keys), time.monotonic() + 180
     while True:
         while keys and out.count(keys[0][0]) >= keys[0][1]:
             os.write(terminal, keys.pop(0)[2])
         if not select.select([terminal], [], [], max(0, end - time.monotonic()))[0]:
             os.kill(pid, signal.SIGKILL)
-            raise AssertionError(f"step {name} hangs:\n{out.decode()}")
+            raise AssertionError(f"{what} hangs:\n{out.decode(errors='replace')}")
         try:
             got = os.read(terminal, 4096)
         except OSError:  # how Linux says that the other side is closed
@@ -162,8 +164,13 @@ def typed(name, *keys):
         out += got
     code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
     os.close(terminal)
-    printed.append(out.decode())
-    return code, out.decode()
+    printed.append(out.decode(errors="replace"))
+    return code, printed[-1]
+
+
+def typed(name, *keys):
+    """Runs a step in a terminal of its own. keys are pairs: wait for this text, type that."""
+    return in_terminal(command_of(name), keys, cwd=FOLDER, what=f"step {name}")
 
 
 def set_password(name, password):
@@ -633,7 +640,7 @@ def main():
         browser = updates(host)
         new_key(host)
         no_secret_shows(secrets, browser)
-        check(ran == set(STEPS), "every step of the guide was run", str(set(STEPS) ^ ran))
+        check(ran == set(STEPS) - SETUP_STEPS, "every step of the guide but the setup script's was run", str((set(STEPS) - SETUP_STEPS) ^ ran))
     except BaseException:
         # Only names of containers and messages about the two programs themselves.
         if os.environ.get("CI"):

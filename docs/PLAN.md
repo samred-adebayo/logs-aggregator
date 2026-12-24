@@ -102,7 +102,7 @@ Each phase becomes one or more issues. The factory builds each from a plan I app
 
 **Phase 9: deploy for real.** The agent as a container on my VPS, the hub as a second container on the same VPS ([ADR 0017](adr/0017-deploy-agent-and-hub.md)), its UI reachable through my setup.
 - Done when: I read my real apps' logs from my laptop without SSH.
-- Built: the images, a compose file, and a guide that CI follows, [DEPLOY.md](DEPLOY.md). The deployment itself is done by hand with it.
+- Built: the images, a compose file, and a guide that CI follows, [DEPLOY.md](DEPLOY.md). A setup script, `deploy/setup.sh`, does the guide's install steps; the deployment itself is still to be run, by me.
 - Deployment is decided in [ADR 0017](adr/0017-deploy-agent-and-hub.md).
 
 **Phase 10: retention.** Old lines are deleted on schedule and the store stops growing.
