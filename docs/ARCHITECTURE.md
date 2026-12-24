@@ -342,7 +342,7 @@ Two containers on one server, from `deploy/compose.yaml` ([ADR 0017](adr/0017-de
 - **Users:** the hub is user 65532. `/data` in its image belongs to that user, and Docker gives a new volume the owner and the mode of the folder it is mounted on. `secrets/hub` on the server has to belong to the same number. The agent is root, as the Docker socket demands.
 - **Host name:** the agent asks Docker for the server's name when it enrols, and keeps it in its key file. So a new container goes on with the same history.
 - **Commands on a running hub** go through `docker compose exec hub hub query …` (or `token`, `revoke`). Never use `docker compose run` for these: what that prints is a container's log, which the agent collects. That would store a token, or every line of a query again.
-- **`.github/workflows/release.yml`** publishes both images when a version tag is pushed. **`deploy/test_guide.py`**, run by CI's `deploy` job on Intel/AMD and ARM, follows the guide's own commands and checks what it promises.
+- **`.github/workflows/release.yml`** publishes both images when a version tag is pushed, if CI has passed on `main` for the tagged commit. **`deploy/test_guide.py`**, run by CI's `deploy` job on Intel/AMD and ARM, follows the guide's own commands and checks what it promises.
 
 ## Not built yet
 

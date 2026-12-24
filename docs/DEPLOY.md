@@ -42,13 +42,13 @@ docker compose version
 
 <!-- step: fetch -->
 ```bash
-mkdir ~/logs-aggregator
+mkdir -p ~/logs-aggregator
 cd ~/logs-aggregator
 curl -fsSL -o compose.yaml https://raw.githubusercontent.com/samred-adebayo/logs-aggregator/v0.1.0/deploy/compose.yaml
-curl -fsSL -o .env https://raw.githubusercontent.com/samred-adebayo/logs-aggregator/v0.1.0/deploy/.env.example
+[ -e .env ] || curl -fsSL -o .env https://raw.githubusercontent.com/samred-adebayo/logs-aggregator/v0.1.0/deploy/.env.example
 ```
 
-`compose.yaml` says how the two programs run. `.env` holds your settings. Run all later commands in this folder: Docker finds both files there.
+`compose.yaml` says how the two programs run. `.env` holds your settings. Run all later commands in this folder: Docker finds both files there. Running these commands again keeps your `.env`, with your settings, and fetches `compose.yaml` anew.
 
 ### 2. Choose the version
 
@@ -175,7 +175,7 @@ For a server without open ports. You need a domain at Cloudflare, and `cloudflar
 3. Leave the setting for the HTTP Host header empty. Then `Host` is not replaced.
 4. For the domain, under **SSL/TLS** > **Edge Certificates**, turn on **Always Use HTTPS**. **Enable HSTS** is there too. Both count for the whole domain and not only for this name, so first make sure that everything on it works over HTTPS.
 
-Cloudflare ends an answer after [125 seconds of silence](https://developers.cloudflare.com/fundamentals/reference/connection-limits/), which is far more than 15. Its documentation does not say whether it holds back live lines, so test that (the last step below).
+Cloudflare ends an answer after [125 seconds of silence](https://developers.cloudflare.com/fundamentals/reference/connection-limits/), which is far more than 15. It passes `text/event-stream` answers, which is what `/api/live` sends, on without holding them back ([troubleshooting](https://developers.cloudflare.com/cloudflare-one/troubleshooting/tunnel/)). Still test it from outside (the last step below).
 
 ### When your proxy runs in a container
 
@@ -259,21 +259,36 @@ If the newer version changed the store's format, the older hub refuses to open i
 
 <!-- step: copy -->
 ```bash
-docker compose stop
-sudo docker compose cp -a hub:/data store-copy
+docker compose stop &&
+sudo rm -rf store-copy.new &&
+sudo docker compose cp -a hub:/data store-copy.new &&
+sudo rm -rf store-copy &&
+sudo mv store-copy.new store-copy
 docker compose start
 ```
 
-`store-copy` then holds all your logs and the hub's key, so treat it as a secret. It needs as much free disk as the store. Delete it once you are sure: `sudo rm -r store-copy`.
+`store-copy` then holds all your logs and the hub's key, so treat it as a secret. It needs as much free disk as the store. Running the commands again replaces the copy, once the new one is complete, and needs that much disk once more while they run. If one of them shows an error, look at it before you update: `store-copy` may still be an older copy. Delete it once you are sure: `sudo rm -r store-copy`.
 
-To go back with it, first put the old version in `.env` (the `sed` line above), and then:
+To go back with it, first put the old version in `.env` (the `sed` line above). Then put the copy back. This deletes the hub's volume and fills a new one, because a leftover of the old store, such as `logs.db-wal`, can damage the restored one.
 
 <!-- step: restore -->
 ```bash
-docker compose pull
-docker compose stop
-docker compose create
+sudo ls store-copy/logs.db &&
+docker compose pull &&
+docker compose stop &&
+docker compose create &&
+docker compose rm -f hub &&
+docker volume rm logs-aggregator_hub-data &&
+docker compose create &&
 sudo docker compose cp -a store-copy/. hub:/data
+```
+
+The first command stops everything when there is no copy. The first `create` makes sure that there is a volume to delete, also after an earlier try that broke off.
+
+Go on only if the block above ended without an error. Otherwise run that block again: the copy is still there.
+
+<!-- step: restore-start -->
+```bash
 docker compose up -d
 ```
 
@@ -341,9 +356,9 @@ The agent can't read a container that runs with a terminal (`tty: true` in its c
 
 ## For the owner of the repository: the first release
 
-Pushing a tag such as `v0.1.0` makes GitHub build both images and publish them. Merging alone publishes nothing.
+Pushing a tag such as `v0.1.0` makes GitHub build both images and publish them, if the CI run on `main` for exactly that commit has passed. Merging alone publishes nothing.
 
-1. After the merge, on your own computer:
+1. After the merge, wait until the CI run of that merge on `main` is green (under the repository's **Actions**). Then, on your own computer:
 
    <!-- not in CI: it publishes -->
    ```bash
@@ -353,7 +368,7 @@ Pushing a tag such as `v0.1.0` makes GitHub build both images and publish them. 
    git push origin v0.1.0
    ```
 
-2. Wait until the **Release** run under the repository's **Actions** is green.
+2. Wait until the **Release** run under the repository's **Actions** is green. If you pushed the tag too early, that run fails and publishes nothing: once CI is green, open the failed **Release** run and re-run it.
 3. GitHub makes new packages **private**, and then your server can't download them. Make both public, once: on your GitHub profile open **Packages**, choose `logs-aggregator-hub`, then **Package settings** > **Danger Zone** > **Change visibility** > **Public**. Do the same for `logs-aggregator-agent`. A public package [can't be made private again](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility); these hold only what is in the public repository.
 
 For a later version, add a row to [the table of versions](#versions) in the pull request that needs it, before the tag.
