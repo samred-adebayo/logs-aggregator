@@ -31,7 +31,8 @@ const (
 
 // IsError says whether a line's text reports an error. In a JSON line only a
 // level field of the outermost object counts. In any other line the first level
-// found in its start decides, and a crash at its start counts.
+// found in its start decides, and a crash at its start counts unless a level
+// there says otherwise.
 func IsError(text string) bool {
 	if t := trimSpace(text); strings.HasPrefix(t, "{") {
 		if rest := trimSpace(t[1:]); strings.HasPrefix(rest, `"`) || strings.HasPrefix(rest, "}") {
@@ -108,11 +109,10 @@ func textIsError(s string) bool {
 			continue
 		}
 		c := s[i]
-		if first && spaced && c != ' ' && c != '\t' && !isTimestamp(s[i:]) {
+		// start marks the first word after any timestamp.
+		start := first && spaced && c != ' ' && c != '\t' && !isTimestamp(s[i:])
+		if start {
 			first = false
-			if isCrash(s[i:]) {
-				return true
-			}
 			if word, after := letters(s, i); strings.HasPrefix(s[skipColour(s, after):], ":") {
 				if l := levelOf(word); l != unknownLevel {
 					return l == errorLevel
@@ -139,6 +139,10 @@ func textIsError(s string) bool {
 		}
 		if l != unknownLevel {
 			return l == errorLevel
+		}
+		// A level at the start has decided by now, so a crash cannot overrule it.
+		if start && isCrash(s[i:]) {
+			return true
 		}
 		spaced = c == ' ' || c == '\t'
 		boundary = spaced || strings.IndexByte("[(<|", c) >= 0

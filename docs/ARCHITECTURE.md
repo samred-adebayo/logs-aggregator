@@ -117,7 +117,7 @@ A word stands alone when it has the line's start, a space, a tab, `[`, `(`, `<`,
 
 **The first level found decides.** The levels that are not errors are `trace`, `trc`, `debug`, `dbg`, `info`, `inf`, `information`, `notice`, `warn`, `wrn` and `warning`, so `INFO retry after ERROR` is not an error, and neither is `level=info msg="ERROR page"`. A level field with any other value is skipped, and the search goes on.
 
-**Crashes** count too, at the start of the line after any timestamp: `Traceback (most recent call last):`, `fatal error:`, `Exception in thread `, and a first word that ends in `Error:` or `Exception:`, such as `TypeError:`.
+**Crashes** count too, at the start of the line after any timestamp: `Traceback (most recent call last):`, `fatal error:`, `Exception in thread `, and a first word that ends in `Error:` or `Exception:`, such as `TypeError:`. A level at that place decides first: `ERROR:root:x` is an error, and `WARNING:root:ValueError: x`, `INFO:shop:TypeError: x` and `[INFO]TypeError: x` are not.
 
 **What it gets wrong:**
 
