@@ -54,6 +54,30 @@ jobs:
             exit 1
           fi
 
+  # Measures what a release ships (both images, the program in each and the page's files)
+  # and fails when a number is over its budget in budgets.json. The summary shows the
+  # change from the commit this one is merged onto.
+  sizes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # A pull request is checked out already merged into its target, so HEAD^1 is the
+      # target's commit. On a push to main it is the main before.
+      - name: Check out what to compare with
+        run: git worktree add --detach "$RUNNER_TEMP/base" HEAD^1
+      - name: Measure
+        env:
+          BASE_NAME: ${{ github.base_ref || 'main' }}
+        run: go run ./tools/sizes -base "$RUNNER_TEMP/base" -base-name "$BASE_NAME"
+
   # Builds the images, then follows docs/DEPLOY.md word for word on this clean machine:
   # install, update, go back, and what can be reached. It publishes nothing.
   deploy:

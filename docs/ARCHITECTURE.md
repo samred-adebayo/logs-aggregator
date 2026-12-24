@@ -351,6 +351,37 @@ GOOS=linux go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}}{{end}}{{e
 GOOS=linux go list -deps ./cmd/agent | grep winio
 ```
 
+## Sizes and their budgets
+
+CI's `sizes` job measures what a release ships, on every pull request and every push to `main`, and fails when a number is over its budget. Eight numbers, all in bytes, for linux/amd64:
+
+| Number | What it is |
+|---|---|
+| `hub_binary`, `agent_binary` | The program inside each image |
+| `hub_image`, `agent_image` | Each image's compressed size, its config and layers: what a server downloads |
+| `page_total` | Every file in `web/dist`, uncompressed |
+| `page_app_js`, `page_app_css`, `page_fonts` | The page's script, its style file and its fonts, uncompressed |
+
+The images are built from the `Dockerfile`, as the release builds them, with `v0.0.0` as the version. The budgets are in `budgets.json`, under `size_bytes`. Each is a measured size plus 10%, rounded up to the next 1,000 bytes. The job's table, also in the run's summary, shows every number, its budget and its change from `main` (for a pull request, from the branch it targets), so small increases are seen before they reach the budget.
+
+To measure on your machine you need Go, and Docker with a buildx builder that can write OCI output (`docker buildx create --use` makes one):
+
+```
+go run ./tools/sizes
+```
+
+To compare with `main` too, give it a second checkout:
+
+```
+git worktree add --detach ../main-to-compare main
+go run ./tools/sizes -base ../main-to-compare
+git worktree remove ../main-to-compare
+```
+
+**Raising a budget** is a changed line in `budgets.json`, so a reviewer sees it in the pull request. Say there why the growth is worth it.
+
+[ADR 0031](adr/0031-embed-solid-page-in-hub.md)'s rule still stands: a compiled script over 1 MB is a reason to revisit that decision. The `app.js` budget is reached long before it.
+
 ## How it runs on a server
 
 Two containers on one server, from `deploy/compose.yaml` ([ADR 0017](adr/0017-deploy-agent-and-hub.md), [ADR 0038](adr/0038-publish-images-to-github.md)). [DEPLOY.md](DEPLOY.md) is the guide for it.

@@ -1,0 +1,12 @@
+{
+  "size_bytes": {
+    "hub_binary": 20307000,
+    "agent_binary": 16198000,
+    "hub_image": 9691000,
+    "agent_image": 7298000,
+    "page_total": 1231000,
+    "page_app_js": 405000,
+    "page_app_css": 68000,
+    "page_fonts": 704000
+  }
+}
