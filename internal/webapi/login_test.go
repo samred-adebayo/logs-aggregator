@@ -384,3 +384,15 @@ func TestBodyTime(t *testing.T) {
 		})
 	}
 }
+
+func TestSearchNeedsLogin(t *testing.T) {
+	h, _ := locked(t)
+	rec := send(h, "GET", public, "/api/lines?text=x", "")
+	if rec.Code != 401 || strings.TrimSpace(rec.Body.String()) != `{"error":"log in first"}` {
+		t.Errorf("no session: %d %s", rec.Code, rec.Body)
+	}
+	rec = send(h, "GET", public, "/api/lines?text=x", "", "Cookie", cookieOf(t, h))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"text":"x"`) {
+		t.Errorf("logged in: %d %s", rec.Code, rec.Body)
+	}
+}

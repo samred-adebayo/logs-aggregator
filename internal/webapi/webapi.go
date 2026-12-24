@@ -41,6 +41,7 @@ type Reader interface {
 	Containers(ctx context.Context, host string) ([]store.Container, error)
 	Between(ctx context.Context, host, container string, start, end time.Time, after store.Cursor, n int) ([]logline.Line, store.Cursor, error)
 	BetweenNewest(ctx context.Context, host, container string, start, end time.Time, before store.Cursor, n int) ([]logline.Line, store.Cursor, error)
+	Search(ctx context.Context, host, container, text string, start, end time.Time, before store.Cursor, n int) ([]logline.Line, store.Cursor, bool, error)
 }
 
 type containerJSON struct {
@@ -288,8 +289,9 @@ func readable(s string) string {
 }
 
 func (h *handler) lines(w http.ResponseWriter, r *http.Request, q url.Values) {
-	container := q.Get("container")
-	if container == "" {
+	// A search (ADR 0077) may name no container; the text is taken as it is.
+	container, text := q.Get("container"), q.Get("text")
+	if container == "" && text == "" {
 		h.fail(w, http.StatusBadRequest, "container is required")
 		return
 	}
@@ -322,7 +324,12 @@ func (h *handler) lines(w http.ResponseWriter, r *http.Request, q url.Values) {
 	}
 	read := h.r.Between
 	switch q.Get("order") {
-	case "", "oldest":
+	case "":
+	case "oldest":
+		if text != "" {
+			h.fail(w, http.StatusBadRequest, "order must be newest, or left out, with text: a search is newest first")
+			return
+		}
 	case "newest":
 		read = h.r.BetweenNewest
 	default:
@@ -332,13 +339,21 @@ func (h *handler) lines(w http.ResponseWriter, r *http.Request, q url.Values) {
 	// Before reading: a line that is stored meanwhile comes after this position,
 	// so a page that goes live from here misses none.
 	position := h.tail.Position()
-	lines, cur, err := read(r.Context(), q.Get("host"), container, start, end, after, limit)
+	var lines []logline.Line
+	var cur store.Cursor
+	var more bool
+	if text != "" {
+		lines, cur, more, err = h.r.Search(r.Context(), q.Get("host"), container, text, start, end, after, limit)
+	} else {
+		lines, cur, err = read(r.Context(), q.Get("host"), container, start, end, after, limit)
+		more = store.Full(lines, limit)
+	}
 	if err != nil {
 		h.storeError(w, r, err)
 		return
 	}
 	var next *string
-	if store.Full(lines, limit) {
+	if more {
 		s := cursorText(cur)
 		next = &s
 	}

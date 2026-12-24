@@ -273,6 +273,7 @@ func TestLinesBadRequest(t *testing.T) {
 		"?container=web&cursor=1.-2", "?container=web&cursor=a.1", "?container=web&cursor=1.2x",
 		"?container=%zz",
 		"?container=web&order=desc", "?container=web&order=NEWEST", "?container=web&order=x", "?container=web&order=1",
+		"?text=", "?host=a&text=", "?text=x&order=oldest", "?container=web&text=x&order=oldest",
 	} {
 		rec := get(t, h, "/api/lines"+q)
 		var e struct{ Error string }
@@ -453,17 +454,21 @@ func (failing) BetweenNewest(context.Context, string, string, time.Time, time.Ti
 	return nil, store.Cursor{}, errors.New("store /secret/path.db: boom")
 }
 
+func (failing) Search(context.Context, string, string, string, time.Time, time.Time, store.Cursor, int) ([]logline.Line, store.Cursor, bool, error) {
+	return nil, store.Cursor{}, false, errors.New("store /secret/path.db: boom")
+}
+
 func TestStoreError(t *testing.T) {
 	var errb safeBuf
 	h := handle(failing{}, nil, &errb)
-	for _, p := range []string{"/api/containers", "/api/lines?container=web", "/api/lines?container=web&order=newest"} {
+	for _, p := range []string{"/api/containers", "/api/lines?container=web", "/api/lines?container=web&order=newest", "/api/lines?text=" + searchMark} {
 		rec := get(t, h, p)
-		if rec.Code != 500 || strings.Contains(rec.Body.String(), "secret") || !strings.Contains(rec.Body.String(), "internal error") {
+		if rec.Code != 500 || strings.Contains(rec.Body.String(), "secret") || strings.Contains(rec.Body.String(), searchMark) || !strings.Contains(rec.Body.String(), "internal error") {
 			t.Errorf("%s: %d %s", p, rec.Code, rec.Body)
 		}
 	}
 	s := errb.String()
-	if strings.Count(s, "\n") != 3 || !strings.HasPrefix(s, "hub: ") {
+	if strings.Count(s, "\n") != 4 || !strings.HasPrefix(s, "hub: ") || strings.Contains(s, searchMark) {
 		t.Errorf("errOut = %q", s)
 	}
 }
@@ -657,5 +662,106 @@ func TestPageMethods(t *testing.T) {
 				t.Errorf("%s %s: %d bytes, length %q", method, p, rec.Body.Len(), rec.Header().Get("Content-Length"))
 			}
 		}
+	}
+}
+
+// ---- Search (ADR 0077) ----
+
+// searchMark is a searched text that must show up in no error and no log line.
+const searchMark = "SEARCHMARK"
+
+// textsOf gives each line as "host/container text".
+func textsOf(ls []jsonLine) []string {
+	var out []string
+	for _, l := range ls {
+		out = append(out, l.Host+"/"+l.Container+" "+l.Text)
+	}
+	return out
+}
+
+func TestLinesSearch(t *testing.T) {
+	st := newStore(t,
+		mk("a", "web", 1, "Timeout one"), mk("b", "web", 2, "timeout two"), mk("a", "db", 3, "TIMEOUT three"),
+		mk("b", "cache", 4, "all fine"), mk("a", "web", 5, "100% done"), mk("a", "web", 6, "100 done"),
+		mk("a", "web", 7, "a_b"), mk("a", "web", 8, "axb"))
+	var errb safeBuf
+	h := handle(st, nil, &errb)
+	all := []string{"a/db TIMEOUT three", "b/web timeout two", "a/web Timeout one"}
+	for _, tc := range []struct {
+		query string
+		want  []string
+	}{
+		{"container=web&text=timeout", []string{"b/web timeout two", "a/web Timeout one"}},
+		{"container=web&host=a&text=timeout", []string{"a/web Timeout one"}},
+		{"text=timeout", all},
+		{"host=a&text=timeout", []string{"a/db TIMEOUT three", "a/web Timeout one"}},
+		{"text=timeout&order=newest", all},
+		{"text=timeout&order=", all},
+		{"container=nothere&text=timeout", nil},
+		{"text=%25", []string{"a/web 100% done"}},
+		{"text=_", []string{"a/web a_b"}},
+		{"text=+done", []string{"a/web 100 done", "a/web 100% done"}},
+		{"text=timeout&start=2026-12-06T14:00:00.000000002Z&end=2026-12-06T14:00:00.000000003Z", []string{"b/web timeout two"}},
+	} {
+		r := getLines(t, h, "/api/lines?"+tc.query)
+		if got := textsOf(r.Lines); !reflect.DeepEqual(got, tc.want) || r.Next != nil {
+			t.Errorf("%s: %v, next %v; want %v", tc.query, got, r.Next, tc.want)
+		}
+	}
+
+	rec := get(t, h, "/api/lines?text=nowhere")
+	if want := `{"lines":[],"next":null,"position":"` + h.tail.Position().String() + `"}`; rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != want {
+		t.Errorf("no match: %d %s", rec.Code, rec.Body)
+	}
+
+	var got []string
+	target := "/api/lines?text=timeout&limit=1"
+	for i := 0; ; i++ {
+		if i > 5 {
+			t.Fatal("too many pages")
+		}
+		r := getLines(t, h, target)
+		got = append(got, textsOf(r.Lines)...)
+		if r.Next == nil {
+			break
+		}
+		target = "/api/lines?text=timeout&limit=1&cursor=" + *r.Next
+	}
+	if !reflect.DeepEqual(got, all) {
+		t.Errorf("pages = %v, want %v", got, all)
+	}
+
+	// No refusal repeats the searched text, and none of them is logged.
+	for _, q := range []string{
+		"&start=x", "&end=x", "&limit=0", "&cursor=x", "&order=oldest", "&order=x", "&x=%zz",
+	} {
+		rec := get(t, h, "/api/lines?text="+searchMark+q)
+		if rec.Code != 400 || strings.Contains(rec.Body.String(), searchMark) {
+			t.Errorf("%s: %d %s", q, rec.Code, rec.Body)
+		}
+	}
+	for _, hdr := range [][]string{{"Host", "evil.example"}, {"Sec-Fetch-Site", "cross-site"}} {
+		if rec := get(t, h, "/api/lines?text="+searchMark, hdr...); rec.Code != 403 || strings.Contains(rec.Body.String(), searchMark) {
+			t.Errorf("%v: %d %s", hdr, rec.Code, rec.Body)
+		}
+	}
+	if s := errb.String(); s != "" {
+		t.Errorf("errOut = %q", s)
+	}
+}
+
+// more says it found nothing yet, but that there may be more.
+type more struct{ failing }
+
+func (more) Search(context.Context, string, string, string, time.Time, time.Time, store.Cursor, int) ([]logline.Line, store.Cursor, bool, error) {
+	return nil, store.Cursor{TS: 123, ID: 4}, true, nil
+}
+
+func TestLinesSearchEmptyPage(t *testing.T) {
+	h := handle(more{}, nil, &safeBuf{})
+	rec := get(t, h, "/api/lines?text=x")
+	want := `{"lines":[],"next":"123.4","position":"` + h.tail.Position().String() + `"}`
+	if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != want {
+		t.Errorf("%d %s, want %s", rec.Code, rec.Body, want)
 	}
 }

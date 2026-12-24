@@ -367,9 +367,12 @@ const newestRangeSQL = betweenCols + `ts >= ? AND ts < ? ORDER BY ts DESC, id DE
 // Container names one container on one host.
 type Container struct{ Host, Name string }
 
-// Cursor is a position in a container's lines: the time in Unix nanoseconds
-// and the row id of the last line returned. The zero value means "from the
-// start" for Between, and from the end for BetweenNewest. The fields are exported so a later web page can put them in a link.
+// Cursor is a position in the order of lines: the time in Unix nanoseconds and
+// the row id of a line. Between and BetweenNewest give that of the last line
+// returned. Search, whose lines can be of several containers, may also give
+// that of the last line it read. The zero value means "from the start" for
+// Between, and from the end for BetweenNewest and Search. The fields are
+// exported so a later web page can put them in a link.
 type Cursor struct{ TS, ID int64 }
 
 // pair runs one of the pair statements and reports whether a row was found.
@@ -458,9 +461,10 @@ func (s *Store) After(ctx context.Context, host, container string, after, upTo i
 	return out, reached, nil
 }
 
-// PageBytes ends a page of Between or BetweenNewest early: the line with which
-// the text of the page reaches this size is its last. A line can be almost 4 MiB
-// long, so a number of lines alone does not limit the memory a page takes.
+// PageBytes ends a page of Between, BetweenNewest or Search early: the line
+// with which the text of the page reaches this size is its last. A line can be
+// almost 4 MiB long, so a number of lines alone does not limit the memory a page
+// takes.
 const PageBytes = 4 << 20
 
 // Full reports whether lines, a page that Between or BetweenNewest gave for n
