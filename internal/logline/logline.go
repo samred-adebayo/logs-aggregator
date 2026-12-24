@@ -1,5 +1,5 @@
-// Package logline is the one shape of a log line, how it is printed, and the
-// Sink that receives lines.
+// Package logline is the one shape of a log line, how it is printed, the Sink
+// that receives lines, and which lines report an error.
 package logline
 
 import (

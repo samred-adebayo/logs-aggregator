@@ -94,6 +94,37 @@ In watch mode (`agent` with no container argument), `internal/watch` remembers, 
 
 The agent keeps going when the hub goes away (ADR 0035). `Client` keeps every line in memory until the hub has confirmed it, up to 16 MiB for all containers together; past that `Send` blocks, the followers stop reading, and later lines wait in Docker's own log files. One goroutine owns the link: after a failure it reconnects with a fresh connection, waiting 250 ms, then twice as long each time up to 15 s, and sends the unconfirmed lines again, oldest first. The agent writes one `lost connection to hub at <addr>` message at the first failure and one `connection to hub at <addr> is back` message when the hub confirms a line, however many tries and lines come between. The hub stores a resent line once: a line carries its occurrence (the count of identical lines of its stream, counted by `follow.Stream`), and the store inserts it only if it holds fewer identical lines. The agent exits with 1 only when trying again cannot help: the hub does not accept its key (unknown or revoked), or the certificate is not the pinned one, at the start or after any reconnect. A line over 4 MiB, or one the hub refuses for an invalid time or stream, is dropped with one message that names its container but not its text. Lines kept in memory are lost if the agent stops before the hub confirms them; Docker still has them. After a restart, in watch mode and in single-container mode with a hub, the agent asks the hub for each container's newest stored time (`Client.Resume`, ADR 0053), waiting while the hub is away, and reads from one second before it; the hub skips the repeats. A hub that cannot answer, or a container with no stored lines of that ID, means a read from the start, with one message per agent run.
 
+### Which lines count as errors
+
+`logline.IsError` says from a line's text alone whether it reports an error. It does not see the stream: a line on stderr is no more an error than one on stdout. **Nothing in the running hub calls it yet.** The issues that send a message or mark a line in the page will.
+
+**A JSON line** starts with `{`, then a `"` or `}` (spaces may come before and between). Only a level field of the outermost object counts, never one nested deeper, and never the message.
+
+- Field names, in any case: `level`, `lvl`, `severity`, `loglevel`, `levelname`, `log.level`.
+- Error values, in any case: `error`, `err`, `fatal`, `critical`, `crit`, `panic`, `alert`, `emergency`, `emerg`. In `level`, the numbers `50` and `60` count too, which is how pino and bunyan write error and fatal.
+- Keys and values are compared as written: escapes are not decoded.
+
+So `{"level":"error","msg":"x"}` and `{"severity":"CRITICAL"}` are errors, and `{"level":"info","msg":"error page shown"}` and `{"data":{"level":"error"}}` are not.
+
+**Any other line:** only its first 200 bytes count (a level that starts within them counts). Text in double quotes and colour codes are ignored. A level is one of:
+
+- a field such as `level=error` or `level="error"`, with the names and words above;
+- a level word in capitals standing alone, such as `ERROR payment failed` or `npm ERR! x`;
+- a level word in any case in square brackets, such as `[error]`;
+- a level word in any case with a colon, such as `panic: x` or `Error: x`, as the first word after any timestamp.
+
+A word stands alone when it has the line's start, a space, a tab, `[`, `(`, `<`, `|` or a colour code before it, and the line's end, a space, a tab, a carriage return, `]`, `)`, `>`, `|`, `:`, `,`, `!` or a colour code after it. Words that start with a digit, or with `[` and a digit, count as the timestamp.
+
+**The first level found decides.** The levels that are not errors are `trace`, `trc`, `debug`, `dbg`, `info`, `inf`, `information`, `notice`, `warn`, `wrn` and `warning`, so `INFO retry after ERROR` is not an error, and neither is `level=info msg="ERROR page"`. A level field with any other value is skipped, and the search goes on.
+
+**Crashes** count too, at the start of the line after any timestamp: `Traceback (most recent call last):`, `fatal error:`, `Exception in thread `, and a first word that ends in `Error:` or `Exception:`, such as `TypeError:`. A level at that place decides first: `ERROR:root:x` is an error, and `WARNING:root:ValueError: x`, `INFO:shop:TypeError: x` and `[INFO]TypeError: x` are not.
+
+**What it gets wrong:**
+
+- Missed: `Error connecting to db` (no colon, no capitals), Kubernetes-style `E0102 …`, .NET's `fail:`, Apache's `[core:error]`, and JSON after a prefix.
+- Counted wrongly: `0 ERROR lines found`, and `{"sensor":"tank","level":50}`.
+- One crash can give several error lines, such as `Traceback` and later `ValueError:`.
+
 ## `cmd/agent`: the program on the VPS
 
 - **Does:** parses flags, then follows containers and sends their lines to a sink. `agent [-hub address [-key-file path [-token-file path]]] [-host name] [container-name-or-id]`. `-host` is the name of this Docker host, sent on every line; without it the agent asks the Docker daemon for its name once, at start (if that fails it exits 1 with `agent: docker system info: ...`). Once enrolled, the host is the one saved in the key file and Docker is not asked; a different `-host` exits 2. With `-key-file` the link is encrypted (TLS 1.3, pinned to the hub's certificate): if the file exists the agent uses its key; if not it needs a join token from `hub token`, read from `-token-file` or `LOGS_AGGREGATOR_TOKEN` (the file wins; never from a command-line value), swaps it for its own key with `hub.Enroll`, and saves the key (mode 0600) before it sends anything. It checks that the key file's folder is writable first, so a bad path does not waste the token. A refused agent exits 1 with one line saying why. With no container argument it watches every container, including ones started later: with `-hub` through `watch.RunFrom`, which asks the hub where to resume each container (ADR 0046), and without it through `watch.Run`. With one argument it runs `follow.FollowFrom` for that container, with the hub's answer where to resume (ADR 0053) when `-hub` is set, and from the start otherwise. Without `-hub` the sink is a printer on stdout; with `-hub` it connects to the hub in the background and waits for it if it is away (a refusal at any time ends the agent with exit code 1; only a first enrolment still needs the hub at once). After a normal end (a single container stopped) it waits until the hub has confirmed every line. SIGINT and SIGTERM stop it cleanly.
@@ -135,10 +166,10 @@ The agent keeps going when the hub goes away (ADR 0035). `Client` keeps every li
 
 ## `internal/logline`: the line, and where it goes
 
-- **Does:** defines `Line` (the fields `Time`, `Stream` and `Text`, the name in `Container`, and the label and attributes `Host`, `ContainerID`, `Image`, `ComposeProject`, `ComposeService` of ADR 0018, which travel on the wire; empty means unknown; and `Occurrence`, which travels on the wire but is not stored: 1 for the first of several identical lines, 0 for unknown), `ErrRefused` (a line that can never be stored), `ContainerInfo` (name, ID, image, Compose project and service of one container), the `Sink` interface (`Send(Line) error`), `Format`, and `Printer`. `Format` renders `<time in UTC with 9 fractional digits> <container> [<stream>] <text>` and a newline. `Printer` writes each line with one locked `Write`.
+- **Does:** defines `Line` (the fields `Time`, `Stream` and `Text`, the name in `Container`, and the label and attributes `Host`, `ContainerID`, `Image`, `ComposeProject`, `ComposeService` of ADR 0018, which travel on the wire; empty means unknown; and `Occurrence`, which travels on the wire but is not stored: 1 for the first of several identical lines, 0 for unknown), `ErrRefused` (a line that can never be stored), `ContainerInfo` (name, ID, image, Compose project and service of one container), the `Sink` interface (`Send(Line) error`), `Format`, `Printer`, and `IsError` (see [Which lines count as errors](#which-lines-count-as-errors)). `Format` renders `<time in UTC with 9 fractional digits> <container> [<stream>] <text>` and a newline. `Printer` writes each line with one locked `Write`.
 - **Receives:** lines, from `follow` on the agent and from `internal/hub` on the hub (which hands them to `internal/store`).
 - **Hands on:** formatted text to an `io.Writer`: the agent's stdout without `-hub`, and the output of `hub query`.
-- **Files:** `internal/logline/logline.go`, `internal/logline/logline_test.go`.
+- **Files:** `internal/logline/logline.go`, `internal/logline/iserror.go`, `internal/logline/logline_test.go`, `internal/logline/iserror_test.go`.
 
 ## `internal/hub`: both ends of the agent-to-hub link
 

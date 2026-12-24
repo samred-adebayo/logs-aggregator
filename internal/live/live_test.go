@@ -454,16 +454,30 @@ func TestJoinWhileLinesArrive(t *testing.T) {
 	}
 }
 
+// recognising is a store that asks of each line whether it reports an error.
+type recognising struct{ Store }
+
+// recognised keeps the last answer, so that the call is not compiled away.
+var recognised bool
+
+func (r recognising) Add(l logline.Line) (int64, error) {
+	recognised = logline.IsError(l.Text)
+	return r.Store.Add(l)
+}
+
 // BenchmarkSend measures storing a line with no tab, with ten that keep up, and
-// with ten that never read.
+// with ten that never read, and with no tab but errors recognised on the way.
 func BenchmarkSend(b *testing.B) {
 	for _, tc := range []struct {
 		name  string
 		tabs  int
 		reads bool
-	}{{"no tab", 0, false}, {"10 tabs", 10, true}, {"10 stuck tabs", 10, false}} {
+	}{{"no tab", 0, false}, {"10 tabs", 10, true}, {"10 stuck tabs", 10, false}, {"no tab, errors recognised", 0, false}} {
 		b.Run(tc.name, func(b *testing.B) {
 			tail, _ := open(b)
+			if tc.name == "no tab, errors recognised" {
+				tail.store = recognising{tail.store}
+			}
 			ctx, cancel := context.WithCancel(bg)
 			defer cancel()
 			for range tc.tabs {
