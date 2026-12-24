@@ -47,6 +47,10 @@ const (
 	// often it checks the size (ADR 0043).
 	minMaxSize = 64 << 20
 	trimEvery  = time.Minute
+
+	// countEvery is how often the hub fills the error counts it does not hold,
+	// such as that of a new container (ADR 0082).
+	countEvery = time.Minute
 )
 
 // parseMaxSize reads a size: 0 for no limit, or whole mebibytes or gibibytes
@@ -240,6 +244,22 @@ func clean(ctx context.Context, st *store.Store, age time.Duration, ageTick <-ch
 	}
 }
 
+// countErrors runs until ctx is done. At start, and on every tick, it fills the
+// error counts the store does not hold yet (ADR 0082). A pass that fails writes
+// one line, unless ctx ended.
+func countErrors(ctx context.Context, st *store.Store, tick <-chan time.Time, errOut io.Writer) {
+	for {
+		if err := st.CountErrors(ctx); err != nil && ctx.Err() == nil {
+			fmt.Fprintf(errOut, "hub: counting errors: %v\n", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick:
+		}
+	}
+}
+
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "query" {
 		return runQuery(ctx, args[1:], stdout, stderr)
@@ -358,6 +378,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		wg.Add(1)
 		go func() { defer wg.Done(); clean(sctx, st, retention, ageTick, maxSize, sizeTick, time.Now, stderr) }()
 	}
+	// It stops with the servers too, and is waited for before the store closes.
+	countTicker := time.NewTicker(countEvery)
+	defer countTicker.Stop()
+	wg.Add(1)
+	go func() { defer wg.Done(); countErrors(sctx, st, countTicker.C, stderr) }()
 	wg.Wait()
 	if err := st.Close(); err != nil {
 		fmt.Fprintf(stderr, "hub: %v\n", err)

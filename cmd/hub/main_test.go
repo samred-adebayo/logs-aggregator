@@ -770,6 +770,46 @@ func TestCleanMessages(t *testing.T) {
 	}
 }
 
+func TestCountErrorsMessages(t *testing.T) {
+	st, err := store.Open(tempDB(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// run makes two passes: one at start, and one when the tick arrives.
+	run := func(ctx context.Context, wantLines int) string {
+		var errb safeBuf
+		tick := make(chan time.Time)
+		c, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() { defer close(done); countErrors(c, st, tick, &errb) }()
+		select {
+		case tick <- time.Time{}: // the first pass is over once the loop takes this
+		case <-time.After(5 * time.Second):
+			t.Error("the tick was not taken")
+		}
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline) && strings.Count(errb.String(), "\n") < wantLines; time.Sleep(time.Millisecond) {
+		}
+		cancel()
+		<-done
+		return errb.String()
+	}
+	if s := run(context.Background(), 0); s != "" {
+		t.Errorf("an empty store: %q", s)
+	}
+	st.Close()
+	s := run(context.Background(), 2)
+	if lines := strings.SplitAfter(s, "\n"); len(lines) != 3 || !strings.HasPrefix(lines[0], "hub: counting errors: ") || !strings.HasPrefix(lines[1], "hub: counting errors: ") {
+		t.Errorf("a closed store: %q", s)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var errb safeBuf
+	countErrors(ctx, st, make(chan time.Time), &errb)
+	if errb.String() != "" {
+		t.Errorf("cancel: %q", errb.String())
+	}
+}
+
 func TestRetentionOff(t *testing.T) {
 	db := seed(t, old("ancient"))
 	var out, errb safeBuf

@@ -91,10 +91,15 @@ type Store struct {
 	db   *sql.DB
 	path string
 
-	// adding is held while lines are stored, and guards last: the highest id
-	// that any line has had since the store was opened, deleted ones included.
-	adding sync.Mutex
-	last   int64
+	// adding is held while lines are stored, while a step fills a record and
+	// while a batch of lines is deleted. It guards last, the highest id that any
+	// line has had since the store was opened, deleted ones included, and
+	// records, the error counts of the pairs (ADR 0082).
+	adding  sync.Mutex
+	last    int64
+	records map[Container]*record
+
+	now func() time.Time // the clock the records go by
 }
 
 // Open opens the store at path, creating the file (mode 0600) and the schema
@@ -121,7 +126,7 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("store %s: %w", path, err)
 	}
 	db.SetMaxOpenConns(1)
-	s := &Store{db: db, path: path}
+	s := &Store{db: db, path: path, records: map[Container]*record{}, now: time.Now}
 	// Two handles opening one file at once (a hub and `hub token`) can find it
 	// locked while one of them switches it to WAL, and SQLite's busy timeout
 	// does not cover that step; try again for a few seconds.
@@ -249,6 +254,7 @@ func (s *Store) add(lines []logline.Line) ([]int64, error) {
 		return nil, fmt.Errorf("store %s: %w", s.path, err)
 	}
 	s.last = last
+	s.note(lines, ids)
 	return ids, nil
 }
 
@@ -369,10 +375,11 @@ type Container struct{ Host, Name string }
 
 // Cursor is a position in the order of lines: the time in Unix nanoseconds and
 // the row id of a line. Between and BetweenNewest give that of the last line
-// returned. Search, whose lines can be of several containers, may also give
-// that of the last line it read. The zero value means "from the start" for
-// Between, and from the end for BetweenNewest and Search. The fields are
-// exported so a later web page can put them in a link.
+// returned. Search and Errors, whose lines can be of several containers,
+// may also give that of the last line they read. The zero value means "from the
+// start" for Between and for Errors oldest first, and "from the end" for
+// BetweenNewest, Search and Errors newest first. The fields are exported so a
+// later web page can put them in a link.
 type Cursor struct{ TS, ID int64 }
 
 // pair runs one of the pair statements and reports whether a row was found.
@@ -461,10 +468,10 @@ func (s *Store) After(ctx context.Context, host, container string, after, upTo i
 	return out, reached, nil
 }
 
-// PageBytes ends a page of Between, BetweenNewest or Search early: the line
-// with which the text of the page reaches this size is its last. A line can be
-// almost 4 MiB long, so a number of lines alone does not limit the memory a page
-// takes.
+// PageBytes ends a page of Between, BetweenNewest, Search or Errors early: the
+// line with which the text of the page reaches this size is its last. A line can
+// be almost 4 MiB long, so a number of lines alone does not limit the memory a
+// page takes.
 const PageBytes = 4 << 20
 
 // Full reports whether lines, a page that Between or BetweenNewest gave for n
@@ -734,13 +741,9 @@ func (s *Store) DeleteBefore(ctx context.Context, cutoff time.Time) (int64, erro
 	var total int64
 	for _, p := range pairs {
 		for {
-			res, err := s.db.ExecContext(ctx, deleteSQL, p.Name, p.Host, ts, deleteBatch)
+			n, err := s.deletePair(ctx, p, ts)
 			if err != nil {
-				return total, fmt.Errorf("store %s: %w", s.path, err)
-			}
-			n, err := res.RowsAffected()
-			if err != nil {
-				return total, fmt.Errorf("store %s: %w", s.path, err)
+				return total, err
 			}
 			total += n
 			if n < deleteBatch {
@@ -751,11 +754,77 @@ func (s *Store) DeleteBefore(ctx context.Context, cutoff time.Time) (int64, erro
 	return total, nil
 }
 
+// deletePair deletes one batch of the lines of p before ts. The record of p
+// gives up the hours up to that of ts first, so its count is right also when
+// the delete fails.
+func (s *Store) deletePair(ctx context.Context, p Container, ts int64) (int64, error) {
+	s.adding.Lock()
+	defer s.adding.Unlock()
+	s.lose(p, hourOf(ts), s.now())
+	res, err := s.db.ExecContext(ctx, deleteSQL, p.Name, p.Host, ts, deleteBatch)
+	if err != nil {
+		return 0, fmt.Errorf("store %s: %w", s.path, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("store %s: %w", s.path, err)
+	}
+	return n, nil
+}
+
 // trimSQL removes the lines stored first, whatever their container or time.
 // NOT INDEXED keeps the planner off the covering index, so the inner SELECT
 // reads the table in rowid order and stops at the limit (see TestTrimPlan).
 const trimSQL = `DELETE FROM lines WHERE id IN (
 SELECT id FROM lines NOT INDEXED ORDER BY id LIMIT ?)`
+
+// trimNewestSQL gives the newest time of each pair among the lines that trimSQL
+// would remove. It reads the same rows the same way, and not their text.
+const trimNewestSQL = `SELECT container, host, MAX(ts) FROM (
+SELECT container, host, ts FROM lines NOT INDEXED ORDER BY id LIMIT ?) GROUP BY container, host`
+
+// trim deletes one batch of the lines stored first. The records give up the
+// hours of those lines first.
+func (s *Store) trim(ctx context.Context) (int64, error) {
+	s.adding.Lock()
+	defer s.adding.Unlock()
+	if len(s.records) > 0 {
+		if err := s.loseOldest(ctx); err != nil {
+			return 0, err
+		}
+	}
+	res, err := s.db.ExecContext(ctx, trimSQL, deleteBatch)
+	if err != nil {
+		return 0, fmt.Errorf("store %s: %w", s.path, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("store %s: %w", s.path, err)
+	}
+	return n, nil
+}
+
+// loseOldest is called with adding held.
+func (s *Store) loseOldest(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, trimNewestSQL, deleteBatch)
+	if err != nil {
+		return fmt.Errorf("store %s: %w", s.path, err)
+	}
+	defer rows.Close()
+	now := s.now()
+	for rows.Next() {
+		var c Container
+		var ts int64
+		if err := rows.Scan(&c.Name, &c.Host, &ts); err != nil {
+			return fmt.Errorf("store %s: %w", s.path, err)
+		}
+		s.lose(c, hourOf(ts), now)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("store %s: %w", s.path, err)
+	}
+	return nil
+}
 
 // Used returns the bytes of the store file that hold data: SQLite's pages
 // minus its free pages, times the page size (ADR 0043). The -wal file is not
@@ -788,13 +857,9 @@ func (s *Store) DeleteOldest(ctx context.Context, max int64) (int64, error) {
 		if used <= max {
 			return total, nil
 		}
-		res, err := s.db.ExecContext(ctx, trimSQL, deleteBatch)
+		n, err := s.trim(ctx)
 		if err != nil {
-			return total, fmt.Errorf("store %s: %w", s.path, err)
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return total, fmt.Errorf("store %s: %w", s.path, err)
+			return total, err
 		}
 		if n == 0 {
 			return total, nil
