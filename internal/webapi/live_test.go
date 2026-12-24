@@ -19,6 +19,7 @@ import (
 
 	"github.com/samred-adebayo/logs-aggregator/internal/live"
 	"github.com/samred-adebayo/logs-aggregator/internal/logline"
+	"github.com/samred-adebayo/logs-aggregator/internal/logstream"
 	"github.com/samred-adebayo/logs-aggregator/internal/store"
 	"github.com/samred-adebayo/logs-aggregator/internal/webauth"
 )
@@ -172,6 +173,45 @@ func TestLiveTwoTabs(t *testing.T) {
 	}
 	tell(t, h, mk("a", "db", 0, "select"))
 	other.want("lines", "select")
+}
+
+// Each line says whether it is an error, by the text alone, the same in a page,
+// as it arrives and when a tab missed it.
+func TestErrorField(t *testing.T) {
+	stderr := mk("a", "web", 1, "plain words")
+	stderr.Stream = logstream.Stderr
+	st := newStore(t)
+	h := handle(st, nil, &safeBuf{})
+	srv := serve(t, h)
+	position := h.tail.Position().String()
+	tb := openTab(t, srv, "container=web")
+	tb.want("ready", "")
+	want := map[string]bool{"plain words": false, `{"level":"error","msg":"x"}`: true, "ERROR \xff": true}
+	var live []jsonLine
+	for _, l := range []logline.Line{stderr, mk("a", "web", 2, `{"level":"error","msg":"x"}`), mk("a", "web", 3, "ERROR \xff")} {
+		tell(t, h, l)
+		e := tb.next()
+		if e.name != "lines" || len(e.Lines) != 1 || !strings.Contains(e.raw, `"error":`) {
+			t.Fatalf("got %s %s", e.name, e.raw)
+		}
+		live = append(live, e.Lines[0])
+	}
+	stored := getLines(t, h, "/api/lines?container=web").Lines
+	missed := openTab(t, srv, "container=web&after="+position)
+	missed.want("ready", "")
+	after := missed.next().Lines
+	if len(stored) != 3 || len(after) != 3 {
+		t.Fatalf("%d stored, %d missed", len(stored), len(after))
+	}
+	for i, l := range stored {
+		text := l.Text
+		if l.TextBase64 != "" {
+			text = "ERROR \xff"
+		}
+		if l.Error != want[text] || live[i] != l || after[i] != l {
+			t.Errorf("%q: stored %t, live %+v, missed %+v", text, l.Error, live[i], after[i])
+		}
+	}
 }
 
 func TestLiveForgedEvent(t *testing.T) {

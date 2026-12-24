@@ -98,6 +98,7 @@ type jsonLine struct {
 	Host           string `json:"host"`
 	Container      string `json:"container"`
 	Stream         string `json:"stream"`
+	Error          bool   `json:"error"`
 	Text           string `json:"text"`
 	TextBase64     string `json:"text_base64"`
 	ContainerID    string `json:"container_id"`
@@ -153,9 +154,9 @@ func TestLinesFields(t *testing.T) {
 	whole := mk("vps-1", "web", time.Hour, "whole")
 	h := handle(newStore(t, l, whole), nil, &safeBuf{})
 	rec := get(t, h, "/api/lines?container=web")
-	want := `{"lines":[{"cursor":"1796565600000000001.1","time":"2026-12-06T14:00:00.000000001Z","host":"vps-1","container":"web","stream":"stderr","text":"hi",` +
+	want := `{"lines":[{"cursor":"1796565600000000001.1","time":"2026-12-06T14:00:00.000000001Z","host":"vps-1","container":"web","stream":"stderr","error":false,"text":"hi",` +
 		`"container_id":"abc","image":"myapp:1.4","compose_project":"shop","compose_service":"web"},` +
-		`{"cursor":"1796569200000000000.2","time":"2026-12-06T15:00:00.000000000Z","host":"vps-1","container":"web","stream":"stdout","text":"whole",` +
+		`{"cursor":"1796569200000000000.2","time":"2026-12-06T15:00:00.000000000Z","host":"vps-1","container":"web","stream":"stdout","error":false,"text":"whole",` +
 		`"container_id":"","image":"","compose_project":"","compose_service":""}],"next":null,"position":"` + h.tail.Position().String() + `"}`
 	if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != want {
 		t.Errorf("got %d %s\nwant %s", rec.Code, rec.Body, want)
@@ -458,17 +459,26 @@ func (failing) Search(context.Context, string, string, string, time.Time, time.T
 	return nil, store.Cursor{}, false, errors.New("store /secret/path.db: boom")
 }
 
+func (failing) Errors(context.Context, string, string, string, time.Time, time.Time, store.Cursor, int, bool) ([]logline.Line, store.Cursor, bool, error) {
+	return nil, store.Cursor{}, false, errors.New("store /secret/path.db: boom")
+}
+
+func (failing) ErrorsSince(context.Context, string, time.Time) ([]store.ContainerErrors, error) {
+	return nil, errors.New("store /secret/path.db: boom")
+}
+
 func TestStoreError(t *testing.T) {
 	var errb safeBuf
 	h := handle(failing{}, nil, &errb)
-	for _, p := range []string{"/api/containers", "/api/lines?container=web", "/api/lines?container=web&order=newest", "/api/lines?text=" + searchMark} {
+	for _, p := range []string{"/api/containers", "/api/lines?container=web", "/api/lines?container=web&order=newest", "/api/lines?text=" + searchMark,
+		"/api/containers?errors_since=2026-12-06T14:00:00Z", "/api/lines?container=web&errors=only"} {
 		rec := get(t, h, p)
 		if rec.Code != 500 || strings.Contains(rec.Body.String(), "secret") || strings.Contains(rec.Body.String(), searchMark) || !strings.Contains(rec.Body.String(), "internal error") {
 			t.Errorf("%s: %d %s", p, rec.Code, rec.Body)
 		}
 	}
 	s := errb.String()
-	if strings.Count(s, "\n") != 4 || !strings.HasPrefix(s, "hub: ") || strings.Contains(s, searchMark) {
+	if strings.Count(s, "\n") != 6 || !strings.HasPrefix(s, "hub: ") || strings.Contains(s, searchMark) {
 		t.Errorf("errOut = %q", s)
 	}
 }
@@ -764,4 +774,154 @@ func TestLinesSearchEmptyPage(t *testing.T) {
 	if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != want {
 		t.Errorf("%d %s, want %s", rec.Code, rec.Body, want)
 	}
+}
+
+// someUnknown has one count, and one that is not known yet.
+type someUnknown struct{ failing }
+
+func (someUnknown) ErrorsSince(context.Context, string, time.Time) ([]store.ContainerErrors, error) {
+	return []store.ContainerErrors{
+		{Container: store.Container{Host: "a", Name: "db"}},
+		{Container: store.Container{Host: "a", Name: "web"}, Errors: 3, Known: true},
+	}, nil
+}
+
+func TestContainersErrors(t *testing.T) {
+	const since = "/api/containers?errors_since=2026-12-06T14:00:00Z"
+	want := func(h http.Handler, target string, code int, body string) {
+		t.Helper()
+		if rec := get(t, h, target); rec.Code != code || strings.TrimSpace(rec.Body.String()) != body {
+			t.Errorf("%s: %d %s, want %d %s", target, rec.Code, rec.Body, code, body)
+		}
+	}
+	h := handle(newStore(t), nil, &safeBuf{})
+	want(h, since, 200, `{"containers":[]}`)
+
+	st := newStore(t,
+		mk("a", "web", -1, "ERROR before"), mk("a", "web", 0, "ERROR at"), mk("a", "web", time.Hour, "ERROR after"),
+		mk("a", "web", time.Hour, "fine"), mk("a", "db", 1, "fine"), mk("b", "web", 1, "fine"))
+	h = handle(st, nil, &safeBuf{})
+	counted := `{"containers":[{"host":"a","container":"db","errors":0},{"host":"a","container":"web","errors":2},{"host":"b","container":"web","errors":0}]}`
+	want(h, since, 200, counted)
+	if err := st.CountErrors(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	want(h, since, 200, counted)
+	want(h, since+"&host=b", 200, `{"containers":[{"host":"b","container":"web","errors":0}]}`)
+	plain := `{"containers":[{"host":"a","container":"db"},{"host":"a","container":"web"},{"host":"b","container":"web"}]}`
+	want(h, "/api/containers", 200, plain)
+	want(h, "/api/containers?errors_since=", 200, plain)
+	want(h, "/api/containers?errors_since=yesterday", 400,
+		`{"error":"errors_since: \"yesterday\" is not an RFC 3339 time; write a + in an offset as %2B, or use Z"}`)
+
+	want(handle(someUnknown{}, nil, &safeBuf{}), since, 200,
+		`{"containers":[{"host":"a","container":"db","errors":null},{"host":"a","container":"web","errors":3}]}`)
+}
+
+// An error sent through the tail shows in the next answer, with no live stream
+// open. The lines are of now, so that the records count them.
+func TestContainersErrorsNewLine(t *testing.T) {
+	now := time.Now().UTC()
+	line := func(c, text string) logline.Line {
+		return logline.Line{Time: now, Host: "a", Container: c, Stream: logstream.Stdout, Text: text}
+	}
+	st := newStore(t, line("web", "fine"))
+	h := handle(st, nil, &safeBuf{})
+	if err := st.CountErrors(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	target := "/api/containers?errors_since=" + now.Add(-time.Hour).Format(time.RFC3339Nano)
+	want := func(body string) {
+		t.Helper()
+		if rec := get(t, h, target); strings.TrimSpace(rec.Body.String()) != body {
+			t.Errorf("%d %s, want %s", rec.Code, rec.Body, body)
+		}
+	}
+	want(`{"containers":[{"host":"a","container":"web","errors":0}]}`)
+	tell(t, h, line("web", "ERROR one"))
+	want(`{"containers":[{"host":"a","container":"web","errors":1}]}`)
+	tell(t, h, line("new", "ERROR two"))
+	want(`{"containers":[{"host":"a","container":"new","errors":1},{"host":"a","container":"web","errors":1}]}`)
+}
+
+func TestLinesErrors(t *testing.T) {
+	st := newStore(t,
+		mk("a", "web", 1, "ERROR one"), mk("a", "web", 2, "fine"), mk("b", "web", 3, `{"level":"error","msg":"two"}`),
+		mk("a", "db", 4, "ERROR three timeout"), mk("a", "web", 5, "ERROR four Timeout"), mk("a", "web", 6, "timeout, fine"),
+		mk("a", "web", 7, "ERROR five"))
+	var errb safeBuf
+	h := handle(st, nil, &errb)
+	one, two := "a/web ERROR one", `b/web {"level":"error","msg":"two"}`
+	three, four, five := "a/db ERROR three timeout", "a/web ERROR four Timeout", "a/web ERROR five"
+	for _, tc := range []struct {
+		query string
+		want  []string
+	}{
+		{"container=web", []string{one, two, four, five}},
+		{"container=web&order=oldest", []string{one, two, four, five}},
+		{"container=web&order=newest", []string{five, four, two, one}},
+		{"container=web&host=a", []string{one, four, five}},
+		{"container=web&start=2026-12-06T14:00:00.000000003Z&end=2026-12-06T14:00:00.000000007Z", []string{two, four}},
+		{"container=nothere", nil},
+		{"text=timeout", []string{four, three}},
+		{"text=timeout&order=newest", []string{four, three}},
+		{"text=timeout&container=web", []string{four}},
+	} {
+		// All at once, then a line at a time.
+		r := getLines(t, h, "/api/lines?errors=only&"+tc.query)
+		if got := textsOf(r.Lines); !reflect.DeepEqual(got, tc.want) || r.Next != nil {
+			t.Errorf("%s: %v, next %v; want %v", tc.query, got, r.Next, tc.want)
+		}
+		var got []string
+		target := "/api/lines?errors=only&limit=1&" + tc.query
+		for i := 0; ; i++ {
+			if i > 10 {
+				t.Fatalf("%s: too many pages", tc.query)
+			}
+			r := getLines(t, h, target)
+			for _, l := range r.Lines {
+				if !l.Error {
+					t.Errorf("%s: %q is not marked as an error", tc.query, l.Text)
+				}
+			}
+			got = append(got, textsOf(r.Lines)...)
+			if r.Next == nil {
+				break
+			}
+			target = "/api/lines?errors=only&limit=1&" + tc.query + "&cursor=" + *r.Next
+		}
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: pages = %v, want %v", tc.query, got, tc.want)
+		}
+	}
+	if r := getLines(t, h, "/api/lines?container=web&errors="); len(r.Lines) != 6 {
+		t.Errorf("an empty errors gave %d lines", len(r.Lines))
+	}
+
+	for q, message := range map[string]string{
+		"container=web&errors=1":              "errors must be only, or left out",
+		"container=web&errors=ONLY":           "errors must be only, or left out",
+		"errors=only":                         "container is required",
+		"errors=only&text=x&order=oldest":     "order must be newest, or left out, with text: a search is newest first",
+		"errors=only&container=web&order=old": "order must be oldest or newest",
+	} {
+		rec := get(t, h, "/api/lines?"+q)
+		if rec.Code != 400 || strings.TrimSpace(rec.Body.String()) != `{"error":"`+message+`"}` {
+			t.Errorf("%s: %d %s", q, rec.Code, rec.Body)
+		}
+	}
+
+	empty := handle(more{}, nil, &safeBuf{})
+	rec := get(t, empty, "/api/lines?container=web&errors=only")
+	want := `{"lines":[],"next":"123.4","position":"` + empty.tail.Position().String() + `"}`
+	if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != want {
+		t.Errorf("an empty page: %d %s, want %s", rec.Code, rec.Body, want)
+	}
+	if s := errb.String(); s != "" {
+		t.Errorf("errOut = %q", s)
+	}
+}
+
+func (more) Errors(context.Context, string, string, string, time.Time, time.Time, store.Cursor, int, bool) ([]logline.Line, store.Cursor, bool, error) {
+	return nil, store.Cursor{TS: 123, ID: 4}, true, nil
 }

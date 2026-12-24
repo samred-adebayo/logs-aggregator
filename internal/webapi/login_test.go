@@ -396,3 +396,27 @@ func TestSearchNeedsLogin(t *testing.T) {
 		t.Errorf("logged in: %d %s", rec.Code, rec.Body)
 	}
 }
+
+func TestErrorsNeedLogin(t *testing.T) {
+	h, _ := locked(t)
+	cookie := cookieOf(t, h)
+	for _, target := range []string{
+		"/api/containers?errors_since=2026-12-06T14:00:00Z",
+		"/api/lines?container=web&errors=only",
+		"/api/lines?errors=only&text=x",
+		"/api/containers?errors_since=x",
+		"/api/lines?container=web&errors=x",
+	} {
+		rec := send(h, "GET", public, target, "")
+		if rec.Code != 401 || strings.TrimSpace(rec.Body.String()) != `{"error":"log in first"}` {
+			t.Errorf("%s, no session: %d %s", target, rec.Code, rec.Body)
+		}
+		code := 200
+		if strings.HasSuffix(target, "=x") && !strings.HasSuffix(target, "text=x") {
+			code = 400
+		}
+		if rec = send(h, "GET", public, target, "", "Cookie", cookie); rec.Code != code {
+			t.Errorf("%s, logged in: %d %s", target, rec.Code, rec.Body)
+		}
+	}
+}

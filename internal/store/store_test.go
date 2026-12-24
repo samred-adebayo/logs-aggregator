@@ -649,6 +649,8 @@ func TestQueryPlans(t *testing.T) {
 		{"newestRange", newestRangeSQL, []any{"c", "h", int64(0), int64(5), 10}, []string{"container=?", "host=?", "ts>?", "ts<?"}},
 		{"searchTie", searchTieSQL, []any{"c", "h", int64(5), int64(10), int64(0), 10}, []string{"container=?", "host=?", "ts=?", "id<?"}},
 		{"searchRange", searchRangeSQL, []any{"c", "h", int64(0), int64(5), 10}, []string{"container=?", "host=?", "ts>?", "ts<?"}},
+		{"searchOldestTie", searchOldestTieSQL, []any{"c", "h", int64(5), int64(10), int64(99), 10}, []string{"container=?", "host=?", "ts=?", "id>?"}},
+		{"searchOldestRange", searchOldestRangeSQL, []any{"c", "h", int64(0), int64(5), 10}, []string{"container=?", "host=?", "ts>?", "ts<?"}},
 		{"insertRepeat", insertSQL, []any{"h", "c", int64(5), 1, []byte("x"), "id", "", "", "", 1, 1}, []string{"container=?", "host=?", "ts=?"}},
 		{"latest", latestSQL, []any{"c", "h"}, []string{"container=? AND host=?"}},
 		{"delete", deleteSQL, []any{"c", "h", int64(5), 10}, []string{"container=?", "host=?", "ts<?", "SEARCH lines USING INTEGER PRIMARY KEY"}},

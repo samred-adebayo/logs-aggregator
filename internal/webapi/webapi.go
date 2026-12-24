@@ -45,11 +45,20 @@ type Reader interface {
 	Between(ctx context.Context, host, container string, start, end time.Time, after store.Cursor, n int) ([]logline.Line, store.Cursor, error)
 	BetweenNewest(ctx context.Context, host, container string, start, end time.Time, before store.Cursor, n int) ([]logline.Line, store.Cursor, error)
 	Search(ctx context.Context, host, container, text string, start, end time.Time, before store.Cursor, n int) ([]logline.Line, store.Cursor, bool, error)
+	Errors(ctx context.Context, host, container, text string, start, end time.Time, at store.Cursor, n int, newest bool) ([]logline.Line, store.Cursor, bool, error)
+	ErrorsSince(ctx context.Context, host string, since time.Time) ([]store.ContainerErrors, error)
 }
 
 type containerJSON struct {
 	Host      string `json:"host"`
 	Container string `json:"container"`
+}
+
+// containerErrorsJSON is a container when errors_since is given. Errors is null
+// when the count is not known yet.
+type containerErrorsJSON struct {
+	containerJSON
+	Errors *int64 `json:"errors"`
 }
 
 type lineJSON struct {
@@ -60,6 +69,7 @@ type lineJSON struct {
 	Host           string `json:"host"`
 	Container      string `json:"container"`
 	Stream         string `json:"stream"`
+	Error          bool   `json:"error"` // by logline.IsError, whatever the stream
 	Text           string `json:"text"`
 	TextBase64     string `json:"text_base64,omitempty"`
 	ContainerID    string `json:"container_id"`
@@ -246,6 +256,10 @@ func (h *handler) storeError(w http.ResponseWriter, r *http.Request, err error) 
 }
 
 func (h *handler) containers(w http.ResponseWriter, r *http.Request, q url.Values) {
+	if q.Get("errors_since") != "" {
+		h.containerErrors(w, r, q)
+		return
+	}
 	cs, err := h.r.Containers(r.Context(), q.Get("host"))
 	if err != nil {
 		h.storeError(w, r, err)
@@ -254,6 +268,29 @@ func (h *handler) containers(w http.ResponseWriter, r *http.Request, q url.Value
 	out := make([]containerJSON, 0, len(cs))
 	for _, c := range cs {
 		out = append(out, containerJSON{Host: c.Host, Container: c.Name})
+	}
+	h.reply(w, http.StatusOK, map[string]any{"containers": out})
+}
+
+// containerErrors is containers with the number of error lines since a time.
+func (h *handler) containerErrors(w http.ResponseWriter, r *http.Request, q url.Values) {
+	since, err := parseTime(q, "errors_since")
+	if err != nil {
+		h.fail(w, http.StatusBadRequest, "%v", err)
+		return
+	}
+	cs, err := h.r.ErrorsSince(r.Context(), q.Get("host"), since)
+	if err != nil {
+		h.storeError(w, r, err)
+		return
+	}
+	out := make([]containerErrorsJSON, 0, len(cs))
+	for _, c := range cs {
+		j := containerErrorsJSON{containerJSON: containerJSON{Host: c.Host, Container: c.Name}}
+		if c.Known {
+			j.Errors = &c.Errors
+		}
+		out = append(out, j)
 	}
 	h.reply(w, http.StatusOK, map[string]any{"containers": out})
 }
@@ -345,13 +382,26 @@ func (h *handler) lines(w http.ResponseWriter, r *http.Request, q url.Values) {
 		h.fail(w, http.StatusBadRequest, "order must be oldest or newest")
 		return
 	}
+	errorsOnly := false
+	switch q.Get("errors") {
+	case "":
+	case "only":
+		errorsOnly = true
+	default:
+		h.fail(w, http.StatusBadRequest, "errors must be only, or left out")
+		return
+	}
 	// Before reading: a line that is stored meanwhile comes after this position,
 	// so a page that goes live from here misses none.
 	position := h.tail.Position()
 	var lines []logline.Line
 	var cur store.Cursor
 	var more bool
-	if text != "" {
+	if errorsOnly {
+		// With text, the order is that of a search.
+		newest := text != "" || q.Get("order") == "newest"
+		lines, cur, more, err = h.r.Errors(r.Context(), q.Get("host"), container, text, start, end, after, limit, newest)
+	} else if text != "" {
 		lines, cur, more, err = h.r.Search(r.Context(), q.Get("host"), container, text, start, end, after, limit)
 	} else {
 		lines, cur, err = read(r.Context(), q.Get("host"), container, start, end, after, limit)
@@ -377,7 +427,7 @@ func toJSON(lines []logline.Line) []lineJSON {
 		j := lineJSON{
 			Cursor: cursorText(store.Cursor{TS: l.Time.UnixNano(), ID: l.ID}),
 			Time:   l.Time.UTC().Format(timeLayout), Host: l.Host, Container: l.Container,
-			Stream: l.Stream.String(), Text: readable(l.Text),
+			Stream: l.Stream.String(), Error: logline.IsError(l.Text), Text: readable(l.Text),
 			ContainerID: l.ContainerID, Image: l.Image, ComposeProject: l.ComposeProject, ComposeService: l.ComposeService,
 		}
 		if !utf8.ValidString(l.Text) {
