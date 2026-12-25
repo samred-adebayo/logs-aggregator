@@ -66,15 +66,30 @@ type Preset = keyof typeof PRESETS;
  * 1970, both on a whole minute: a bound that is missing is open, so `latest` has
  * neither. The start of a preset is worked out once, when it is chosen, so older pages
  * keep it. Or, for `around`, those before and after the line at `at`, its cursor.
+ * With `onlyErrors` only the error lines among them, which "around" never has.
  */
 export interface Range {
   choice: "latest" | Preset | "custom" | "around";
   start?: number;
   end?: number;
   at?: string;
+  onlyErrors?: true;
 }
 
 export const LATEST: Range = { choice: "latest" };
+
+/**
+ * The same range, with only the error lines or with all. Around a line all are shown, so
+ * asking for errors there goes to the latest ones.
+ */
+export function withErrors(range: Range, on: boolean | undefined): Range {
+  const { onlyErrors, ...all } = range;
+  if (on) {
+    return { ...(all.choice === "around" ? LATEST : all), onlyErrors: true };
+  }
+  if (!onlyErrors) return range;
+  return all.choice === "latest" ? LATEST : all;
+}
 
 /** The range a choice means now. Custom begins as the last hour. */
 export function rangeFor(choice: Exclude<Range["choice"], "around">): Range {
@@ -148,8 +163,18 @@ function fromAddress(text: string | null): number {
   return !Number.isNaN(ms) && toAddress(ms) === text ? ms : NaN;
 }
 
-/** The part of the page's address that holds a range. Latest has none. */
+/**
+ * The part of the page's address that holds a range, and whether only the error lines
+ * are asked for. Latest with all lines adds nothing.
+ */
 export function rangeQuery(range: Range): Record<string, string> {
+  return {
+    ...boundsOf(range),
+    ...(range.onlyErrors ? { errors: "only" } : {}),
+  };
+}
+
+function boundsOf(range: Range): Record<string, string> {
   if (range.choice === "latest") return {};
   if (range.choice === "around") return { range: "around", at: range.at! };
   if (range.choice !== "custom") return { range: range.choice };
@@ -160,8 +185,14 @@ export function rangeQuery(range: Range): Record<string, string> {
   };
 }
 
-/** Reads what `rangeQuery` wrote. Anything else means Latest. */
+/** Reads what `rangeQuery` wrote. Anything else means Latest, with all lines. */
 export function readRange(query: URLSearchParams): Range {
+  const range = readBounds(query);
+  if (query.get("errors") !== "only" || range.choice === "around") return range;
+  return withErrors(range, true);
+}
+
+function readBounds(query: URLSearchParams): Range {
   const choice = query.get("range") ?? "";
   if (Object.hasOwn(PRESETS, choice)) return rangeFor(choice as Preset);
   if (choice === "around") {

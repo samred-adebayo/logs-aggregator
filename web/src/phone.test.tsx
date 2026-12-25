@@ -78,7 +78,7 @@ describe("on a phone", () => {
     expect(location.search).toBe("");
   });
 
-  test("times show seconds, and only stderr is labelled", async () => {
+  test("times show seconds, and stdout has no tag", async () => {
     await fromLink(line("bad", { stream: "stderr" }), line("good"));
     expect(rows().map((r) => [...r.cells].map((c) => c.textContent))).toEqual([
       ["18:32:11", "good"],

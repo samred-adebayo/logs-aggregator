@@ -16,6 +16,7 @@ import {
   readRange,
   sinceText,
   toField,
+  withErrors,
   zoneName,
 } from "./time";
 
@@ -147,5 +148,45 @@ describe("around a line", () => {
 
   test("names the day and the minute", () => {
     expect(aroundText(Date.parse("2026-12-18T08:32:40Z"))).toBe("Around 18 Dec, 14:02");
+  });
+});
+
+describe("only errors, in a range and in the address", () => {
+  const read = (query: string) => readRange(new URLSearchParams(query));
+  const from = "2026-12-17T01:00Z";
+  const to = "2026-12-17T02:00Z";
+
+  test.each([
+    ["", { errors: "only" }],
+    ["range=15m", { range: "15m", errors: "only" }],
+    ["range=1h", { range: "1h", errors: "only" }],
+    ["range=24h", { range: "24h", errors: "only" }],
+    [`range=custom&from=${from}&to=${to}`, { range: "custom", from, to, errors: "only" }],
+  ])("is read and written with %j", (range, written) => {
+    vi.useFakeTimers({ now: at(NOW) });
+    const got = read(`${range}&errors=only`);
+    expect(got.onlyErrors).toBe(true);
+    expect(rangeQuery(got)).toEqual(written);
+    expect(rangeQuery(withErrors(got, false))).not.toHaveProperty("errors");
+    expect(rangeQuery(withErrors(withErrors(got, false), true))).toEqual(written);
+  });
+
+  test("anything but “only” is ignored, and Latest stays the same object", () => {
+    expect(read("errors=all")).toBe(LATEST);
+    expect(read("errors=")).toBe(LATEST);
+    expect(read("")).toBe(LATEST);
+    expect(withErrors(withErrors(LATEST, true), false)).toBe(LATEST);
+  });
+
+  test("around a line never has it, and switching it on goes to the latest", () => {
+    const around = read("range=around&at=5.1&errors=only");
+    expect(around).toEqual({ choice: "around", at: "5.1" });
+    expect(withErrors(around, true)).toEqual({ choice: "latest", onlyErrors: true });
+    expect(withErrors(around, false)).toEqual(around);
+  });
+
+  test("keeps the start and the end", () => {
+    const range = customRange(Date.parse(from), Date.parse(to));
+    expect(withErrors(range, true)).toEqual({ ...range, onlyErrors: true });
   });
 });

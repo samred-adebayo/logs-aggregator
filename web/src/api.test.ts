@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vite-plus/tes
 
 import {
   getContainers,
+  getErrorCounts,
   getLinesAround,
   getNewerLines,
   getNewestLines,
@@ -78,6 +79,39 @@ describe("api", () => {
       "2026-12-18T12:47:00.000Z",
       "2026-12-18T12:48:00.000Z",
     ]);
+  });
+
+  test("asks for the error counts of all containers since a time", async () => {
+    const containers = [
+      { host: "vps-1", container: "web", errors: 3 },
+      { host: "", container: "db", errors: null },
+    ];
+    const fake = answer(JSON.stringify({ containers }));
+    const since = Date.parse("2026-12-18T12:00:00Z");
+    expect(await getErrorCounts(since)).toEqual(containers);
+    const url = new URL(fake.mock.calls[0]![0], "http://hub");
+    expect(url.pathname).toBe("/api/containers");
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      errors_since: "2026-12-18T12:00:00.000Z",
+    });
+  });
+
+  test("asks for errors only, in a container's lines and in a search", async () => {
+    const fake = answer('{"lines":[],"next":null}');
+    const range: Range = {
+      choice: "15m",
+      start: Date.parse("2026-12-18T12:47:00Z"),
+      onlyErrors: true,
+    };
+    await getNewestLines({ host: "", container: "web" }, range, "5.1");
+    fake.mockImplementation(async () => new Response('{"lines":[],"next":null}'));
+    await searchLines("boom", null, range, null);
+    expect(fake.mock.calls).toHaveLength(2);
+    for (const [url] of fake.mock.calls) {
+      const query = new URL(url, "http://hub").searchParams;
+      expect(query.get("errors")).toBe("only");
+      expect(query.get("start")).toBe("2026-12-18T12:47:00.000Z");
+    }
   });
 
   test("reports the API's own message", async () => {

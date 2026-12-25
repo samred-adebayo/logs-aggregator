@@ -232,7 +232,9 @@ describe("the range in the address", () => {
     fireEvent.click(screen.getByRole("checkbox", { name: "Wrap lines" }));
     vi.setSystemTime(Date.parse("2026-12-18T14:30:00Z"));
     await vi.waitFor(() =>
-      expect(screen.getByRole<HTMLInputElement>("checkbox").checked).toBe(false),
+      expect(
+        screen.getByRole<HTMLInputElement>("checkbox", { name: "Wrap lines" }).checked,
+      ).toBe(false),
     );
     const two = screen.getByRole("link", { name: "two" });
     expect(two.getAttribute("href")).toBe("/?host=vps-1&container=two&range=15m");
@@ -241,7 +243,9 @@ describe("the range in the address", () => {
     const { url } = await hub.request("/api/lines", 2);
     expect(url.searchParams.get("container")).toBe("two");
     expect(bounds(url)[0]).toBe("2026-12-18T12:47:00.000Z");
-    expect(screen.getByRole<HTMLInputElement>("checkbox").checked).toBe(false);
+    expect(
+      screen.getByRole<HTMLInputElement>("checkbox", { name: "Wrap lines" }).checked,
+    ).toBe(false);
   });
 
   test("Back goes to the previous container, not through the ranges", async () => {

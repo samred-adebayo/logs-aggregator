@@ -25,6 +25,7 @@ import {
   rangeFor,
   sinceText,
   toField,
+  withErrors,
 } from "../time";
 
 /** Each choice, and its name on a phone, where nothing around it explains it. */
@@ -59,12 +60,15 @@ export function RangeBar(props: {
   onWrap: (wrap: boolean) => void;
   searching?: boolean;
 }) {
+  /** Another range keeps “Only errors”. */
+  const choose = (range: Range) =>
+    props.onRange(withErrors(range, props.range.onlyErrors));
   return (
     <div class="flex flex-wrap items-center gap-x-3.5 gap-y-2.5 border-b border-rule px-5 pb-3.5">
       <SegmentGroup
         aria-label="Time range"
         value={props.range.choice}
-        onValueChange={({ value }) => props.onRange(rangeFor(value as Choice))}
+        onValueChange={({ value }) => choose(rangeFor(value as Choice))}
         class="rounded-[11px] bg-segments p-0.75 [&_[data-part=indicator]]:rounded-lg [&_[data-part=indicator]]:shadow-[0_0_0_1px_var(--border),0_1px_2px_rgba(27,31,46,.06)]"
       >
         <For each={choices(props.searching)}>
@@ -97,13 +101,18 @@ export function RangeBar(props: {
           </Show>
         }
       >
-        <CustomRange range={props.range} onRange={(range) => props.onRange(range)} />
+        <CustomRange range={props.range} onRange={choose} />
       </Show>
+      <OnlyErrors
+        range={props.range}
+        onRange={(range) => props.onRange(range)}
+        class="ml-auto min-h-8.5"
+      />
       <Checkbox
         brand
         checked={props.wrap}
         onCheckedChange={({ checked }) => props.onWrap(checked === true)}
-        class="ml-auto min-h-8.5 cursor-pointer"
+        class="min-h-8.5 cursor-pointer"
       >
         <CheckboxLabel>Wrap lines</CheckboxLabel>
       </Checkbox>
@@ -124,23 +133,24 @@ export function PhoneRangeBar(props: {
   beside?: JSX.Element;
   searching?: boolean;
 }) {
+  const choose = (range: Range) =>
+    props.onRange(withErrors(range, props.range.onlyErrors));
   return (
     <footer class="flex flex-none flex-col gap-2.5 border-t border-border bg-background px-3 pt-2.5 pb-[max(1.75rem,env(safe-area-inset-bottom))]">
       {props.children}
+      <OnlyErrors
+        range={props.range}
+        onRange={(range) => props.onRange(range)}
+        class="min-h-11"
+      />
       <Show when={props.range.choice === "custom"}>
-        <CustomRange
-          range={props.range}
-          onRange={(range) => props.onRange(range)}
-          phone
-        />
+        <CustomRange range={props.range} onRange={choose} phone />
       </Show>
       <div class="flex gap-2.5">
         <select
           aria-label="Time range"
           value={props.range.choice}
-          onChange={(event) =>
-            props.onRange(rangeFor(event.currentTarget.value as Choice))
-          }
+          onChange={(event) => choose(rangeFor(event.currentTarget.value as Choice))}
           class="h-11.5 min-w-0 flex-1 rounded-[10px] border border-field-border bg-background px-2.5 text-[16px] outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/20"
         >
           <Show when={props.range.choice === "around"}>
@@ -159,6 +169,26 @@ export function PhoneRangeBar(props: {
         {props.beside}
       </div>
     </footer>
+  );
+}
+
+/** The switch that leaves only the error lines. */
+function OnlyErrors(props: {
+  range: Range;
+  onRange: (range: Range) => void;
+  class: string;
+}) {
+  return (
+    <Checkbox
+      brand
+      checked={!!props.range.onlyErrors}
+      onCheckedChange={({ checked }) =>
+        props.onRange(withErrors(props.range, checked === true))
+      }
+      class={cn("cursor-pointer", props.class)}
+    >
+      <CheckboxLabel>Only errors</CheckboxLabel>
+    </Checkbox>
   );
 }
 
