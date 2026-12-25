@@ -5,7 +5,8 @@ It runs the guide's own commands, read from the guide. Each ```bash block there 
 name, in a comment such as <!-- step: fetch -->, or a comment that says why it is "not in
 CI". A block with neither, or a step that no test runs, is a failure, so the guide and its
 tests can't drift apart. The steps of the setup script, in SETUP_STEPS, are run by
-test_setup.py, and all the others by this script.
+test_setup.py, those of the update script, in UPDATE_STEPS, by test_update.py, and the
+rest by this script.
 
 Images with the tags v0.1.0 and v0.1.1 must have been built before. They stand in for the
 published ones. The differences from what a person types are in `stand_in` below.
@@ -51,6 +52,7 @@ PASSWORD = "Madeup4TheGuideTest"
 PASSWORD_2 = "Madeup4TheGuideTest-2"
 
 SETUP_STEPS = {"setup-fetch", "setup"}  # test_setup.py runs these
+UPDATE_STEPS = {"update-fetch", "update-command", "back-command", "back-copy-command"}  # test_update.py
 
 HOME = Path(tempfile.mkdtemp(prefix="guide-"))
 FOLDER = HOME / "logs-aggregator"
@@ -349,6 +351,14 @@ def install():
 
     start_app()
     say("old 1")
+    # Something else listens on the hub's port.
+    with socket.socket() as taken:
+        taken.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        taken.bind(("127.0.0.1", 7071))
+        taken.listen()
+        step("hub", ok=False)
+    step("hub-port-taken")
+    wait_hub()
     step("hub")
     wait_hub()
     check("hub: login is on" in logs(HUB), "the hub says that the login is on")
@@ -640,7 +650,8 @@ def main():
         browser = updates(host)
         new_key(host)
         no_secret_shows(secrets, browser)
-        check(ran == set(STEPS) - SETUP_STEPS, "every step of the guide but the setup script's was run", str((set(STEPS) - SETUP_STEPS) ^ ran))
+        mine = set(STEPS) - SETUP_STEPS - UPDATE_STEPS
+        check(ran == mine, "every step of the guide but those of the two scripts was run", str(mine ^ ran))
     except BaseException:
         # Only names of containers and messages about the two programs themselves.
         if os.environ.get("CI"):

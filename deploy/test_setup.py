@@ -6,12 +6,18 @@ Each notes its call and passes it on. What they change:
 
   - the addresses of this repository's files on GitHub give the files of this commit, after
     a check that the address has the script's version;
-  - "docker compose pull" does nothing, because nothing is published;
+  - "docker compose pull" does nothing, because this commit's version is not published;
   - outside Linux, sudo does what test_guide.py does there.
 
 On request they also answer with another Docker version, fail a chosen call, or kill the
 script's process group after a chosen call. A call they only pass on takes their place, so
 that a signal reaches the real program.
+
+test_update.py uses them too, with rules that this test leaves out: the versions that were
+built here, for which alone "docker compose pull" does nothing; a folder that holds the files
+of each version; the versions whose files are really downloaded; calls that get an answer of
+the test's choosing instead of the real one; a command to run after a call; and a call that
+never ends.
 
 An image with the v0.1.1 tag of each program must have been built before. It stands in for
 the published one.
@@ -52,7 +58,7 @@ PASSWORD = """it's "a" $HOME \\pass"""
 ASKED, AGAIN = b"characters):", b"again:"
 
 STAND_IN = r'''
-import json, os, re, signal, subprocess, sys
+import json, os, re, signal, subprocess, sys, time
 
 sys.dont_write_bytecode = True
 tool, args = os.path.basename(sys.argv[0]), sys.argv[1:]
@@ -68,8 +74,31 @@ def matches(rule):
     return bool(rule) and rule[0] == tool and re.search(rule[1], line)
 
 
+def is_time_to_kill(rule):
+    """A rule to kill may name which of its calls it means, such as the second one."""
+    if not matches(rule):
+        return False
+    with open(control["calls"]) as f:
+        made = sum(1 for t, one in map(json.loads, f) if t == tool and re.search(rule[1], one))
+    return made == (rule[2] if len(rule) > 2 else 1)
+
+
 if matches(control.get("fail")):
     sys.exit(f"stand-in: this {tool} call fails")
+for rule in control.get("answers", ()):
+    if matches(rule):
+        print(rule[2], end="", flush=True)
+        sys.exit(rule[3])
+
+
+def version_here():
+    """The version that Compose would take: the shell's variable, else the one in .env."""
+    found = os.environ.get("LOGS_AGGREGATOR_VERSION")
+    if found:
+        return found
+    with open(".env") as f:
+        return re.findall(r"^LOGS_AGGREGATOR_VERSION=(\S+)", f.read(), re.M)[-1]
+
 
 if tool == "docker":
     if line.startswith("version ") and "docker" in control:
@@ -83,18 +112,24 @@ if tool == "docker":
         print(control["compose"])
         sys.exit()
     command = [real, *args]
-    if line == "compose pull":
+    if line == "compose pull" and ("built" not in control or version_here() in control["built"]):
         command = None
-    elif " hub token " not in line and not matches(control.get("kill")):
+    elif " hub token " not in line and not any(matches(control.get(k)) for k in ("kill", "hang", "then")):
         os.execv(real, command)
 elif tool == "curl":
     command = [real, *args]
     for i, arg in enumerate(command):
         found = re.match(r"https://raw\.githubusercontent\.com/samred-adebayo/logs-aggregator/([^/]+)/(deploy/.+)$", arg)
-        if found:
+        if not found:
+            continue
+        if "serve" not in control:
             if found[1] != control["version"]:
                 sys.exit(f"stand-in: {arg} has not the script's version")
             command[i] = f"file://{control['repo']}/{found[2]}"
+        elif found[1] in control["serve"]:
+            command[i] = f"file://{control['serve'][found[1]]}/{found[2]}"
+        elif found[1] not in control["download"]:
+            sys.exit(f"stand-in: {arg} is of a version that the test does not know")
 else:  # sudo
     if control.get("mark"):
         print("[sudo is called]", file=sys.stderr, flush=True)
@@ -107,7 +142,12 @@ if tool == "docker" and " hub token " in line and code == 0:
     # For the search for secrets: every token that was made.
     with open("secrets/agent/token") as f, open(control["tokens"], "a") as notes:
         notes.write(f.read())
-if matches(control.get("kill")):
+if matches(control.get("then")) and code == 0:
+    subprocess.run(control["then"][2], shell=True, check=True)
+if matches(control.get("hang")):
+    open(control["hang"][2], "w").close()
+    time.sleep(600)
+if is_time_to_kill(control.get("kill")):
     os.killpg(os.getpgrp(), signal.SIGKILL)
 sys.exit(code)
 '''

@@ -60,7 +60,7 @@ The page asks for a password once you set one ([ADR 0037](docs/adr/0037-log-in-t
 
 ## Run it
 
-[docs/DEPLOY.md](docs/DEPLOY.md) puts both programs on one server with Docker Compose and covers HTTPS, updating and going back. A setup script, [deploy/setup.sh](deploy/setup.sh), does the install and asks only for the page's password; the same steps by hand are below it in the guide.
+[docs/DEPLOY.md](docs/DEPLOY.md) puts both programs on one server with Docker Compose and covers HTTPS, updating and going back. A setup script, [deploy/setup.sh](deploy/setup.sh), does the install and asks only for the page's password; an update script, [deploy/update.sh](deploy/update.sh), updates or goes back with one command, and copies the store first when the new version changes its format. The same steps by hand are in the guide too.
 
 ## Status
 

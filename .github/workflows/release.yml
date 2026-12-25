@@ -30,6 +30,10 @@ jobs:
         run: |
           grep -qx "VERSION=$GITHUB_REF_NAME" deploy/setup.sh ||
             { echo "The VERSION= line of deploy/setup.sh differs from the tag $GITHUB_REF_NAME."; exit 1; }
+      - name: The guide downloads the update script of this version
+        run: |
+          grep -qF "/logs-aggregator/$GITHUB_REF_NAME/deploy/update.sh" docs/DEPLOY.md ||
+            { echo "The link to update.sh in docs/DEPLOY.md differs from the tag $GITHUB_REF_NAME."; exit 1; }
       - name: CI passed on main for this commit
         env:
           GH_TOKEN: ${{ github.token }}
