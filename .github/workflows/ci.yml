@@ -78,15 +78,17 @@ jobs:
           BASE_NAME: ${{ github.base_ref || 'main' }}
         run: go run ./tools/sizes -base "$RUNNER_TEMP/base" -base-name "$BASE_NAME"
 
-  # Builds the images, then follows docs/DEPLOY.md word for word on this clean machine:
-  # install, update, go back, and what can be reached. It publishes nothing.
+  # Builds the images, then follows docs/DEPLOY.md on this clean machine. First the steps
+  # by hand, word for word: install, update, go back, and what can be reached. Then the
+  # setup script: what it refuses, a whole install, and runs that are stopped part-way.
+  # It publishes nothing.
   deploy:
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -100,6 +102,8 @@ jobs:
           done
       - name: Follow the guide
         run: python3 -u deploy/test_guide.py
+      - name: Run the setup script
+        run: python3 -u deploy/test_setup.py
       - name: Build for both kinds of processor, as the release does
         if: matrix.runner == 'ubuntu-latest'
         run: |

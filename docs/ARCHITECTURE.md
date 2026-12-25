@@ -413,7 +413,9 @@ Two containers on one server, from `deploy/compose.yaml` ([ADR 0017](adr/0017-de
 - **Users:** the hub is user 65532. `/data` in its image belongs to that user, and Docker gives a new volume the owner and the mode of the folder it is mounted on. `secrets/hub` on the server has to belong to the same number. The agent is root, as the Docker socket demands.
 - **Host name:** the agent asks Docker for the server's name when it enrols, and keeps it in its key file. So a new container goes on with the same history.
 - **Commands on a running hub** go through `docker compose exec hub hub query …` (or `token`, `revoke`). Never use `docker compose run` for these: what that prints is a container's log, which the agent collects. That would store a token, or every line of a query again.
-- **`.github/workflows/release.yml`** publishes both images when a version tag is pushed, if CI has passed on `main` for the tagged commit. **`deploy/test_guide.py`**, run by CI's `deploy` job on Intel/AMD and ARM, follows the guide's own commands and checks what it promises.
+- **`.github/workflows/release.yml`** publishes both images when a version tag is pushed, if CI has passed on `main` for the tagged commit. A release refuses a tag that differs from the version in the setup script.
+- **`deploy/setup.sh`** does the guide's install steps for that one version. It asks only for the page's password, stops at the first step that fails, and keeps what is already there when it is run again. It does not update.
+- **Tests:** CI's `deploy` job runs both on Intel/AMD and ARM. **`deploy/test_guide.py`** follows the guide's own commands for the install by hand, updating and going back, and checks what the guide promises. **`deploy/test_setup.py`** runs the unchanged script, started as the guide says, with stand-ins for `docker`, `curl` and `sudo` in front of the real ones, so that it can also fail or kill each step.
 
 ## Not built yet
 

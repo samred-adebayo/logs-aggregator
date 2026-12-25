@@ -26,6 +26,10 @@ jobs:
           persist-credentials: false
       - name: The tag is on main
         run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - name: The setup script installs this version
+        run: |
+          grep -qx "VERSION=$GITHUB_REF_NAME" deploy/setup.sh ||
+            { echo "The VERSION= line of deploy/setup.sh differs from the tag $GITHUB_REF_NAME."; exit 1; }
       - name: CI passed on main for this commit
         env:
           GH_TOKEN: ${{ github.token }}

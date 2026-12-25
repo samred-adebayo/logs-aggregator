@@ -2,7 +2,7 @@
 
 This guide puts the hub and the agent on one Linux server with Docker, and gets you to the page from your phone. It takes about 15 minutes. You run every command on the server, unless it says otherwise.
 
-The commands use version `v0.1.0` and the address `logs.example.com`. Put your own in their place. CI follows this guide on a clean Linux machine for every change, except the blocks under a note that says "not in CI".
+The script installs `v0.1.1`. The commands by hand use version `v0.1.0`, and both use the address `logs.example.com`. Put your own in their place. CI follows this guide on a clean Linux machine for every change, except the blocks under a note that says "not in CI".
 
 ## What you get
 
@@ -37,6 +37,36 @@ docker compose version
 ```
 
 ## Install
+
+A script does the whole install. Download it, read it, and run it on the server:
+
+<!-- step: setup-fetch -->
+```bash
+curl -fsSL -o setup.sh https://raw.githubusercontent.com/samred-adebayo/logs-aggregator/v0.1.1/deploy/setup.sh
+```
+
+<!-- not in CI: it waits for a person -->
+```bash
+less setup.sh
+```
+
+<!-- step: setup -->
+```bash
+sh setup.sh
+```
+
+It installs `v0.1.1` in `~/logs-aggregator`; for another folder, give it as an argument: `sh setup.sh ~/apps/logs`. It does the steps of [Install by hand](#install-by-hand):
+
+- **It asks for one thing, the page's password,** twice, at least 12 characters. Nothing shows while you type. Use one that a password manager made: whoever has it can read all your logs. So the first run needs a terminal.
+- **It uses `sudo` for two things:** making the folder `secrets/hub`, which belongs to user number 65532, and looking whether a password is saved in it. It says so first. `sudo` may ask for your own password.
+- **It stops at the first step that fails,** names it and says what to do. You can run it again, as often as you like: your `compose.yaml`, your `.env`, the password, the store and the agent's key stay as they are. A later run needs no terminal.
+- It does not update. With another version in `.env` it stops: see [Update](#update).
+
+Run all later commands of this guide in the folder. Then go on with [Reach the page from outside](#reach-the-page-from-outside).
+
+## Install by hand
+
+The same as the script, one command at a time, with any version.
 
 ### 1. Make a folder and fetch the two files
 
@@ -254,6 +284,7 @@ If the newer version changed the store's format, the older hub refuses to open i
 | Version | Format of the store | Before you update to it |
 |---|---|---|
 | `v0.1.0` | 2 | The first release |
+| `v0.1.1` | 2 | Nothing to do. `compose.yaml` is the same as in `v0.1.0` |
 
 ### Copy the store before an update that changes its format
 
@@ -371,4 +402,8 @@ Pushing a tag such as `v0.1.0` makes GitHub build both images and publish them, 
 2. Wait until the **Release** run under the repository's **Actions** is green. If you pushed the tag too early, that run fails and publishes nothing: once CI is green, open the failed **Release** run and re-run it.
 3. GitHub makes new packages **private**, and then your server can't download them. Make both public, once: on your GitHub profile open **Packages**, choose `logs-aggregator-hub`, then **Package settings** > **Danger Zone** > **Change visibility** > **Public**. Do the same for `logs-aggregator-agent`. A public package [can't be made private again](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility); these hold only what is in the public repository.
 
-For a later version, add a row to [the table of versions](#versions) in the pull request that needs it, before the tag.
+For a later version, before its tag, change these in one pull request:
+
+- the line `VERSION=` in `deploy/setup.sh`: the **Release** run refuses a tag that differs from it;
+- the version in the link that downloads `setup.sh`, under [Install](#install), and in the text there;
+- a row in [the table of versions](#versions).
