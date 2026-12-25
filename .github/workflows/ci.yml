@@ -81,7 +81,8 @@ jobs:
   # Builds the images, then follows docs/DEPLOY.md on this clean machine. First the steps
   # by hand, word for word: install, update, go back, and what can be reached. Then the
   # setup script: what it refuses, a whole install, and runs that are stopped part-way.
-  # It publishes nothing.
+  # Last the update script: from the last published release, whose images are downloaded,
+  # to this commit's and back. It publishes nothing.
   deploy:
     strategy:
       fail-fast: false
@@ -104,6 +105,8 @@ jobs:
         run: python3 -u deploy/test_guide.py
       - name: Run the setup script
         run: python3 -u deploy/test_setup.py
+      - name: Run the update script
+        run: python3 -u deploy/test_update.py
       - name: Build for both kinds of processor, as the release does
         if: matrix.runner == 'ubuntu-latest'
         run: |

@@ -2,7 +2,7 @@
 
 This guide puts the hub and the agent on one Linux server with Docker, and gets you to the page from your phone. It takes about 15 minutes. You run every command on the server, unless it says otherwise.
 
-The script installs `v0.1.1`. The commands by hand use version `v0.1.0`, and both use the address `logs.example.com`. Put your own in their place. CI follows this guide on a clean Linux machine for every change, except the blocks under a note that says "not in CI".
+The setup script installs `v0.1.1`, and the commands by hand install `v0.1.0`. Wherever this guide shows the address `logs.example.com`, put your own. CI follows this guide on a clean Linux machine for every change, except the blocks under a note that says "not in CI".
 
 ## What you get
 
@@ -135,6 +135,17 @@ hub: login is on: the page asks for the password in /secrets/login
 
 `[::]` means every address inside the container. From the server only `127.0.0.1:7071` is open.
 
+If the first command fails with `port is already allocated` or `address already in use`, something else listens on port 7071. Stop it, then remove the hub's container and start it again:
+
+<!-- step: hub-port-taken -->
+```bash
+docker compose rm -sf hub
+docker compose up -d hub
+docker compose logs hub
+```
+
+Remove it first: Docker 29 would otherwise start the same container without a network, and the page would not answer.
+
 ### 7. Let the agent in
 
 <!-- step: token -->
@@ -249,7 +260,36 @@ A login lasts 30 days, or until the hub restarts.
 
 ## Update
 
-Look in [the table of versions](#versions) first: it says when an update needs a copy of the store, or a new `compose.yaml`. Then put the new version in `.env`, download it and start it:
+A script updates with one command. It is part of `v0.1.2` and later versions. In the folder of the install, download it and read it:
+
+<!-- step: update-fetch -->
+```bash
+curl -fsSL -o update.sh https://raw.githubusercontent.com/samred-adebayo/logs-aggregator/v0.1.2/deploy/update.sh
+```
+
+<!-- not in CI: it waits for a person -->
+```bash
+less update.sh
+```
+
+Then give it the version you want:
+
+<!-- step: update-command -->
+```bash
+sh update.sh v0.1.2
+```
+
+- **It puts the version in `.env`,** downloads the images and starts them. It succeeds only when both programs say that version, both keep running and the page asks for the password. The old `.env` is in `.env.old`. So don't edit the version in `.env` by hand before you use the script.
+- **When the new version has a newer format of the store,** it stops the containers and copies the store to `store-copy` first, and replaces an older copy there. It checks before that whether there is room for it. The copy holds all your logs and the hub's key, so treat it as a secret, and delete it once you are sure: `sudo rm -r store-copy`.
+- **It uses `sudo` only for a copy:** to measure, make and replace it, or to read one you give it and put it back. It says so first. `sudo` may ask for your own password. An update without a copy needs no `sudo`.
+- **It never writes `compose.yaml`.** It says when the new version has a new one, when only you changed yours, or both.
+- **When a check fails, it does not go back by itself.** It prints the command that does. You can run it again after it failed or was stopped, such as after a port that was taken.
+
+The store, the password and the agent's key stay. Lines that your apps print meanwhile arrive afterwards. You have to log in again. Nothing updates by itself.
+
+### Update by hand
+
+Before you update by hand, check [the table of versions](#versions): it says when an update needs a [copy of the store](#copy-the-store-before-an-update-that-changes-its-format), or a new `compose.yaml`. Then put the new version in `.env`, download it and start it:
 
 <!-- step: update -->
 ```bash
@@ -258,7 +298,7 @@ docker compose pull
 docker compose up -d
 ```
 
-The store, the password and the agent's key stay. Lines that your apps print meanwhile arrive afterwards. You have to log in again. Nothing updates by itself.
+If a start fails because port 7071 is taken, do what [step 6](#6-start-the-hub) says, then run `docker compose up -d`.
 
 <!-- step: running-version -->
 ```bash
@@ -268,7 +308,23 @@ docker compose exec agent agent -version
 
 ## Go back to the version before
 
-The same, with the old version:
+With the update script, give it the old version:
+
+<!-- step: back-command -->
+```bash
+sh update.sh v0.1.1
+```
+
+If the version you leave changed the store's format, the script refuses that, and you also give it the copy from before the update:
+
+<!-- step: back-copy-command -->
+```bash
+sh update.sh v0.1.1 store-copy
+```
+
+With a copy it **deletes the hub's store and puts the copy in its place.** Lines from after the copy come back only as far as Docker still has them.
+
+By hand:
 
 <!-- step: rollback -->
 ```bash
@@ -286,6 +342,8 @@ If the newer version changed the store's format, the older hub refuses to open i
 | `v0.1.0` | 2 | The first release |
 | `v0.1.1` | 2 | Nothing to do. `compose.yaml` is the same as in `v0.1.0` |
 
+The file `deploy/store-format` at a version's tag holds the same number. The update script reads it.
+
 ### Copy the store before an update that changes its format
 
 <!-- step: copy -->
@@ -297,6 +355,8 @@ sudo rm -rf store-copy &&
 sudo mv store-copy.new store-copy
 docker compose start
 ```
+
+If the hub was killed, such as by a crash or a power cut, let it start and stop normally once before the copy (`docker compose up -d`, then the commands above). Otherwise a file `logs.db-wal` stays beside the store, and the update script will not take that copy.
 
 `store-copy` then holds all your logs and the hub's key, so treat it as a secret. It needs as much free disk as the store. Running the commands again replaces the copy, once the new one is complete, and needs that much disk once more while they run. If one of them shows an error, look at it before you update: `store-copy` may still be an older copy. Delete it once you are sure: `sudo rm -r store-copy`.
 
@@ -366,6 +426,7 @@ The agent can't read a container that runs with a terminal (`tty: true` in its c
 - **`password file: ... no such file or directory`:** set the password (step 5), then `docker compose up -d`.
 - **`permission denied` for `/secrets/login`, or while setting the password:** the folder does not belong to the hub's user. Run `sudo chown -R 65532:65532 secrets/hub`.
 - **`bind source path does not exist`:** a folder of step 3 is missing.
+- **`port is already allocated` or `address already in use`:** see [step 6](#6-start-the-hub).
 
 ## Remove it
 
@@ -406,4 +467,5 @@ For a later version, before its tag, change these in one pull request:
 
 - the line `VERSION=` in `deploy/setup.sh`: the **Release** run refuses a tag that differs from it;
 - the version in the link that downloads `setup.sh`, under [Install](#install), and in the text there;
+- the version in the link that downloads `update.sh`, under [Update](#update), and in the command there: the **Release** run refuses a tag that differs from the link's;
 - a row in [the table of versions](#versions).

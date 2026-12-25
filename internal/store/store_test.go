@@ -1973,3 +1973,15 @@ func TestLongLinesPages(t *testing.T) {
 		}
 	}
 }
+
+// deploy/update.sh reads this file at a release's tag, to see whether the store
+// needs a copy before an update (ADR 0086). It must say what the code does.
+func TestStoreFormatFile(t *testing.T) {
+	got, err := os.ReadFile("../../deploy/store-format")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := fmt.Sprintf("%d\n", schemaVersion); string(got) != want {
+		t.Errorf("deploy/store-format holds %q, and schemaVersion is %d: want %q", got, schemaVersion, want)
+	}
+}
