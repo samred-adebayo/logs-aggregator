@@ -24,6 +24,7 @@ import {
   type Range,
   rangeFor,
   rangeQuery,
+  withErrors,
 } from "../time";
 import { ConnectionBanner } from "./connection-banner";
 import { LineList, type LineListHandle } from "./line-list";
@@ -94,7 +95,7 @@ export function SearchView(props: {
     const { choice } = props.range;
     const range =
       choice === "15m" || choice === "1h" || choice === "24h"
-        ? rangeFor(choice)
+        ? withErrors(rangeFor(choice), props.range.onlyErrors)
         : props.range;
     props.results.ask({ text: field.value, where: props.search.where }, range, true);
     change(props.search.where, range);
@@ -161,7 +162,8 @@ export function SearchView(props: {
     if (back) return `No match yet, back to ${back}.`;
     return (
       <span class="wrap-anywhere whitespace-pre-wrap">
-        No lines contain “{props.results.asked()!.text}”.
+        No {props.results.asked()!.range.onlyErrors ? "error lines" : "lines"} contain “
+        {props.results.asked()!.text}”.
       </span>
     );
   };

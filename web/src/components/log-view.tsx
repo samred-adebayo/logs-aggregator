@@ -27,7 +27,15 @@ import {
 } from "../api";
 import type { Connection } from "../connection";
 import { addLines, compare, follow, has, KEEP } from "../live";
-import { createToday, LATEST, type Range, zoneName } from "../time";
+import {
+  createToday,
+  cursorTime,
+  LATEST,
+  momentText,
+  type Range,
+  withErrors,
+  zoneName,
+} from "../time";
 import { ConnectionBanner } from "./connection-banner";
 import { LineList, type LineListHandle } from "./line-list";
 import { LinePanels, type LinePanelsHandle } from "./line-panels";
@@ -46,6 +54,16 @@ const RELOADED = {
   restart: "The hub was restarted. These are its newest lines.",
   missed: "Too many lines arrived meanwhile to add them all. These are the newest.",
 };
+
+/**
+ * Whether one place in a container's lines is before another, each `<time>.<id>`. As
+ * numbers, the nanoseconds of the times would be rounded.
+ */
+function isBefore(place: string, than: string): boolean {
+  const [time, id] = place.split(".").map(BigInt);
+  const [thanTime, thanId] = than.split(".").map(BigInt);
+  return time === thanTime ? id! < thanId! : time! < thanTime!;
+}
 
 /**
  * One container's lines, and the details of one of them. It belongs to the container
@@ -211,8 +229,13 @@ export function LogView(props: {
           const all = [...older, ...(lines() ?? [])];
           // The hub read the page before it stored these. Those that are older still
           // come with the next page.
+          // An errors-only page can reach back further than its oldest line: to `next`.
           const missing = below.filter(
-            (line) => page.next === null || (older[0] && compare(older[0], line) < 0),
+            (line) =>
+              page.next === null ||
+              (range.onlyErrors
+                ? !isBefore(line.cursor, page.next)
+                : older[0] && compare(older[0], line) < 0),
           );
           below = [];
           setLines(missing.length > 0 ? addLines(all, missing) : all);
@@ -307,10 +330,19 @@ export function LogView(props: {
 
   /** Whether a line that arrived belongs in the list, and is not there yet. */
   const belongs = (line: Line) => {
-    const { start } = props.range;
+    const { start, onlyErrors } = props.range;
     if (start !== undefined && Date.parse(line.time) < start) return false;
+    if (onlyErrors && !line.error) return false;
     const shown = lines()!;
-    if (next() !== null && shown[0] && compare(line, shown[0]) < 0) {
+    // What was read reaches back to the oldest line shown. For errors it reaches to
+    // `next`, which can be older than that line, or there may be no line at all.
+    const edge = next();
+    const unread =
+      edge !== null &&
+      (onlyErrors
+        ? isBefore(line.cursor, edge)
+        : shown[0] !== undefined && compare(line, shown[0]) < 0);
+    if (unread) {
       // “Load older lines” brings it, unless that page has been read already.
       if (loading()) below.push(line);
       return false;
@@ -472,6 +504,13 @@ export function LogView(props: {
   /** Old lines show only once it is clear that the new ones don't come. */
   const showsLines = () => lines() !== undefined && (!stale() || lost());
   const chooseRange = (range: Range) => props.onRange(range);
+  /** Whether the lines shown are error lines only. Stale ones are from before. */
+  const onlyErrors = () => !stale() && !!props.range.onlyErrors;
+  /** How far back the hub has read for errors, when there is more to read. */
+  const readTo = () => {
+    const edge = next();
+    return onlyErrors() && edge !== null ? momentText(cursorTime(edge)) : undefined;
+  };
   const footText = () => {
     switch (liveState()) {
       case "live":
@@ -479,7 +518,7 @@ export function LogView(props: {
       case "paused":
         return "Paused while you read. The hub is still storing new lines.";
       default:
-        return countText(lines()!.length, lost());
+        return countText(lines()!.length, lost(), onlyErrors());
     }
   };
 
@@ -576,11 +615,26 @@ export function LogView(props: {
           <Show
             when={lines()!.length > 0}
             fallback={
-              <NoLines
-                container={props.container.container}
-                range={props.range}
-                onLatest={() => chooseRange(LATEST)}
-              />
+              <Show
+                when={onlyErrors()}
+                fallback={
+                  <NoLines
+                    container={props.container.container}
+                    range={props.range}
+                    onLatest={() => chooseRange(LATEST)}
+                  />
+                }
+              >
+                <NoErrorLines
+                  container={props.container.container}
+                  range={props.range}
+                  readTo={readTo()}
+                  loading={loading()}
+                  error={error()}
+                  onOlder={() => void load()}
+                  onAll={() => chooseRange(withErrors(props.range, false))}
+                />
+              </Show>
             }
           >
             <LineList
@@ -592,6 +646,7 @@ export function LogView(props: {
               wrap={props.wrap}
               phone={props.phone}
               hasOlder={next() !== null}
+              olderNote={readTo() && `Read back to ${readTo()}.`}
               loading={loading()}
               error={error()}
               onLoadOlder={load}
@@ -639,7 +694,11 @@ export function LogView(props: {
           }
         >
           <Show when={lost() && lines()?.length}>
-            {(count) => <p class="text-muted-foreground">{countText(count(), true)}</p>}
+            {(count) => (
+              <p class="text-muted-foreground">
+                {countText(count(), true, onlyErrors())}
+              </p>
+            )}
           </Show>
         </PhoneRangeBar>
       </Show>
@@ -747,6 +806,70 @@ function NoLines(props: { container: string; range: Range; onLatest: () => void 
   );
 }
 
+/**
+ * In place of the list, when there are no error lines to put in it. While the hub has
+ * more to read, that is not to say that there are none.
+ */
+function NoErrorLines(props: {
+  container: string;
+  range: Range;
+  /** How far back the hub has read, or undefined once it has read it all. */
+  readTo: string | undefined;
+  loading: boolean;
+  error: string | undefined;
+  onOlder: () => void;
+  onAll: () => void;
+}) {
+  const ranged = () => props.range.choice !== "latest";
+  return (
+    <Show
+      when={props.readTo}
+      fallback={
+        <Message
+          title={ranged() ? "No error lines in this range" : "No error lines"}
+          under
+          action={
+            <Button
+              variant="outline"
+              onClick={() => props.onAll()}
+              class={cn(pill, "h-8.5 px-3.25 max-md:h-11")}
+            >
+              Show all lines
+            </Button>
+          }
+        >
+          {ranged()
+            ? `Either ${props.container} logged no errors between these times, or the lines were older than the hub keeps and have been deleted.`
+            : "The hub has no error lines from this container."}
+        </Message>
+      }
+    >
+      <Message
+        title={`No error lines yet, back to ${props.readTo}.`}
+        under
+        action={
+          <>
+            <Button
+              variant="outline"
+              loading={props.loading}
+              loadingText="Loading older lines"
+              onClick={() => props.onOlder()}
+              class={cn(pill, "h-8.5 px-3.25 max-md:h-11")}
+            >
+              Load older lines
+            </Button>
+            <Show when={props.error}>
+              {(error) => <Failure>Older lines did not load. {error()}</Failure>}
+            </Show>
+          </>
+        }
+      >
+        The hub has not read further back than this. It goes on when you ask.
+      </Message>
+    </Show>
+  );
+}
+
 function ShowLatest(props: { onClick: () => void }) {
   return (
     <Button
@@ -759,8 +882,9 @@ function ShowLatest(props: { onClick: () => void }) {
   );
 }
 
-function countText(count: number, lost: boolean): string {
-  const lines = `${count.toLocaleString("en")} ${count === 1 ? "line" : "lines"}`;
+function countText(count: number, lost: boolean, errors: boolean): string {
+  const kind = errors ? "error " : "";
+  const lines = `${count.toLocaleString("en")} ${kind}${count === 1 ? "line" : "lines"}`;
   if (lost && count > 0) return `${lines}, loaded before the connection dropped`;
   return count > 1 ? `${lines}, oldest first` : lines;
 }

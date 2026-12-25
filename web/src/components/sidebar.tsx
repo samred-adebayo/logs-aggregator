@@ -34,6 +34,8 @@ interface SidebarProps {
   /** The hub gave no answer, and is asked again. */
   waiting: boolean;
   onRetry: () => void;
+  /** A container's new errors, or null when they are not known. */
+  markOf: (c: Container) => number | null;
   chosen: Container | null;
   /** The chosen time range, which the entries' links keep. */
   range: Range;
@@ -57,10 +59,17 @@ export function Sidebar(props: SidebarProps) {
   const [search, setSearch] = createSignal("");
   const groups = createMemo(() => {
     const wanted = search().trim().toLowerCase();
-    return byHost(
-      (props.containers ?? []).filter((c) => c.container.toLowerCase().includes(wanted)),
+    return new Map(
+      byHost(
+        (props.containers ?? []).filter((c) =>
+          c.container.toLowerCase().includes(wanted),
+        ),
+      ),
     );
   });
+  // The list goes over the names, which stay the same from one answer to the next, so
+  // the links stay too, and one with the focus keeps it.
+  const hosts = createMemo(() => [...groups().keys()]);
 
   /** The hub has no lines at all. */
   const isEmpty = () => props.containers?.length === 0;
@@ -227,7 +236,7 @@ export function Sidebar(props: SidebarProps) {
         <Show when={isEmpty() && !props.phone}>
           <p class="px-2.5 text-muted-foreground">No containers yet</p>
         </Show>
-        <Show when={props.containers?.length && groups().length === 0}>
+        <Show when={props.containers?.length && hosts().length === 0}>
           <p
             class={cn(
               "text-muted-foreground",
@@ -237,51 +246,55 @@ export function Sidebar(props: SidebarProps) {
             No container has that name.
           </p>
         </Show>
-        <For each={groups()}>
-          {([host, containers]) => (
-            <div
-              role="group"
-              aria-label={host || "No host name"}
-              class={cn("flex flex-none flex-col", !props.phone && "gap-0.5")}
-            >
+        <For each={hosts()}>
+          {(host) => {
+            const containers = () => groups().get(host) ?? [];
+            return (
               <div
-                class={cn(
-                  "flex justify-between gap-2 text-muted-foreground",
-                  props.phone ? "px-1 pb-2" : "px-2.5 pb-1.5",
-                )}
+                role="group"
+                aria-label={host || "No host name"}
+                class={cn("flex flex-none flex-col", !props.phone && "gap-0.5")}
               >
-                <span class="truncate" title={host}>
-                  {host || "No host name"}
-                </span>
-                <Show when={!props.phone}>
-                  <span class="flex-none">
-                    {containers.length === 1
-                      ? "1 container"
-                      : `${containers.length} containers`}
-                  </span>
-                </Show>
-              </div>
-              <div
-                class={
-                  props.phone
-                    ? cn(card, "divide-y divide-rule overflow-hidden")
-                    : "contents"
-                }
-              >
-                <For each={containers}>
-                  {(c) => (
-                    <ContainerLink
-                      container={c}
-                      range={carried(props.range)}
-                      current={sameContainer(props.chosen, c)}
-                      onChoose={() => props.onChoose(c)}
-                      phone={props.phone}
-                    />
+                <div
+                  class={cn(
+                    "flex justify-between gap-2 text-muted-foreground",
+                    props.phone ? "px-1 pb-2" : "px-2.5 pb-1.5",
                   )}
-                </For>
+                >
+                  <span class="truncate" title={host}>
+                    {host || "No host name"}
+                  </span>
+                  <Show when={!props.phone}>
+                    <span class="flex-none">
+                      {containers().length === 1
+                        ? "1 container"
+                        : `${containers().length} containers`}
+                    </span>
+                  </Show>
+                </div>
+                <div
+                  class={
+                    props.phone
+                      ? cn(card, "divide-y divide-rule overflow-hidden")
+                      : "contents"
+                  }
+                >
+                  <For each={containers()}>
+                    {(c) => (
+                      <ContainerLink
+                        container={c}
+                        mark={props.markOf(c)}
+                        range={carried(props.range)}
+                        current={sameContainer(props.chosen, c)}
+                        onChoose={() => props.onChoose(c)}
+                        phone={props.phone}
+                      />
+                    )}
+                  </For>
+                </div>
               </div>
-            </div>
-          )}
+            );
+          }}
         </For>
       </nav>
 
@@ -303,9 +316,35 @@ export function Sidebar(props: SidebarProps) {
 
 const card = "rounded-[14px] border border-border bg-background";
 
+/**
+ * The new errors of a container, or "?" when they are not known. A screen reader hears it
+ * in words, after the container's name.
+ */
+function Mark(props: { count: number | null }) {
+  const words = () => {
+    if (props.count === null) return "errors not known yet";
+    return props.count === 1 ? "1 new error" : `${props.count} new errors`;
+  };
+  return (
+    <Show when={props.count !== 0}>
+      <span
+        aria-hidden="true"
+        class={cn(
+          "flex-none rounded-full px-1.5 text-[12px] leading-5 font-medium",
+          props.count === null ? "bg-tag" : "bg-destructive text-white",
+        )}
+      >
+        {props.count === null ? "?" : props.count > 999 ? "999+" : props.count}
+      </span>{" "}
+      <span class="sr-only">{words()}</span>
+    </Show>
+  );
+}
+
 /** A real link, so it can also be copied or opened in a new tab. */
 function ContainerLink(props: {
   container: Container;
+  mark: number | null;
   range: Range;
   current: boolean;
   onChoose: () => void;
@@ -334,6 +373,7 @@ function ContainerLink(props: {
       )}
     >
       <span class="min-w-0 flex-1 truncate">{props.container.container}</span>
+      <Mark count={props.mark} />
       <Show when={props.phone}>
         <ChevronRightIcon
           aria-hidden="true"

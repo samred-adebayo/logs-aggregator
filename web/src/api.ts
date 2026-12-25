@@ -18,6 +18,8 @@ export interface Line {
   host: string;
   container: string;
   stream: "stdout" | "stderr";
+  /** Whether the line reports an error, as the hub judges its text. */
+  error: boolean;
   text: string;
   /** The exact bytes, only when the text is not valid UTF-8. */
   text_base64?: string;
@@ -230,6 +232,22 @@ export async function getContainers(signal?: AbortSignal): Promise<Container[]> 
   return body.containers;
 }
 
+/** A container with its error lines since a time. `null` is "not known yet". */
+export type ErrorCount = Container & { errors: number | null };
+
+/** Counts every container's error lines since `since`, in milliseconds. */
+export async function getErrorCounts(
+  since: number,
+  signal?: AbortSignal,
+): Promise<ErrorCount[]> {
+  const body = await get<{ containers: ErrorCount[] }>(
+    "/api/containers",
+    { errors_since: new Date(since).toISOString() },
+    signal,
+  );
+  return body.containers;
+}
+
 /**
  * Reads a container's newest lines in a range, or the page before them when `cursor`
  * is the `next` of the page after. With no host the hub answers for every host: its API
@@ -265,6 +283,7 @@ const boundsQuery = (range: Range): Record<string, string> => ({
   ...(range.end === undefined || range.end > LAST_MINUTE
     ? {}
     : { end: new Date(range.end).toISOString() }),
+  ...(range.onlyErrors ? { errors: "only" } : {}),
 });
 
 /** A search reads for a while at the hub, so its pages are smaller. */

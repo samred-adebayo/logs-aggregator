@@ -12,9 +12,10 @@ import { NoLogs } from "./components/no-logs";
 import { SearchView } from "./components/search-view";
 import { Sidebar } from "./components/sidebar";
 import { type Connection, createConnection } from "./connection";
+import { createMarks } from "./marks";
 import { createMinWidth } from "./media";
 import { createSearch } from "./search";
-import { LATEST } from "./time";
+import { LATEST, withErrors } from "./time";
 
 /**
  * The logs, and the login in front of them when the hub wants one. Without a login the
@@ -189,8 +190,10 @@ function Logs(props: {
   const goLive = (on: boolean) =>
     batch(() => {
       // Neither a range that has an end nor the lines around one get new lines.
-      const { choice, end } = range();
-      if (on && (end !== undefined || choice === "around")) address.chooseRange(LATEST);
+      const { choice, end, onlyErrors } = range();
+      if (on && (end !== undefined || choice === "around")) {
+        address.chooseRange(withErrors(LATEST, onlyErrors));
+      }
       setLive(on);
     });
   createEffect(
@@ -237,6 +240,30 @@ function Logs(props: {
   };
   void load();
 
+  /**
+   * Takes over the containers that came with the error counts, when they are others. It
+   * keeps the objects that are there, so their links stay, and an empty answer does not
+   * empty the list.
+   */
+  const update = (named: Container[]) => {
+    const list = containers();
+    if (!list || named.length === 0) return;
+    const keyOf = (c: Container) => JSON.stringify([c.host, c.container]);
+    const known = new Map(list.map((c) => [keyOf(c), c]));
+    const next = named.map((c) => known.get(keyOf(c)) ?? c);
+    if (next.length !== list.length || next.some((c, i) => c !== list[i])) {
+      setContainers(next);
+    }
+  };
+  const marks = createMarks({
+    containers,
+    away: () => props.hidden || connection.locked() || connection.lost(),
+    chosen,
+    range,
+    live,
+    onContainers: update,
+  });
+
   createEffect(() => {
     if (connection.locked()) return; // The login has a title of its own.
     const name = address.search() ? "Search" : chosen()?.container;
@@ -259,6 +286,7 @@ function Logs(props: {
         error={error()}
         waiting={connection.lost()}
         onRetry={load}
+        markOf={marks.of}
         chosen={chosen()}
         range={range()}
         onChoose={address.chooseContainer}

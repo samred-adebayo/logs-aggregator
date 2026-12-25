@@ -32,9 +32,10 @@ interface Waiting {
 }
 
 /**
- * Watches over the page's requests. The page notices that the hub is gone when a request
- * gets no answer; while it follows, its stream is such a request (`live.ts`). Every one
- * of them waits here, and all are made again together.
+ * Watches over the page's requests. A request made through `run` that gets no answer
+ * tells the page that the hub is gone; while it follows, its stream is such a request
+ * (`live.ts`). Every one of them waits here, and all are made again together. The request
+ * for the error counts is not one of them: the next one makes up for it (`marks.ts`).
  */
 export function createConnection(): Connection {
   const [lost, setLost] = createSignal(false);

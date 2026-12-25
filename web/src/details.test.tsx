@@ -178,7 +178,7 @@ describe("keyboard", () => {
     // A checkbox has no use for them, and a shortcut of the browser is not ours.
     fireEvent.keyDown(document.body, { key: "ArrowDown", metaKey: true });
     expect(chosen()).toBe('{"x":{"y":1}}');
-    press("ArrowDown", screen.getByRole("checkbox"));
+    press("ArrowDown", screen.getByRole("checkbox", { name: "Wrap lines" }));
     expect(chosen()).toBe("c");
   });
 

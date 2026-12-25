@@ -64,9 +64,11 @@ export function LineList(props: {
   /** Today's local day. */
   today: string;
   wrap: boolean;
-  /** Shorter times, a label on stderr lines only, and no header. */
+  /** Shorter times, no stream column but a tag on stderr lines, and no header. */
   phone: boolean;
   hasOlder?: boolean;
+  /** Said beside “Load older lines”. */
+  olderNote?: string | undefined;
   loading?: boolean;
   error?: string | undefined;
   onLoadOlder?: () => void;
@@ -390,6 +392,11 @@ export function LineList(props: {
           <tbody>
             <tr>
               <td colspan={columns()} class="px-3 pt-3 pb-1 text-center">
+                <Show when={props.olderNote}>
+                  <p role="status" class="mb-2 text-muted-foreground">
+                    {props.olderNote}
+                  </p>
+                </Show>
                 <Button
                   ref={older}
                   variant="outline"
@@ -520,6 +527,8 @@ function LineRow(props: {
         "cursor-pointer *:align-top",
         props.phone ? "h-7 *:py-1 *:first:pl-3 *:last:pr-3" : "*:px-3 *:py-0.5",
         props.chosen ? "*:bg-chosen" : props.marked ? "*:bg-brand/12" : "hover:*:bg-page",
+        // A red bar at the row's left edge.
+        props.line.error && "*:first:shadow-[inset_3px_0_0_var(--destructive)]",
       )}
     >
       <td class="text-muted-foreground">
@@ -570,6 +579,12 @@ function LineRow(props: {
               <Show when={named().host && props.line.host}> · {props.line.host}</Show>
             </span>
           )}
+        </Show>
+        {/* Not selected with the text, so copying a line gives the line alone. */}
+        <Show when={props.line.error}>
+          <span class="mr-1.5 rounded-[4px] bg-destructive-subtle px-1 text-wrong select-none">
+            error
+          </span>
         </Show>
         <Show when={props.phone && props.line.stream === "stderr"}>
           <span class="mr-1.5 rounded-[4px] bg-tag px-1">stderr</span>

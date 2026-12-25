@@ -41,8 +41,54 @@ export class FakeStream {
   }
 }
 
-/** A hub whose every answer the test gives by hand. */
+/** One request for the error counts. */
+export interface Counting {
+  url: URL;
+  /** The start time it asked with, in milliseconds. */
+  since: number;
+  /** Without a reply it gets the counts as they were when it was made. */
+  reply: (r?: Reply) => void;
+}
+
+/**
+ * A hub whose every answer the test gives by hand. Only the error counts, which the
+ * page asks for by itself, are answered at once.
+ */
 class FakeHub {
+  /** The requests for error counts. They are not in `asked` or `refused`. */
+  counting: Counting[] = [];
+  /** What a container's count since a time is. `null` is "not known yet". */
+  errors: (c: Container, since: number) => number | null = () => 0;
+  /** The containers the counts name. Undefined: those of the last plain answer. */
+  listed: Container[] | undefined;
+  private known: Container[] = [];
+  /** Keeps the answers to the counts back, until the test calls `reply`. */
+  hold = false;
+
+  private countErrors(url: URL, signal: AbortSignal): Promise<Response> {
+    const since = Date.parse(url.searchParams.get("errors_since")!);
+    let answer!: (r: Response) => void;
+    let fail!: (e: unknown) => void;
+    const response = new Promise<Response>((resolve, reject) => {
+      answer = resolve;
+      fail = reject;
+    });
+    const containers = (this.listed ?? this.known).map((c) => ({
+      ...c,
+      errors: this.errors(c, since),
+    }));
+    const reply = ({ status = 200, body, headers }: Reply = { body: { containers } }) =>
+      answer(new Response(JSON.stringify(body), { status, headers }));
+    this.counting.push({ url, since, reply });
+    if (!this.up) fail(new TypeError("Failed to fetch"));
+    else if (this.password && !this.loggedIn) {
+      reply({ status: 401, body: { error: "log in first" } });
+    } else if (this.silent) {
+      signal.addEventListener("abort", () => fail(signal.reason as Error));
+    } else if (!this.hold) reply();
+    return response;
+  }
+
   refused: URL[] = [];
   asked: {
     url: URL;
@@ -85,6 +131,9 @@ class FakeHub {
         }),
       );
     }
+    if (url.pathname === "/api/containers" && url.searchParams.has("errors_since")) {
+      return this.countErrors(url, init!.signal!);
+    }
     if (!this.up) {
       this.refused.push(url);
       if (this.proxy !== undefined) {
@@ -108,8 +157,11 @@ class FakeHub {
         url,
         init: init!,
         signal: init!.signal!,
-        reply: ({ status = 200, body, headers }) =>
-          resolve(new Response(JSON.stringify(body), { status, headers })),
+        reply: ({ status = 200, body, headers }) => {
+          const { containers } = (body ?? {}) as { containers?: Container[] };
+          if (url.pathname === "/api/containers" && containers) this.known = containers;
+          resolve(new Response(JSON.stringify(body), { status, headers }));
+        },
       });
     });
   };
@@ -168,6 +220,7 @@ export function line(text: string, more: Partial<Line> = {}): Line {
     container: "shop-api",
     stream: "stdout",
     text,
+    error: false,
     container_id: "9051ada16ab9",
     image: "ghcr.io/example/shop-api:1.8.2",
     compose_project: "shop",
@@ -206,6 +259,7 @@ export const texts = () =>
 export const older = () => screen.queryByRole("button", { name: "Load older lines" });
 
 beforeEach(() => {
+  localStorage.clear();
   hub = new FakeHub();
   vi.stubGlobal("fetch", hub.fetch);
   // jsdom has no layout, so a test that needs sizes sets them by hand.
@@ -254,6 +308,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   vi.useRealTimers();
+  localStorage.clear();
 });
 
 /** The requests for lines that have all these parameters. Null stands for "not sent". */
