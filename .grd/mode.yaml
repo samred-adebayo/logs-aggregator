@@ -3,3 +3,12 @@
 mode: ship       # small | ship | learn
 core: []             # learn mode: paths that are always mine, e.g. - internal/ingest/**
 parallel: 5          # how many approved issues the cycle builds at once (1 = one at a time)
+# What the cycle may do without me. Without the line: nothing, I add plan-approved and I merge.
+#   auto: approve          a plan that passes every rule is approved and built (ADR 0009)
+#   auto: merge            its own pull request is merged when the Verifier passed that commit,
+#                          CI is green on it and every rule holds (ADR 0010). No CI, no merge.
+#                          Issues are then built one at a time, whatever parallel says
+#   auto: approve, merge   both
+# It counts once this file is committed. The no-auto label keeps one issue's plan and its
+# merge mine.
+auto: approve, merge
