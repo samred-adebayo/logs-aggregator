@@ -55,6 +55,12 @@ const TOTAL_LIMIT = 300_000;
  */
 export class NoAnswerError extends Error {}
 
+/**
+ * Nothing at all was heard in time. The hub may be gone, or the request may still wait
+ * for one of the browser's few connections.
+ */
+export class SilentError extends NoAnswerError {}
+
 /** The hub wants a login first, or the one this browser had has ended. */
 export class LoggedOutError extends Error {}
 
@@ -102,7 +108,10 @@ async function ask<T>(
     return await read(watched(response, wait));
   } catch (cause) {
     if (signal?.aborted) throw signal.reason;
-    if (late) throw new NoAnswerError("The hub took too long to answer.", { cause });
+    if (late) {
+      const Kind = answered ? NoAnswerError : SilentError;
+      throw new Kind("The hub took too long to answer.", { cause });
+    }
     if (!answered) throw new NoAnswerError("The hub could not be reached.", { cause });
     throw cause;
   } finally {

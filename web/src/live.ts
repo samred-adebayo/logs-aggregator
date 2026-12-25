@@ -69,7 +69,12 @@ export async function follow(options: {
       if (signal.aborted) return;
       options.onConnected(true);
       const since = Date.now();
-      await stream.cut;
+      const release = connection.streaming();
+      try {
+        await stream.cut;
+      } finally {
+        release();
+      }
       if (signal.aborted) return;
       options.onConnected(false);
       short = Date.now() - since < SHORT;

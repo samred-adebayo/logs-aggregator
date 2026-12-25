@@ -5,6 +5,7 @@ import type { Line } from "./api";
 import { addLines, KEEP } from "./live";
 import {
   eventBytes,
+  type FakeStream,
   hub,
   layOut,
   line,
@@ -56,10 +57,15 @@ async function page(next: string | null = null, address = SHOP) {
   const [a, b] = [line("a"), line("b")];
   await hub.lines(0, [b, a], next);
   await screen.findByText("b");
+  return [a, b] as const;
 }
 /** The same, and follows. */
 async function live(next: string | null = null) {
   await page(next);
+  return follows();
+}
+/** Switches “Live” on, and lets the hub answer. */
+async function follows() {
   press();
   const stream = await hub.stream();
   stream.ready();
@@ -610,6 +616,253 @@ describe("a tab out of sight", () => {
     await pass(35_000);
     expect(stream.closed).toBe(false);
   });
+});
+
+const focused = () => document.activeElement;
+const timeOf = (text: string) => row(text).querySelector("button")!;
+const many = () => Array.from({ length: KEEP }, (_, i) => line(`n${i}`));
+const earlier = { time: "2026-12-18T13:00:00.000000000Z" };
+
+describe("the focus after a reload", () => {
+  /** Says that the lines can't be added to, and answers the load that follows. */
+  async function reload(stream: FakeStream, reason: string, ...newestFirst: Line[]) {
+    const n = hub.count("/api/lines");
+    stream.say("reset", { position: "new.3", reason });
+    await hub.lines(n, newestFirst, null, "new.4");
+  }
+
+  describe.each(["restart", "missed"])("for “%s”", (reason) => {
+    describe.each([1440, 390])("at %i px", (width) => {
+      beforeEach(() => setWidth(width));
+
+      test("stays on its line when that comes again", async () => {
+        const [a] = await page();
+        const stream = await follows();
+        const before = timeOf("a");
+        before.focus();
+        await reload(stream, reason, line("z"), a);
+        await screen.findByText("z");
+        expect(focused()).not.toBe(before);
+        expect(focused()).toBe(timeOf("a"));
+      });
+
+      test("goes to the list when its line is gone", async () => {
+        const stream = await live();
+        timeOf("a").focus();
+        await reload(stream, reason, line("z"), line("y"));
+        await screen.findByText("z");
+        expect(focused()).toBe(list());
+      });
+
+      test("goes to the list from “Load older lines” while that loads", async () => {
+        const stream = await live("1.1");
+        const button = older()!;
+        button.focus();
+        fireEvent.click(button);
+        await hub.request("/api/lines", 1);
+        stream.say("reset", { position: "new.3", reason });
+        await hub.request("/api/lines", 2);
+        expect(focused()).toBe(button);
+        await hub.lines(2, [line("z")], "1.1", "new.4");
+        await screen.findByText("z");
+        expect(focused()).toBe(list());
+      });
+
+      test("stays where it is outside the lines", async () => {
+        const stream = await live();
+        theSwitch().focus();
+        const before = focused();
+        await reload(stream, reason, line("z"));
+        await screen.findByText("z");
+        expect(focused()).toBe(before);
+      });
+    });
+  });
+
+  /**
+   * Heights for every list, also one not made yet: `layOut` takes a single element.
+   * Each line is 100 high, in a view of 150.
+   */
+  function layOutEveryList() {
+    const tops = new WeakMap<Element, number>();
+    const linesIn = (list: Element) => [...list.querySelectorAll("tr[data-line]")];
+    const total = (list: Element) => linesIn(list).length * 100;
+    const proto = Element.prototype;
+    vi.spyOn(proto, "clientHeight", "get").mockReturnValue(150);
+    vi.spyOn(proto, "scrollHeight", "get").mockImplementation(function (this: Element) {
+      return total(this);
+    });
+    vi.spyOn(proto, "scrollTop", "get").mockImplementation(function (this: Element) {
+      return tops.get(this) ?? 0;
+    });
+    vi.spyOn(proto, "scrollTop", "set").mockImplementation(function (
+      this: Element,
+      to: number,
+    ) {
+      tops.set(this, Math.max(0, Math.min(to, total(this) - 150)));
+    });
+    vi.spyOn(proto, "getBoundingClientRect").mockImplementation(function (this: Element) {
+      const row = this.closest("tr[data-line]");
+      if (!row) return new DOMRect();
+      const list = row.closest("section")!;
+      const y = linesIn(list).indexOf(row) * 100 - list.scrollTop;
+      // A line's time is 20 high, at the top of its row.
+      return new DOMRect(0, y, 0, this === row ? 100 : 20);
+    });
+  }
+
+  test("stays on its line when that is in view only at the bottom", async () => {
+    const [a] = await page();
+    const stream = await follows();
+    timeOf("a").focus();
+    layOutEveryList();
+    // `a` is the newest of four: below the view until the new list is at its bottom.
+    await reload(stream, "restart", a, line("z"), line("y"), line("x"));
+    await screen.findByText("z");
+    expect(focused()).toBe(timeOf("a"));
+  });
+
+  test("is on the switch when no lines come", async () => {
+    const stream = await live();
+    timeOf("a").focus();
+    await reload(stream, "restart");
+    await screen.findByText(/has no lines from this container/);
+    expect(focused()).toBe(theSwitch());
+  });
+
+  test("is on the switch when an error comes", async () => {
+    const stream = await live();
+    timeOf("a").focus();
+    stream.say("reset", { position: "new.3", reason: "restart" });
+    (await hub.request("/api/lines", 1)).reply({
+      status: 500,
+      body: { error: "internal error" },
+    });
+    await screen.findByText("internal error");
+    expect(focused()).toBe(theSwitch());
+  });
+});
+
+test("the first live line takes the focus from “Show the latest lines”", async () => {
+  open(`${SHOP}&range=15m`);
+  await hub.lines(0, []);
+  const button = await screen.findByRole("button", { name: "Show the latest lines" });
+  const stream = await follows();
+  button.focus();
+  stream.lines("run.2", line("first"));
+  await drawn();
+  expect(texts()).toEqual(["first"]);
+  expect(focused()).toBe(list());
+});
+
+test("a late scroll of the old list is ignored", async () => {
+  const stream = await live();
+  const old = list();
+  stream.say("reset", { position: "new.3", reason: "restart" });
+  await hub.lines(1, [line("z"), line("y")], null, "new.4");
+  await screen.findByText("z");
+  expect(old.isConnected).toBe(false);
+  const heard = vi.fn((event: Event) => event.preventDefault());
+  window.addEventListener("error", heard);
+  fireEvent.scroll(old);
+  window.removeEventListener("error", heard);
+  expect(heard).not.toHaveBeenCalled();
+});
+
+describe("no free connection", () => {
+  /** Lets this many seconds pass with a stream that beats, and no banner. */
+  async function waits(stream: FakeStream, seconds: number) {
+    for (let i = 1; i <= seconds; i++) {
+      await pass(1000);
+      if (i % 15 === 0) stream.say("beat", { position: "run.1" });
+      expect(banner()).toBeNull();
+    }
+  }
+
+  test("shows no banner while the stream is connected", async () => {
+    const stream = await live("1.1");
+    hub.silent = true;
+    fireEvent.click(older()!);
+    await waits(stream, 60);
+    expect(says()).toBe("Live");
+    hub.silent = false;
+    expect(hub.count("/api/lines")).toBe(1);
+    await pass(17_000);
+    expect(hub.count("/api/lines")).toBe(2);
+    await hub.lines(1, [line("old", earlier)]);
+    await screen.findByText("old");
+    expect(texts()).toEqual(["old", "a", "b"]);
+    expect(banner()).toBeNull();
+  });
+
+  test("shows the banner once the stream is cut", async () => {
+    const stream = await live("1.1");
+    hub.silent = true;
+    fireEvent.click(older()!);
+    await waits(stream, 20);
+    stream.fail();
+    await vi.waitFor(() => expect(banner()).toBeTruthy());
+  });
+
+  test("shows the banner for silence after the stream was closed", async () => {
+    const stream = await live("1.1");
+    press();
+    expect(stream.closed).toBe(true);
+    await pass(100);
+    hub.silent = true;
+    fireEvent.click(older()!);
+    await pass(15_000);
+    expect(banner()).toBeTruthy();
+  });
+
+  test("shows the banner at once when a request is refused", async () => {
+    await live("1.1");
+    hub.up = false;
+    fireEvent.click(older()!);
+    await pass(0);
+    expect(banner()).toBeTruthy();
+  });
+});
+
+test("going on cancels the older lines on their way", async () => {
+  const stream = await live("1.1");
+  fireEvent.click(older()!);
+  await hub.request("/api/lines", 1);
+  fireEvent.click(row("a"));
+  stream.lines("run.2", ...many());
+  await drawn();
+  fireEvent.click(newLines()!);
+  expect(texts()).toHaveLength(KEEP);
+  await hub.lines(1, [line("x", earlier)]);
+  await pass(10);
+  expect(texts()).toHaveLength(KEEP);
+  expect(texts()).not.toContain("x");
+});
+
+test("nothing is dropped while older lines load", async () => {
+  const stream = await live("1.1");
+  fireEvent.click(older()!);
+  await hub.request("/api/lines", 1);
+  stream.lines("run.2", ...many());
+  await drawn();
+  expect(texts()).toHaveLength(KEEP + 2);
+  expect(texts().slice(0, 2)).toEqual(["a", "b"]);
+  await hub.lines(1, [line("x", earlier)]);
+  await screen.findByText("x");
+  expect(texts().slice(0, 4)).toEqual(["x", "a", "b", "n0"]);
+  stream.lines("run.3", line("last"));
+  await drawn();
+  expect(texts()).toHaveLength(KEEP);
+  expect(texts().at(-1)).toBe("last");
+});
+
+test("the focus goes to the list when its line is dropped", async () => {
+  const stream = await live();
+  timeOf("a").focus();
+  stream.lines("run.2", ...many());
+  await drawn();
+  expect(texts()).not.toContain("a");
+  expect(focused()).toBe(list());
 });
 
 test("lines with the same time are in the order they were stored", () => {

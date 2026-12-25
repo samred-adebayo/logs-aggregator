@@ -31,14 +31,17 @@ export interface LineListHandle {
   /** Runs the change that chooses a line, and brings that line into view. */
   show: (line: Line, change: () => void) => void;
   /**
-   * Gives a line the keyboard focus. When its time, which shows the focus, is out of
+   * Gives a line the keyboard focus, or without a line the list itself. The open line
+   * gets it wherever it is. For any other whose time, which shows the focus, is out of
    * view, a line whose time is in view gets it instead, so the list does not move.
    */
-  focus: (line: Line) => void;
-  /** The element that `focus` gives the focus to, for who moves it themselves. */
+  focus: (line?: Line) => void;
+  /** The element that `focus` gives a line's focus to, for who moves it themselves. */
   focusable: (line: Line) => HTMLElement;
   /** Whether the keyboard focus is in the list. */
   hasFocus: () => boolean;
+  /** The line whose row has the keyboard focus. */
+  focusedLine: () => Line | undefined;
 }
 
 /** The button below the lines, which brings more of them. */
@@ -171,7 +174,8 @@ export function LineList(props: {
   };
 
   const focusable = (line: Line) => {
-    const seen = (!timeInView(rows.get(line)!) && lineToFocus()) || line;
+    const out = line !== props.chosen && !timeInView(rows.get(line)!);
+    const seen = (out && lineToFocus()) || line;
     setTabStop(seen);
     return rows.get(seen)!.querySelector("button")!;
   };
@@ -212,6 +216,8 @@ export function LineList(props: {
   };
 
   const noteScroll = () => {
+    // A list that was replaced can still report a scroll. Its lines have no rows here.
+    if (!scroller.isConnected) return;
     const top = scroller.scrollTop;
     // Only a move up means the reader left the bottom: when the list grows, a scroll
     // that is reported late also finds itself above it, without having moved up.
@@ -237,7 +243,7 @@ export function LineList(props: {
     if (stop && !rows.get(stop)?.isConnected) setTabStop(lineToFocus());
   };
 
-  /** After a load: its button was disabled, or is gone, so it lost the focus. */
+  /** After a load: its button may be disabled, or gone, and have lost the focus. */
   const giveFocusBack = (button: () => HTMLElement | undefined) => {
     // Unless the owner has moved on.
     if (document.activeElement === document.body) {
@@ -293,9 +299,13 @@ export function LineList(props: {
         lastTop = scroller.scrollTop;
         notePlace(line);
       },
-      focus: (line) => focusable(line).focus({ preventScroll: true }),
+      focus: (line) => (line ? focusable(line) : scroller).focus({ preventScroll: true }),
       focusable,
       hasFocus: () => scroller.contains(document.activeElement),
+      focusedLine() {
+        const row = document.activeElement?.closest("[data-line]");
+        return row ? lineOf.get(row) : undefined;
+      },
     });
   });
 
@@ -401,6 +411,7 @@ export function LineList(props: {
                   ref={older}
                   variant="outline"
                   loading={props.loading}
+                  keepFocus
                   loadingText="Loading older lines"
                   class={props.phone ? "h-11 px-4" : undefined}
                   onClick={() => props.onLoadOlder?.()}

@@ -1,7 +1,7 @@
 import { fireEvent, screen, waitFor, within } from "@solidjs/testing-library";
-import { beforeEach, describe, expect, test, vi } from "vite-plus/test";
+import { beforeEach, describe, expect, onTestFinished, test, vi } from "vite-plus/test";
 
-import { hub, line, older, open, row, rows, setWidth } from "./test-page";
+import { hub, layOut, line, older, open, row, rows, setWidth } from "./test-page";
 
 const SHOP = "/?host=vps-1&container=shop-api";
 const sheet = () => screen.queryByRole("dialog", { name: "Line details" });
@@ -236,6 +236,48 @@ describe("a change of width", () => {
     await waitFor(() =>
       expect(document.activeElement).toBe(row("a").querySelector("button")),
     );
+  });
+
+  test("the focus goes to the open line, not one whose sheet was closed", async () => {
+    await fromLink();
+    await openSheet("a");
+    fireEvent.click(within(sheet()!).getByRole("button", { name: "Close line details" }));
+    await closed();
+    await waitFor(() => expect(history.state).toBeNull());
+    await openSheet("b");
+    await waitFor(() => expect(sheet()!.contains(document.activeElement)).toBe(true));
+    setWidth(1440);
+    await waitFor(() =>
+      expect(document.activeElement).toBe(row("b").querySelector("button")),
+    );
+  });
+
+  test("the focus goes to the open line also when its time is behind the header", async () => {
+    await fromLink(line("d"), line("c"), line("b"), line("a"));
+    const lines = screen.getByRole("region", { name: "Lines" });
+    layOut(
+      lines,
+      () => 150,
+      (r) => (r.hasAttribute("data-line") ? 100 : 0),
+    );
+    // The wide layout has a header over the lines, and jsdom has no heights.
+    Object.defineProperty(HTMLTableSectionElement.prototype, "offsetHeight", {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.tagName === "THEAD" ? 30 : 0;
+      },
+    });
+    onTestFinished(() => {
+      delete (HTMLTableSectionElement.prototype as { offsetHeight?: number })
+        .offsetHeight;
+    });
+    lines.scrollTop = 100;
+    fireEvent.scroll(lines);
+    await openSheet("b");
+    await waitFor(() => expect(sheet()!.contains(document.activeElement)).toBe(true));
+    setWidth(1440);
+    await waitFor(() => expect(lines.contains(document.activeElement)).toBe(true));
+    expect(document.activeElement).toBe(row("b").querySelector("button"));
   });
 
   test("keeps a range chosen while the sheet's entry goes away", async () => {

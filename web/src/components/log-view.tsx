@@ -177,6 +177,25 @@ export function LogView(props: {
     setNewerError(undefined);
   };
 
+  /**
+   * Runs a change that may take away what has the keyboard focus: new lines, or none, in
+   * place of those shown. The focus then goes to the same line in the new list, or else
+   * to the list, or without a list to the live switch.
+   */
+  const keepingFocus = (change: () => void) => {
+    const held = document.activeElement;
+    const line = list?.focusedLine();
+    change();
+    if (held?.isConnected || document.activeElement !== document.body) return;
+    if (!list) {
+      switchButton?.focus({ preventScroll: true });
+      return;
+    }
+    // A new list still stands at its top.
+    list.toNewest(() => {});
+    list.focus(line && lines()!.find((other) => other.cursor === line.cursor));
+  };
+
   /** Reads the newest page first, and after that the page before the oldest line. */
   const load = async () => {
     if (loading()) return;
@@ -243,17 +262,19 @@ export function LogView(props: {
           setNext(page.next);
           setLoading(false);
         });
-      if (first || !list) show();
+      if (first || !list) keepingFocus(show);
       else list.addAbove(show);
       if (first) startStream();
     } catch (e) {
       if (signal.aborted) return;
       again = undefined;
-      batch(() => {
-        if (first) dropLines();
-        setError((e as Error).message);
-        setLoading(false);
-      });
+      keepingFocus(() =>
+        batch(() => {
+          if (first) dropLines();
+          setError((e as Error).message);
+          setLoading(false);
+        }),
+      );
     }
   };
 
@@ -324,7 +345,8 @@ export function LogView(props: {
         setImage((shown) => all.at(-1)!.image || shown);
       });
     if (list) list[goTo](change);
-    else change();
+    // Without a list there is a message with a button, which the first line replaces.
+    else keepingFocus(change);
     position = heard;
   };
 
@@ -852,6 +874,7 @@ function NoErrorLines(props: {
             <Button
               variant="outline"
               loading={props.loading}
+              keepFocus
               loadingText="Loading older lines"
               onClick={() => props.onOlder()}
               class={cn(pill, "h-8.5 px-3.25 max-md:h-11")}

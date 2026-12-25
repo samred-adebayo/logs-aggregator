@@ -1,8 +1,10 @@
 /**
  * Button — ark.button + cva variants + optional loading state.
  *
- * Loading: `loading` disables the button and shows a spinner. Optionally
- * `loadingText` replaces the children while loading; `spinnerPlacement`
+ * Loading: `loading` shows a spinner and disables the button. With `keepFocus` the
+ * button stays enabled instead, so the browser leaves the focus on it, and is only
+ * marked `aria-disabled`: its `onClick` must then ignore presses while it loads.
+ * Optionally `loadingText` replaces the children while loading; `spinnerPlacement`
  * ("start" by default) controls which side the spinner sits on. Pass a
  * custom `spinner` to override the default <Spinner />.
  *
@@ -38,6 +40,7 @@ export const buttonVariants = cva(
     "focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/30",
     "active:not-aria-[haspopup]:translate-y-px",
     "disabled:pointer-events-none disabled:opacity-50",
+    "aria-disabled:pointer-events-none aria-disabled:opacity-50",
     "aria-invalid:border-destructive aria-invalid:ring-3 aria-invalid:ring-destructive/20",
     "[&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
   ],
@@ -73,8 +76,13 @@ export const buttonVariants = cva(
 );
 
 interface LoadingProps {
-  /** If true, disable the button and show a spinner. */
+  /** If true, show a spinner, and disable the button unless `keepFocus` is set. */
   loading?: boolean;
+  /**
+   * While loading, mark the button `aria-disabled` instead of disabling it, so that it
+   * keeps the focus. The caller must ignore presses meanwhile.
+   */
+  keepFocus?: boolean;
   /** Optional text to show in place of children while loading. */
   loadingText?: JSX.Element;
   /** Override the default spinner. */
@@ -119,6 +127,7 @@ export function Button(rawProps: ButtonProps) {
     "spinner",
     "spinnerPlacement",
     "disabled",
+    "keepFocus",
     "children",
   ]);
 
@@ -132,7 +141,8 @@ export function Button(rawProps: ButtonProps) {
         buttonVariants({ variant: local.variant, size: local.size }),
         local.class,
       )}
-      disabled={local.loading || local.disabled}
+      disabled={(local.loading && !local.keepFocus) || local.disabled}
+      aria-disabled={(local.loading && local.keepFocus) || undefined}
       {...others}
     >
       <Show when={local.loading} fallback={local.children}>
