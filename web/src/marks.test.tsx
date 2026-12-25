@@ -489,6 +489,32 @@ describe("the check for errors", () => {
     expect(hub.counting).toHaveLength(n);
   });
 
+  test("goes on while a request only waits for a connection", async () => {
+    startedLately();
+    await start(SHOP);
+    await hub.lines(0, [line("a")], "1.1");
+    await screen.findByText("a");
+    fireEvent.click(screen.getByRole("switch"));
+    const stream = await hub.stream();
+    stream.ready();
+    await vi.waitFor(() => expect(screen.getByRole("switch").textContent).toBe("Live"));
+    await settle();
+    hub.silent = true;
+    fireEvent.click(older()!);
+    const n = hub.counting.length;
+    for (let i = 0; i < 4; i++) {
+      await pass(15_000);
+      stream.say("beat", { position: "run.1" });
+    }
+    expect(hub.counting).toHaveLength(n + 2);
+    expect(document.querySelector("[data-slot=connection-banner]")).toBeNull();
+    hub.silent = false;
+    counts.redis = 2;
+    await pass(30_000);
+    await settle();
+    expect(named("redis 2 new errors")).toBeTruthy();
+  });
+
   test("that fails shows nothing, and the next one makes up for it", async () => {
     counts["shop-api"] = 1;
     await start();

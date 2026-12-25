@@ -250,6 +250,106 @@ describe("“Only errors”", () => {
   });
 });
 
+describe.each([1440, 390])("the focus while following errors at %i px", (width) => {
+  beforeEach(() => setWidth(width));
+
+  const focused = () => document.activeElement;
+  const list = () => screen.getByRole("region", { name: "Lines" });
+  const olderButton = () =>
+    screen.getByRole<HTMLButtonElement>("button", { name: /Load(ing)? older lines/ });
+  /** Follows an empty view with more to read, and presses “Load older lines”. */
+  async function pressed() {
+    await page([], place("12:00"));
+    const stream = await goLive();
+    const button = olderButton();
+    button.focus();
+    fireEvent.click(button);
+    await lineRequest({}, 1);
+    return { stream, button };
+  }
+
+  test("goes from “Show all lines” to the list with the first error", async () => {
+    await page([]);
+    const stream = await goLive();
+    const button = screen.getByRole("button", { name: "Show all lines" });
+    button.focus();
+    stream.lines("run.2", line("fine", { time: at("13:01") }));
+    await drawn();
+    expect(focused()).toBe(button);
+    stream.lines("run.3", failed("boom", "13:01"));
+    await drawn();
+    expect(shown()).toEqual(["boom"]);
+    expect(focused()).toBe(list());
+  });
+
+  test("goes from “Load older lines” to the list with the first error", async () => {
+    await page([], place("12:00"));
+    const stream = await goLive();
+    olderButton().focus();
+    stream.lines("run.2", failed("boom", "13:01"));
+    await drawn();
+    expect(focused()).toBe(list());
+  });
+
+  test("goes to the list also while older lines load", async () => {
+    const { stream, button } = await pressed();
+    expect(focused()).toBe(button);
+    expect(button.getAttribute("aria-disabled")).toBe("true");
+    expect(button.disabled).toBe(false);
+    fireEvent.click(button);
+    await pass(10);
+    expect(lineRequests()).toHaveLength(2);
+    stream.lines("run.2", failed("boom", "13:01"));
+    await drawn();
+    expect(focused()).toBe(list());
+    await hub.lines(1, [failed("older", "11:00")]);
+    await screen.findByText("older");
+    expect(shown()).toEqual(["older", "boom"]);
+    expect(focused()).toBe(list());
+  });
+
+  test("stays on the list's button while older lines load", async () => {
+    await page([failed("boom")], place("12:00"));
+    const button = olderButton();
+    button.focus();
+    fireEvent.click(button);
+    await lineRequest({}, 1);
+    expect(focused()).toBe(button);
+    expect(button.getAttribute("aria-disabled")).toBe("true");
+    expect(button.disabled).toBe(false);
+    fireEvent.click(button);
+    await pass(10);
+    expect(lineRequests()).toHaveLength(2);
+  });
+
+  test.each([
+    ["an empty page", { body: { lines: [], next: place("07:00"), position: "run.1" } }],
+    ["a 500", { status: 500, body: { error: "internal error" } }],
+  ])("stays on the button after %s", async (_, reply) => {
+    const { button } = await pressed();
+    (await lineRequest({}, 1)).reply(reply);
+    await vi.waitFor(() => expect(button.hasAttribute("aria-disabled")).toBe(false));
+    expect(button.disabled).toBe(false);
+    expect(focused()).toBe(button);
+    fireEvent.click(button);
+    await lineRequest({}, 2);
+  });
+
+  test("goes to the list when a page brings lines", async () => {
+    await pressed();
+    await hub.lines(1, [failed("older", "11:00")]);
+    await screen.findByText("older");
+    expect(focused()).toBe(list());
+  });
+
+  test("goes to the switch when there is nothing more to read", async () => {
+    await pressed();
+    await hub.lines(1, []);
+    await screen.findByRole("button", { name: "Show all lines" });
+    expect(focused()).toBe(screen.getByRole("switch"));
+  });
+});
+
 describe("pages of errors", () => {
   test("go on with the cursor, and say how far back the hub has read", async () => {
     await page([failed("newer")], place("08:32", 7));

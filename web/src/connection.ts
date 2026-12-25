@@ -1,6 +1,6 @@
 import { createSignal, onCleanup } from "solid-js";
 
-import { LoggedOutError, NoAnswerError } from "./api";
+import { LoggedOutError, NoAnswerError, SilentError } from "./api";
 
 /** Seconds to wait before each new try. The last one repeats. */
 const WAITS = [2, 4, 8, 16, 30];
@@ -12,8 +12,13 @@ export interface Connection {
    * error, or when `signal` is aborted.
    */
   run: <T>(ask: () => Promise<T>, signal: AbortSignal) => Promise<T>;
-  /** Whether a request got no answer and still needs one. */
+  /**
+   * Whether the hub is taken to be gone: a request got no answer and still needs one.
+   * One that only heard nothing does not count while a stream is connected.
+   */
   lost: () => boolean;
+  /** Counts a connected stream, until the function that this returns is called. */
+  streaming: () => () => void;
   /** Seconds until the next try, or 0 while one is on its way. */
   seconds: () => number;
   tryNow: () => void;
@@ -32,13 +37,23 @@ interface Waiting {
 }
 
 /**
- * Watches over the page's requests. A request made through `run` that gets no answer
- * tells the page that the hub is gone; while it follows, its stream is such a request
- * (`live.ts`). Every one of them waits here, and all are made again together. The request
- * for the error counts is not one of them: the next one makes up for it (`marks.ts`).
+ * Watches over the page's requests. When one made through `run` gets no answer, the page
+ * takes the hub to be gone; while the page follows, its stream is such a request
+ * (`live.ts`). Silence alone is not enough while a stream is connected: the hub is there,
+ * and the request may only wait for one of the browser's few connections. Every request
+ * without an answer waits here, and all are made again together. The request for the
+ * error counts is not one of them: the next one makes up for it (`marks.ts`).
  */
 export function createConnection(): Connection {
-  const [lost, setLost] = createSignal(false);
+  // The two ways to get no answer: nothing was heard in time, or any other.
+  const [silent, setSilent] = createSignal(false);
+  const [failing, setFailing] = createSignal(false);
+  const [streams, setStreams] = createSignal(0);
+  const lost = () => failing() || (silent() && streams() === 0);
+  const streaming = () => {
+    setStreams((n) => n + 1);
+    return () => void setStreams((n) => n - 1);
+  };
   const [seconds, setSeconds] = createSignal(0);
   /** The requests without an answer, one that is on its way again too. */
   const failed = new Set<object>();
@@ -74,7 +89,9 @@ export function createConnection(): Connection {
   };
   const startClock = () => {
     if (clock !== undefined) return;
-    const wait = WAITS[Math.min(tries, WAITS.length - 1)]!;
+    // While the hub is not taken to be gone, the waits stay short.
+    const gone = lost();
+    const wait = WAITS[gone ? Math.min(tries, WAITS.length - 1) : 0]!;
     // By the time of day: browsers slow down the timers of a tab in the background.
     const due = Date.now() + wait * 1000;
     setSeconds(wait);
@@ -83,7 +100,7 @@ export function createConnection(): Connection {
       if (left > 0) setSeconds(left);
       else {
         // Only after a wait that was sat out: “Try now” must not make the next one longer.
-        tries++;
+        if (gone) tries++;
         tryNow();
       }
     }, 1000);
@@ -91,7 +108,8 @@ export function createConnection(): Connection {
   /** The hub answered something, or nobody wants an answer any more. */
   const reset = () => {
     tries = 0;
-    setLost(false);
+    setSilent(false);
+    setFailing(false);
     tryNow();
   };
 
@@ -113,6 +131,7 @@ export function createConnection(): Connection {
     try {
       for (;;) {
         const before = logins;
+        let quiet = false;
         try {
           const answer = await ask();
           if (!signal.aborted) reset();
@@ -134,9 +153,10 @@ export function createConnection(): Connection {
             reset();
             throw error;
           }
+          quiet = error instanceof SilentError;
         }
         failed.add(request);
-        setLost(true);
+        (quiet ? setSilent : setFailing)(true);
         const turn = wait(waiting);
         startClock();
         await turn;
@@ -147,5 +167,6 @@ export function createConnection(): Connection {
     }
   };
 
-  return { run, lost, seconds, tryNow, locked, lock: () => setLocked(true), unlock };
+  const lock = () => setLocked(true);
+  return { run, lost, streaming, seconds, tryNow, locked, lock, unlock };
 }

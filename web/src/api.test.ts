@@ -10,6 +10,7 @@ import {
   NoAnswerError,
   openLive,
   searchLines,
+  SilentError,
 } from "./api";
 import { customRange, LATEST, type Range } from "./time";
 
@@ -197,6 +198,29 @@ describe("api", () => {
       await vi.advanceTimersByTimeAsync(1);
       await request;
       expect(ended.mock.calls[0]![0]).toBeInstanceOf(NoAnswerError);
+    });
+
+    test("is a kind of its own only when nothing at all was heard", async () => {
+      const failure = () => getContainers().catch((e: unknown) => e);
+      vi.stubGlobal("fetch", (_: string, init: RequestInit) => silent(init.signal!));
+      const unheard = failure();
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(await unheard).toBeInstanceOf(SilentError);
+
+      const sent = slowly();
+      const stalled = failure();
+      await vi.advanceTimersByTimeAsync(0);
+      sent('{"containers":');
+      await vi.advanceTimersByTimeAsync(15_000);
+      const others = [await stalled];
+      vi.stubGlobal("fetch", () => Promise.reject(new TypeError("Failed to fetch")));
+      others.push(await failure());
+      answer("<html>Bad gateway</html>", 502);
+      others.push(await failure());
+      for (const error of others) {
+        expect(error).toBeInstanceOf(NoAnswerError);
+        expect(error).not.toBeInstanceOf(SilentError);
+      }
     });
 
     test("also when it stops halfway through its answer", async () => {
